@@ -1,0 +1,15 @@
+# Go build and test output
+*.test
+*.out
+coverage.*
+/dist/
+/bin/
+
+# Logs
+*.log
+
+# IDE and OS noise
+.idea/
+.vscode/
+*.swp
+.DS_Store

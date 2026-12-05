@@ -1,0 +1,42 @@
+name: Test
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: mynaparrot/plugnmeet-server:base
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Configure CGO for the Speech SDK
+        run: |
+          set -euo pipefail
+          ARCH="$(dpkg --print-architecture)"
+          case "$ARCH" in
+            amd64) SPEECHSDK_ARCH_DIR="x64" ;;
+            arm64) SPEECHSDK_ARCH_DIR="arm64" ;;
+            *)
+              echo "Unsupported architecture for the Speech SDK: $ARCH"
+              exit 1
+              ;;
+          esac
+          {
+            echo "CGO_ENABLED=1"
+            echo "CGO_CFLAGS=-I${SPEECHSDK_ROOT}/include/c_api"
+            echo "CGO_LDFLAGS=-L${SPEECHSDK_ROOT}/lib/${SPEECHSDK_ARCH_DIR} -lMicrosoft.CognitiveServices.Speech.core"
+            echo "LD_LIBRARY_PATH=${SPEECHSDK_ROOT}/lib/${SPEECHSDK_ARCH_DIR}"
+          } >> "$GITHUB_ENV"
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: go test
+        run: go test ./...
