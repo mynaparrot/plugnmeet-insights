@@ -247,6 +247,109 @@ func TestSpeechEvalUsageSplitsTheAudioModality(t *testing.T) {
 	}
 }
 
+// TestModelOptionResolution covers the vision, digest and speech evaluation
+// models, which all resolve the "default" keyword to their built-in model.
+func TestModelOptionResolution(t *testing.T) {
+	tests := []struct {
+		name       string
+		options    map[string]interface{}
+		wantVision string
+		wantDigest string
+		wantSpeech string
+	}{
+		{
+			name:       "unset uses the built-in models",
+			wantVision: defaultVisionModel,
+			wantDigest: defaultVisionModel,
+			wantSpeech: defaultSpeechEvalModel,
+		},
+		{
+			name: "the default keyword uses the built-in models",
+			options: map[string]interface{}{
+				"vision_model":      "default",
+				"summarize_model":   "default",
+				"speech_eval_model": "default",
+			},
+			wantVision: defaultVisionModel,
+			wantDigest: defaultVisionModel,
+			wantSpeech: defaultSpeechEvalModel,
+		},
+		{
+			name: "a mixed case default keyword uses the built-in models",
+			options: map[string]interface{}{
+				"vision_model":      " DeFaUlT ",
+				"summarize_model":   " DEFAULT ",
+				"speech_eval_model": " default ",
+			},
+			wantVision: defaultVisionModel,
+			wantDigest: defaultVisionModel,
+			wantSpeech: defaultSpeechEvalModel,
+		},
+		{
+			name: "explicit models are kept and trimmed",
+			options: map[string]interface{}{
+				"vision_model":      " gemini-custom-vision ",
+				"summarize_model":   " gemini-custom-text ",
+				"speech_eval_model": " gemini-custom-audio ",
+			},
+			wantVision: "gemini-custom-vision",
+			wantDigest: "gemini-custom-text",
+			wantSpeech: "gemini-custom-audio",
+		},
+		{
+			name: "a default vision model falls back to the summarize model",
+			options: map[string]interface{}{
+				"vision_model":    "default",
+				"summarize_model": "gemini-3.7-flash",
+			},
+			wantVision: "gemini-3.7-flash",
+			wantDigest: "gemini-3.7-flash",
+			wantSpeech: defaultSpeechEvalModel,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var service *insights.ServiceConfig
+			if tt.options != nil {
+				service = &insights.ServiceConfig{Options: tt.options}
+			}
+
+			vision, err := resolveVisionModel(service)
+			if err != nil {
+				t.Fatalf("resolveVisionModel() error = %v", err)
+			}
+			if vision != tt.wantVision {
+				t.Errorf("resolveVisionModel() = %q, want %q", vision, tt.wantVision)
+			}
+			if digest := resolveDigestModel(service); digest != tt.wantDigest {
+				t.Errorf("resolveDigestModel() = %q, want %q", digest, tt.wantDigest)
+			}
+			speech, err := resolveSpeechEvalModel(service)
+			if err != nil {
+				t.Fatalf("resolveSpeechEvalModel() error = %v", err)
+			}
+			if speech != tt.wantSpeech {
+				t.Errorf("resolveSpeechEvalModel() = %q, want %q", speech, tt.wantSpeech)
+			}
+		})
+	}
+}
+
+func TestModelOptionsKeepNoneDisabled(t *testing.T) {
+	service := &insights.ServiceConfig{Options: map[string]interface{}{
+		"vision_model":      " None ",
+		"speech_eval_model": "NONE",
+	}}
+
+	if _, err := resolveVisionModel(service); err == nil {
+		t.Error("resolveVisionModel() accepted the none keyword, want image reading disabled")
+	}
+	if _, err := resolveSpeechEvalModel(service); err == nil {
+		t.Error("resolveSpeechEvalModel() accepted the none keyword, want speech evaluation disabled")
+	}
+}
+
 func TestKnowledgeImageMimeType(t *testing.T) {
 	if got := knowledgeImageMimeType(" image/webp "); got != "image/webp" {
 		t.Errorf("knowledgeImageMimeType() = %q, want the declared type", got)

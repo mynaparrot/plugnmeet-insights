@@ -56,7 +56,7 @@ func synthesizeText(ctx context.Context, client *genai.Client, service *insights
 // resolveTTSSettings resolves the model, the voice and the sample rate. An
 // explicitly requested voice wins over the service default.
 func resolveTTSSettings(service *insights.ServiceConfig, opts *insights.SynthesisTaskOptions) (model, voice string, sampleRate int) {
-	model = serviceOptionString(service, "model", defaultTTSModel)
+	model = insights.ResolveOptionDefault(serviceOptionString(service, "model", defaultTTSModel), defaultTTSModel)
 
 	voice = strings.TrimSpace(opts.Voice)
 	if voice == "" {

@@ -5,14 +5,112 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/genai"
 )
+
+// newLiveStub answers the Live handshake and reports the setup message it got,
+// so a test can assert the model that reaches the API.
+func newLiveStub(t *testing.T, setup chan<- map[string]any) *httptest.Server {
+	t.Helper()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := (&websocket.Upgrader{}).Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			return
+		}
+		message := map[string]any{}
+		if err := json.Unmarshal(data, &message); err != nil {
+			t.Errorf("setup message is not json: %v", err)
+			return
+		}
+		setup <- message
+
+		if err := conn.WriteMessage(websocket.TextMessage, []byte(`{"setupComplete":{}}`)); err != nil {
+			return
+		}
+		// Keep the socket open until the session closes it.
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	t.Cleanup(server.Close)
+
+	return server
+}
+
+// TestCreateRealtimeSessionSendsTheModel verifies the setup message carries the
+// resolved model, so a blank or "default" model never reaches the API.
+func TestCreateRealtimeSessionSendsTheModel(t *testing.T) {
+	tests := []struct {
+		name     string
+		model    string
+		wantName string
+	}{
+		{name: "unset uses the built-in model", wantName: defaultLiveModel},
+		{name: "falls back on a blank model", model: "   ", wantName: defaultLiveModel},
+		{name: "falls back on the default keyword", model: "default", wantName: defaultLiveModel},
+		{name: "falls back on a mixed case default keyword", model: " DeFaUlT ", wantName: defaultLiveModel},
+		{name: "keeps an explicit model and trims it", model: " gemini-custom-live ", wantName: "gemini-custom-live"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setup := make(chan map[string]any, 1)
+			server := newLiveStub(t, setup)
+
+			provider, err := NewProvider(context.Background(),
+				&insights.ProviderAccount{
+					Credentials: insights.CredentialsConfig{APIKey: "test-key"},
+					Options: map[string]interface{}{
+						"endpoint":    "ws" + strings.TrimPrefix(server.URL, "http"),
+						"api_version": "v1beta",
+					},
+				},
+				&insights.ServiceConfig{},
+				logrus.New().WithField("test", "google-live"))
+			if err != nil {
+				t.Fatalf("NewProvider() error = %v", err)
+			}
+
+			session, err := provider.CreateRealtimeSession(context.Background(), tt.model, nil)
+			if err != nil {
+				t.Fatalf("CreateRealtimeSession() error = %v", err)
+			}
+			defer func() { _ = session.Close() }()
+
+			select {
+			case message := <-setup:
+				setupMessage, ok := message["setup"].(map[string]any)
+				if !ok {
+					t.Fatalf("setup message = %v, want a setup object", message)
+				}
+				if got := setupMessage["model"]; got != "models/"+tt.wantName {
+					t.Errorf("setup model = %v, want %q", got, "models/"+tt.wantName)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("no Live setup message was sent")
+			}
+		})
+	}
+}
 
 // newTestLiveSession builds a session with a valid logger, matching the entry
 // the runtime injects.

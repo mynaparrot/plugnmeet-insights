@@ -23,7 +23,7 @@ func translateText(ctx context.Context, client sdk.Client, service *insights.Ser
 		return nil, fmt.Errorf("text and at least one target language are required")
 	}
 
-	model := service.GetOptionsString("model", sdk.ChatModelGPT5_4Mini)
+	model := insights.ResolveOptionDefault(service.GetOptionsString("model", string(sdk.ChatModelGPT5_4Mini)), string(sdk.ChatModelGPT5_4Mini))
 
 	targets := make([]string, 0, len(targetLangs))
 	seen := make(map[string]bool)

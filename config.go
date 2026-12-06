@@ -152,6 +152,15 @@ func optionIsNone(value string) bool {
 	return strings.EqualFold(strings.TrimSpace(value), "none")
 }
 
+// ResolveOptionDefault returns value trimmed, or fallback when the value is blank or the case-insensitive keyword "default".
+// That keyword lets a config ask for the built-in default instead of naming a value that would otherwise be sent upstream as-is.
+func ResolveOptionDefault(value, fallback string) string {
+	if value = strings.TrimSpace(value); value == "" || strings.EqualFold(value, "default") {
+		return fallback
+	}
+	return value
+}
+
 // SummarizeMode returns the summarize_mode of a service, batch when unset or unknown.
 func SummarizeMode(service *ServiceConfig) string {
 	if service == nil {

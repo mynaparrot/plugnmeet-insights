@@ -81,11 +81,12 @@ func (p *OpenAIProvider) CreateRealtimeSession(ctx context.Context, model string
 }
 
 func (p *OpenAIProvider) resolveRealtimeModel(model string) string {
-	if model = strings.TrimSpace(model); model != "" {
+	if model = insights.ResolveOptionDefault(model, ""); model != "" {
 		return model
 	}
 
-	if resolved := p.serviceOption("live_model", p.serviceOption("realtime_model", p.serviceOption("model", ""))); resolved != "" {
+	configured := p.serviceOption("live_model", p.serviceOption("realtime_model", p.serviceOption("model", "")))
+	if resolved := insights.ResolveOptionDefault(configured, ""); resolved != "" {
 		return resolved
 	}
 

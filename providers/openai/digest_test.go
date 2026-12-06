@@ -116,6 +116,33 @@ func TestDigestTextUsesTheSummarizeModel(t *testing.T) {
 	}
 }
 
+func TestDigestTextResolvesTheSummarizeModel(t *testing.T) {
+	tests := []struct {
+		name      string
+		options   map[string]interface{}
+		wantModel string
+	}{
+		{name: "unset uses the built-in model", wantModel: string(defaultVisionModel)},
+		{name: "the default keyword uses the built-in model", options: map[string]interface{}{"summarize_model": "default"}, wantModel: string(defaultVisionModel)},
+		{name: "a mixed case default keyword uses the built-in model", options: map[string]interface{}{"summarize_model": " DEFAULT "}, wantModel: string(defaultVisionModel)},
+		{name: "keeps an explicit model and trims it", options: map[string]interface{}{"summarize_model": " gpt-5.4-mini "}, wantModel: "gpt-5.4-mini"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests []digestRequest
+			provider := newDigestTestProvider(t, tt.options, "{}", &requests)
+
+			if _, _, _, err := provider.DigestText(context.Background(), "A document."); err != nil {
+				t.Fatalf("DigestText() error = %v", err)
+			}
+			if len(requests) != 1 || requests[0].Model != tt.wantModel {
+				t.Fatalf("requests = %+v, want the model %q", requests, tt.wantModel)
+			}
+		})
+	}
+}
+
 func TestDigestTextRejectsAnEmptyTextAndEmptyAnswer(t *testing.T) {
 	var requests []digestRequest
 	provider := newDigestTestProvider(t, nil, "   ", &requests)

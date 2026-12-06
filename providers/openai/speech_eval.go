@@ -77,7 +77,7 @@ func resolveSpeechEvalModel(service *insights.ServiceConfig) (sdk.ChatModel, err
 		return "", fmt.Errorf("speech evaluation is disabled by the speech_eval_model option")
 	}
 	if service != nil {
-		if model := strings.TrimSpace(service.GetOptionsString("speech_eval_model", "")); model != "" {
+		if model := insights.ResolveOptionDefault(service.GetOptionsString("speech_eval_model", ""), ""); model != "" {
 			return sdk.ChatModel(model), nil
 		}
 	}

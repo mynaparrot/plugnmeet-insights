@@ -156,25 +156,63 @@ func TestCreateTranscriptionDialsWithServiceOptions(t *testing.T) {
 	}
 }
 
-func TestCreateTranscriptionDefaultsModel(t *testing.T) {
-	conn := &fakeConn{}
-	provider := newTestProvider()
-
-	var gotModel string
-	provider.transcribeDial = func(_ context.Context, model string, _ *genai.LiveConnectConfig) (transcriptionConn, error) {
-		gotModel = model
-		return conn, nil
+func TestCreateTranscriptionModelSelection(t *testing.T) {
+	tests := []struct {
+		name           string
+		serviceOptions map[string]interface{}
+		wantModel      string
+	}{
+		{
+			name:      "falls back without a configured service",
+			wantModel: defaultTranscribeLiveModel,
+		},
+		{
+			name:           "falls back on a blank model",
+			serviceOptions: map[string]interface{}{"model": "   "},
+			wantModel:      defaultTranscribeLiveModel,
+		},
+		{
+			name:           "falls back on the default keyword",
+			serviceOptions: map[string]interface{}{"model": "default"},
+			wantModel:      defaultTranscribeLiveModel,
+		},
+		{
+			name:           "falls back on a mixed case default keyword",
+			serviceOptions: map[string]interface{}{"model": " DeFaUlT "},
+			wantModel:      defaultTranscribeLiveModel,
+		},
+		{
+			name:           "keeps an explicitly configured model",
+			serviceOptions: map[string]interface{}{"model": " gemini-custom-live "},
+			wantModel:      "gemini-custom-live",
+		},
 	}
 
-	stream, err := provider.CreateTranscription(context.Background(), "room-1", "user-1", nil)
-	if err != nil {
-		t.Fatalf("CreateTranscription() error = %v", err)
-	}
-	defer func() { _ = stream.Close() }()
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := newTestProvider()
+			if tt.serviceOptions != nil {
+				provider.service = &insights.ServiceConfig{Options: tt.serviceOptions}
+			}
 
-	if gotModel != defaultTranscribeLiveModel {
-		t.Fatalf("model = %q, want %q", gotModel, defaultTranscribeLiveModel)
+			var gotModel string
+			provider.transcribeDial = func(_ context.Context, model string, _ *genai.LiveConnectConfig) (transcriptionConn, error) {
+				gotModel = model
+				return &fakeConn{}, nil
+			}
+
+			stream, err := provider.CreateTranscription(context.Background(), "room-1", "user-1", nil)
+			if err != nil {
+				t.Fatalf("CreateTranscription() error = %v", err)
+			}
+			defer func() { _ = stream.Close() }()
+
+			if gotModel != tt.wantModel {
+				t.Fatalf("model = %q, want %q", gotModel, tt.wantModel)
+			}
+		})
 	}
+
 	if defaultTranscribeLiveModel != "gemini-3.5-transcribe-live" {
 		t.Fatalf("default model = %q, want gemini-3.5-transcribe-live", defaultTranscribeLiveModel)
 	}

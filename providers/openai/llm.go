@@ -21,9 +21,7 @@ func chatStream(ctx context.Context, client sdk.Client, service *insights.Servic
 	resultChan := make(chan *plugnmeet.InsightsAITextChatStreamResult, 50)
 	streamId := uuid.NewString()
 
-	if model == "" {
-		model = service.GetOptionsString("chat_model", sdk.ChatModelGPT5_4)
-	}
+	model = resolveTextModel(service, model, "chat_model", string(sdk.ChatModelGPT5_4))
 
 	messages := toOpenAIMessageParams(history)
 
@@ -96,9 +94,7 @@ func chatStreamWithTools(ctx context.Context, client sdk.Client, service *insigh
 	resultChan := make(chan *plugnmeet.InsightsAITextChatStreamResult, 50)
 	streamId := uuid.NewString()
 
-	if model == "" {
-		model = service.GetOptionsString("chat_model", sdk.ChatModelGPT5_4)
-	}
+	model = resolveTextModel(service, model, "chat_model", string(sdk.ChatModelGPT5_4))
 
 	params := sdk.ChatCompletionNewParams{
 		Model:         sdk.ChatModel(model),
@@ -243,11 +239,22 @@ func assistantToolCallMessage(content string, calls []*streamedToolCall) sdk.Cha
 	return sdk.ChatCompletionMessageParamUnion{OfAssistant: &assistant}
 }
 
+// resolveTextModel prefers the requested model, then the service option, then
+// the built-in default; a blank or "default" value counts as not requested.
+func resolveTextModel(service *insights.ServiceConfig, model, optionKey, fallback string) string {
+	if resolved := insights.ResolveOptionDefault(model, ""); resolved != "" {
+		return resolved
+	}
+	if service == nil {
+		return fallback
+	}
+
+	return insights.ResolveOptionDefault(service.GetOptionsString(optionKey, ""), fallback)
+}
+
 // summarize uses the non-streaming SDK call to get a summary of a conversation.
 func summarize(ctx context.Context, client sdk.Client, service *insights.ServiceConfig, model string, history []*plugnmeet.InsightsAITextChatContent) (summaryText string, promptTokens uint32, completionTokens uint32, err error) {
-	if model == "" {
-		model = service.GetOptionsString("summarize_model", sdk.ChatModelGPT5_4Mini)
-	}
+	model = resolveTextModel(service, model, "summarize_model", string(sdk.ChatModelGPT5_4Mini))
 
 	messages := toOpenAIMessageParams(history)
 	messages = append(messages, sdk.UserMessage(

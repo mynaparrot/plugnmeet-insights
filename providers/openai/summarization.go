@@ -74,9 +74,7 @@ func (p *OpenAIProvider) runBatchJob(jobId, filePath, summarizeModel, userPrompt
 		sdk.UserMessage(transcript),
 	}
 
-	if summarizeModel == "" {
-		summarizeModel = sdk.ChatModelGPT5_4Mini
-	}
+	summarizeModel = insights.ResolveOptionDefault(summarizeModel, string(sdk.ChatModelGPT5_4Mini))
 
 	resp, err := p.openAiClient.Chat.Completions.New(ctx, sdk.ChatCompletionNewParams{
 		Model:    summarizeModel,
@@ -131,7 +129,7 @@ func (p *OpenAIProvider) transcribeFile(ctx context.Context, filePath string) (s
 		return "", 0, fmt.Errorf("failed to stat file: %w", err)
 	}
 
-	model := p.service.GetOptionsString("transcription_model", sdk.AudioModelGPT4oTranscribe)
+	model := insights.ResolveOptionDefault(p.service.GetOptionsString("transcription_model", string(sdk.AudioModelGPT4oTranscribe)), string(sdk.AudioModelGPT4oTranscribe))
 
 	if fileInfo.Size() <= safeChunkSizeBytes {
 		return p.executeSingleTranscription(ctx, filePath, model, false)

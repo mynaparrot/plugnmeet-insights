@@ -47,7 +47,9 @@ type realtimeAgentConn interface {
 // OpenAI models and with OpenAI-compatible self-hosted servers.
 func (p *OpenAIProvider) createRealtimeAgentSession(ctx context.Context, model string, opts *insights.RealtimeSessionOptions) (insights.RealtimeSession, error) {
 	turnDetectionMode := p.realtimeOption(opts, "turn_detection", transcriptionTurnDetectionSemanticVAD)
-	transcriptionModel := p.realtimeOption(opts, "input_transcription_model", defaultRealtimeInputTranscriptionModel)
+	transcriptionModel := resolveInputTranscriptionModel(
+		p.realtimeOption(opts, "input_transcription_model", defaultRealtimeInputTranscriptionModel),
+	)
 
 	voice := opts.Voice
 	if voice == "" {
@@ -158,6 +160,17 @@ func realtimeTurnDetection(mode string) realtime.RealtimeAudioInputTurnDetection
 	default:
 		return realtime.RealtimeAudioInputTurnDetectionUnionParam{}
 	}
+}
+
+// resolveInputTranscriptionModel resolves the model of the participant's speech,
+// defaulting blank and "default" values while the values that switch
+// transcription off stay untouched.
+func resolveInputTranscriptionModel(model string) string {
+	if model = strings.TrimSpace(model); model != "" && !realtimeTranscriptionEnabled(model) {
+		return model
+	}
+
+	return insights.ResolveOptionDefault(model, defaultRealtimeInputTranscriptionModel)
 }
 
 func realtimeTranscriptionEnabled(model string) bool {

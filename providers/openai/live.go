@@ -104,13 +104,11 @@ type liveConn interface {
 // createLiveSession opens a Live session, which delegates tool work to a
 // Responses backend instead of exposing tools to the speech model directly.
 func (p *OpenAIProvider) createLiveSession(ctx context.Context, model string, opts *insights.RealtimeSessionOptions) (insights.RealtimeSession, error) {
-	if model = strings.TrimSpace(model); model == "" {
-		model = defaultLiveModel
-	}
+	model = insights.ResolveOptionDefault(model, defaultLiveModel)
 
 	// The speech model never sees the tools: every tool turn runs on the
 	// delegated Responses backend, which therefore must be configured.
-	delegationModel := strings.TrimSpace(p.realtimeOption(opts, "delegation_model", ""))
+	delegationModel := insights.ResolveOptionDefault(p.realtimeOption(opts, "delegation_model", ""), "")
 	if delegationModel == "" {
 		return nil, fmt.Errorf("openai live session requires delegation_model to be configured")
 	}

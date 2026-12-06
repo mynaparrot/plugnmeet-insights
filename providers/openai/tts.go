@@ -18,7 +18,7 @@ func synthesizeText(ctx context.Context, client sdk.Client, service *insights.Se
 		return nil, fmt.Errorf("text is required")
 	}
 
-	model := service.GetOptionsString("model", sdk.SpeechModelGPT4oMiniTTS)
+	model := insights.ResolveOptionDefault(service.GetOptionsString("model", string(sdk.SpeechModelGPT4oMiniTTS)), string(sdk.SpeechModelGPT4oMiniTTS))
 	if voice == "" {
 		voice = service.GetOptionsString("default_voice", "alloy")
 	}

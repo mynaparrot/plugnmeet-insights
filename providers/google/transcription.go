@@ -40,7 +40,7 @@ func (p *GoogleProvider) CreateTranscription(ctx context.Context, roomId, userId
 		}
 	}
 
-	model := p.serviceOption("model", defaultTranscribeLiveModel)
+	model := insights.ResolveOptionDefault(p.serviceOption("model", ""), defaultTranscribeLiveModel)
 	mode := p.serviceOption("transcribe_mode", string(genai.AudioTranscriptionConfigModeVerbatim))
 
 	conn, err := p.transcriptionDialer()(ctx, model, buildTranscriptionConfig(opts, mode))

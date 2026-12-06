@@ -65,10 +65,10 @@ func resolveVisionModel(service *insights.ServiceConfig) (string, error) {
 	if insights.VisionDisabled(service) {
 		return "", fmt.Errorf("image reading is disabled by the vision_model option")
 	}
-	if model := strings.TrimSpace(serviceOptionString(service, "vision_model", "")); model != "" {
+	if model := insights.ResolveOptionDefault(serviceOptionString(service, "vision_model", ""), ""); model != "" {
 		return model, nil
 	}
-	if model := strings.TrimSpace(serviceOptionString(service, "summarize_model", "")); model != "" {
+	if model := insights.ResolveOptionDefault(serviceOptionString(service, "summarize_model", ""), ""); model != "" {
 		return model, nil
 	}
 
@@ -79,7 +79,7 @@ func resolveVisionModel(service *insights.ServiceConfig) (string, error) {
 // at the vision model: the guide is built from text, so disabling image reading
 // must not disable it.
 func resolveDigestModel(service *insights.ServiceConfig) string {
-	if model := strings.TrimSpace(serviceOptionString(service, "summarize_model", "")); model != "" {
+	if model := insights.ResolveOptionDefault(serviceOptionString(service, "summarize_model", ""), ""); model != "" {
 		return model
 	}
 

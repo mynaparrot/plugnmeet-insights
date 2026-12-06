@@ -97,10 +97,10 @@ func serviceOptionInt(service *insights.ServiceConfig, key string, fallback int)
 // resolveHTTPOptions builds the HTTP options for the genai client from the
 // provider account options and the service options. The account is shared by
 // every service using it, so a service level api_version overrides the account
-// one. It returns nil when nothing is configured so the genai SDK keeps its own
-// defaults. Note that the Gemini Live WebSocket API (BidiGenerateContent)
-// currently requires "v1beta", so Live users must set api_version on the
-// ai_agent service options explicitly.
+// one for that service only. It returns nil when nothing is configured so the
+// genai SDK keeps its own defaults. Services that need a preview API version,
+// such as the Gemini Live WebSocket endpoints behind live transcription and the
+// voice agent, set "v1beta" in their own api_version option.
 func resolveHTTPOptions(providerAccount *insights.ProviderAccount, serviceConfig *insights.ServiceConfig) *genai.HTTPOptions {
 	apiVersion := strings.TrimSpace(providerAccount.GetOptionsString("api_version", ""))
 	if serviceConfig != nil {
@@ -143,17 +143,17 @@ func resolveHTTPOptions(providerAccount *insights.ProviderAccount, serviceConfig
 
 // AITextChatStream delegates to the chat implementation.
 func (p *GoogleProvider) AITextChatStream(ctx context.Context, chatModel string, history []*plugnmeet.InsightsAITextChatContent) (<-chan *plugnmeet.InsightsAITextChatStreamResult, error) {
-	return newChatStream(ctx, p.client, chatModel, history, p.logger)
+	return newChatStream(ctx, p.client, insights.ResolveOptionDefault(chatModel, defaultChatModel), history, p.logger)
 }
 
 // AITextChatStreamWithTools streams a chat turn that may call functions.
 func (p *GoogleProvider) AITextChatStreamWithTools(ctx context.Context, chatModel string, history []*plugnmeet.InsightsAITextChatContent, tools *insights.AITextChatToolRunner) (<-chan *plugnmeet.InsightsAITextChatStreamResult, error) {
-	return newChatStreamWithTools(ctx, p.client, chatModel, history, tools, p.logger)
+	return newChatStreamWithTools(ctx, p.client, insights.ResolveOptionDefault(chatModel, defaultChatModel), history, tools, p.logger)
 }
 
 // AIChatTextSummarize delegates to the chat implementation.
 func (p *GoogleProvider) AIChatTextSummarize(ctx context.Context, summarizeModel string, history []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
-	return summarize(ctx, p.client, summarizeModel, history)
+	return summarize(ctx, p.client, insights.ResolveOptionDefault(summarizeModel, defaultChatModel), history)
 }
 
 // TranslateText performs stateless translation with a Gemini text model.
