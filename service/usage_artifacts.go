@@ -14,8 +14,11 @@ import (
 	"github.com/sirupsen/logrus"
 )
 
-// BuildAITextChatUsageMetadata prices the usage of one ai_text_chat task type
-// ("chat" or "summarize"). The metadata is nil when that task recorded no usage.
+// meetingSummaryModelKey is the role key of the meeting summary pricing.
+const meetingSummaryModelKey = "summarize_model"
+
+// BuildAITextChatUsageMetadata prices the usage of one ai_text_chat task type ("chat" or "summarize").
+// The metadata is nil when that task recorded no usage.
 func BuildAITextChatUsageMetadata(insightsCfg *insights.InsightsConfig, usageMap map[string]int64, taskType insights.AITaskType, log *logrus.Entry) (metadata *plugnmeet.RoomArtifactMetadata, totalTokens int64) {
 	totalTokens = usageMap[fmt.Sprintf(insightsstore.AiTextChatTotalTokenFields, taskType)]
 	if totalTokens <= 0 {
@@ -25,23 +28,23 @@ func BuildAITextChatUsageMetadata(insightsCfg *insights.InsightsConfig, usageMap
 	promptTokens := uint32(usageMap[fmt.Sprintf(insightsstore.AiTextChatTotalPromptTokenFields, taskType)])
 	completionTokens := uint32(usageMap[fmt.Sprintf(insightsstore.AiTextChatTotalCompletionTokenFields, taskType)])
 
-	// The service option of the task names the model its pricing key is written
-	// for; without one the "default" price applies.
-	modelName := "default"
+	// The role key prices the task type, the model option narrows it, "default" is the fallback.
+	roleKey := fmt.Sprintf("%s_model", taskType)
+	modelName := ""
 	if _, service, err := insightsCfg.GetProviderAccountForService(insights.ServiceTypeAITextChat); err != nil {
 		log.WithError(err).Debug("could not get service config for ai_text_chat")
-	} else if model := strings.TrimSpace(service.GetOptionsString(fmt.Sprintf("%s_model", taskType), "")); model != "" {
-		modelName = model
+	} else {
+		modelName = strings.TrimSpace(service.GetOptionsString(roleKey, ""))
 	}
 
 	var promptCost, completionCost, totalCost float64
-	pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeAITextChat, modelName)
+	pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeAITextChat, roleKey, modelName)
 	if err == nil {
 		promptCost = (float64(promptTokens) / 1000000) * pricing.InputPricePerMillionTokens
 		completionCost = (float64(completionTokens) / 1000000) * pricing.OutputPricePerMillionTokens
 		totalCost = promptCost + completionCost
 	} else {
-		log.WithError(err).Warnf("could not calculate cost for ai_text_chat model %s", modelName)
+		log.WithError(err).Warnf("could not calculate cost for ai_text_chat %s, model %q", roleKey, modelName)
 	}
 
 	breakdown := make(map[string]int64)
@@ -150,17 +153,14 @@ func BuildMeetingSummaryUsageMetadata(insightsCfg *insights.InsightsConfig, prom
 	if err != nil {
 		log.WithError(err).Error("could not get service config for meeting_summarizing")
 	} else if service.Options != nil {
-		modelName := "default"
-		if model, ok := service.Options["summarize_model"].(string); ok {
-			modelName = model
-		}
-		pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeMeetingSummarizing, modelName)
+		modelName := strings.TrimSpace(service.GetOptionsString(meetingSummaryModelKey, ""))
+		pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeMeetingSummarizing, meetingSummaryModelKey, modelName)
 		if err == nil {
 			promptCost = (float64(promptTokens) / 1000000) * pricing.InputPricePerMillionTokens
 			completionCost = (float64(completionTokens) / 1000000) * pricing.OutputPricePerMillionTokens
 			totalCost = promptCost + completionCost
 		} else {
-			log.WithError(err).Warnf("could not calculate cost for meeting_summarizing model %s", modelName)
+			log.WithError(err).Warnf("could not calculate cost for meeting_summarizing %s, model %q", meetingSummaryModelKey, modelName)
 		}
 	}
 

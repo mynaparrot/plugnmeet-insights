@@ -38,6 +38,12 @@ func TestInsightsConfigValidate(t *testing.T) {
 		}
 	}
 
+	summarizeConfig := func(provider ProviderType, options map[string]interface{}) *InsightsConfig {
+		cfg := aiAgentConfig(provider, nil)
+		cfg.Services[ServiceTypeMeetingSummarizing] = &ServiceConfig{Provider: provider, ID: "account-1", Options: options}
+		return cfg
+	}
+
 	tests := []struct {
 		name    string
 		config  *InsightsConfig
@@ -61,6 +67,16 @@ func TestInsightsConfigValidate(t *testing.T) {
 			"delegation_model": "gpt-5.4-mini",
 		}), false},
 		{"other provider is not validated", aiAgentConfig(ProviderGoogle, map[string]interface{}{"realtime_model": "gpt-live-1"}), false},
+		{"meeting summarizing without a mode", summarizeConfig(ProviderGoogle, nil), false},
+		{"meeting summarizing batch mode", summarizeConfig(ProviderGoogle, map[string]interface{}{"summarize_mode": "batch"}), false},
+		{"meeting summarizing standard mode", summarizeConfig(ProviderGoogle, map[string]interface{}{"summarize_mode": " Standard "}), false},
+		{"meeting summarizing unknown mode", summarizeConfig(ProviderGoogle, map[string]interface{}{"summarize_mode": "realtime"}), true},
+		{"meeting summarizing mode is not validated for other providers", summarizeConfig(ProviderOpenAI, map[string]interface{}{"summarize_mode": "realtime"}), false},
+		{"meeting summarizing without a service block", func() *InsightsConfig {
+			cfg := aiAgentConfig(ProviderGoogle, nil)
+			cfg.Services[ServiceTypeMeetingSummarizing] = nil
+			return cfg
+		}(), false},
 		{"unknown provider account", &InsightsConfig{
 			Enabled:   true,
 			Providers: map[ProviderType][]ProviderAccount{ProviderOpenAI: {{ID: "another-account"}}},
@@ -78,6 +94,28 @@ func TestInsightsConfigValidate(t *testing.T) {
 			}
 			if !tt.wantErr && err != nil {
 				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestSummarizeMode(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *ServiceConfig
+		want    string
+	}{
+		{"no service", nil, SummarizeModeBatch},
+		{"unset mode", &ServiceConfig{}, SummarizeModeBatch},
+		{"batch mode", &ServiceConfig{Options: map[string]interface{}{"summarize_mode": " Batch "}}, SummarizeModeBatch},
+		{"standard mode", &ServiceConfig{Options: map[string]interface{}{"summarize_mode": " STANDARD "}}, SummarizeModeStandard},
+		{"unknown mode", &ServiceConfig{Options: map[string]interface{}{"summarize_mode": "realtime"}}, SummarizeModeBatch},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SummarizeMode(tt.service); got != tt.want {
+				t.Fatalf("SummarizeMode() = %q, want %q", got, tt.want)
 			}
 		})
 	}

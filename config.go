@@ -26,6 +26,12 @@ const (
 	ProviderWebSocket         ProviderType = "websocket"
 )
 
+// Modes of the meeting_summarizing service.
+const (
+	SummarizeModeBatch    = "batch"
+	SummarizeModeStandard = "standard"
+)
+
 // ModelPricing holds pricing information for a service. The token rates are a
 // matrix: the input/output rates are the text rates, and every modality with a
 // rate of its own overrides them. A modality without a rate is billed as text,
@@ -61,11 +67,19 @@ type InsightsConfig struct {
 	Services  map[ServiceType]*ServiceConfig     `yaml:"services"`
 }
 
-// Validate rejects an ai_agent setup that the configured provider cannot serve,
+// Validate rejects a service setup that the configured provider cannot serve,
 // so a misconfigured instance fails at startup instead of on its first session.
 func (ic *InsightsConfig) Validate() error {
 	if ic == nil || !ic.Enabled {
 		return nil
+	}
+
+	// An unknown mode would silently fall back to batch.
+	if summarizing, ok := ic.Services[ServiceTypeMeetingSummarizing]; ok && summarizing != nil && summarizing.Provider == ProviderGoogle {
+		mode := strings.TrimSpace(summarizing.GetOptionsString("summarize_mode", ""))
+		if mode != "" && !strings.EqualFold(mode, SummarizeModeBatch) && !strings.EqualFold(mode, SummarizeModeStandard) {
+			return fmt.Errorf("insights.services.meeting_summarizing: summarize_mode %q is not supported by the google provider, allowed values are %q and %q", mode, SummarizeModeBatch, SummarizeModeStandard)
+		}
 	}
 
 	aiAgent, ok := ic.Services[ServiceTypeAIAgent]
@@ -136,6 +150,17 @@ func VisionDisabled(service *ServiceConfig) bool {
 
 func optionIsNone(value string) bool {
 	return strings.EqualFold(strings.TrimSpace(value), "none")
+}
+
+// SummarizeMode returns the summarize_mode of a service, batch when unset or unknown.
+func SummarizeMode(service *ServiceConfig) string {
+	if service == nil {
+		return SummarizeModeBatch
+	}
+	if strings.EqualFold(strings.TrimSpace(service.GetOptionsString("summarize_mode", "")), SummarizeModeStandard) {
+		return SummarizeModeStandard
+	}
+	return SummarizeModeBatch
 }
 
 func (sc *ServiceConfig) GetIntOption(key string, fallback int) int {

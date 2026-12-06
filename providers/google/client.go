@@ -10,6 +10,7 @@ import (
 
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
+	"github.com/redis/go-redis/v9"
 	"github.com/sirupsen/logrus"
 	"google.golang.org/genai"
 )
@@ -20,6 +21,8 @@ type GoogleProvider struct {
 	account *insights.ProviderAccount
 	service *insights.ServiceConfig
 	logger  *logrus.Entry
+	// redis holds the job state of the standard summarize mode.
+	redis redis.UniversalClient
 
 	// transcribeDial and translate are replaced in tests to avoid real calls.
 	transcribeDial liveTranscriptionDialer
@@ -42,8 +45,8 @@ var (
 	_ insights.ToolTextChatProvider = (*GoogleProvider)(nil)
 )
 
-// NewProvider creates a new Google AI provider.
-func NewProvider(ctx context.Context, providerAccount *insights.ProviderAccount, serviceConfig *insights.ServiceConfig, log *logrus.Entry) (insights.Provider, error) {
+// NewProvider creates a new Google AI provider; redis is only used by the standard summarize mode.
+func NewProvider(ctx context.Context, providerAccount *insights.ProviderAccount, serviceConfig *insights.ServiceConfig, log *logrus.Entry, rds ...redis.UniversalClient) (insights.Provider, error) {
 	if providerAccount.Credentials.APIKey == "" {
 		return nil, fmt.Errorf("google provider requires api_key")
 	}
@@ -60,12 +63,16 @@ func NewProvider(ctx context.Context, providerAccount *insights.ProviderAccount,
 		return nil, fmt.Errorf("failed to create genai client: %w", err)
 	}
 
-	return &GoogleProvider{
+	provider := &GoogleProvider{
 		client:  client,
 		account: providerAccount,
 		service: serviceConfig,
 		logger:  log,
-	}, nil
+	}
+	if len(rds) > 0 {
+		provider.redis = rds[0]
+	}
+	return provider, nil
 }
 
 // serviceOption reads an option without requiring a configured service block.

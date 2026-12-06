@@ -71,7 +71,7 @@ func NewProvider(args *ProviderArgs) (insights.Provider, error) {
 	case insights.ProviderAzure:
 		return azure.NewProvider(args.ProviderAccount, args.ServiceConfig, log)
 	case insights.ProviderGoogle:
-		return google.NewProvider(args.Ctx, args.ProviderAccount, args.ServiceConfig, log)
+		return google.NewProvider(args.Ctx, args.ProviderAccount, args.ServiceConfig, log, args.RDS)
 	case insights.ProviderOpenAI:
 		return openai.NewProvider(args.Ctx, args.ProviderAccount, args.ServiceConfig, log, args.RDS)
 	default:
