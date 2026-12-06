@@ -129,7 +129,7 @@ func (p *OpenAIProvider) transcribeFile(ctx context.Context, filePath string) (s
 		return "", 0, fmt.Errorf("failed to stat file: %w", err)
 	}
 
-	model := insights.ResolveOptionDefault(p.service.GetOptionsString("transcription_model", string(sdk.AudioModelGPT4oTranscribe)), string(sdk.AudioModelGPT4oTranscribe))
+	model := insights.ResolveOptionDefault(p.service.GetOptionsString("transcription_model", string(sdk.AudioModelGPTTranscribe)), string(sdk.AudioModelGPTTranscribe))
 
 	if fileInfo.Size() <= safeChunkSizeBytes {
 		return p.executeSingleTranscription(ctx, filePath, model, false)

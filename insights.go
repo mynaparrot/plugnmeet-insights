@@ -177,6 +177,43 @@ type SynthesisTaskOptions struct {
 	Voice    string `json:"voice"`
 }
 
+// SynthesizedSpeechUsage is the usage of one synthesis request, reported by the providers that bill tokens instead of characters.
+type SynthesizedSpeechUsage struct {
+	Model             string
+	InputTokens       uint32
+	CachedInputTokens uint32
+	TextOutputTokens  uint32
+	AudioOutputTokens uint32
+}
+
+// SynthesisUsageReporter is implemented by the synthesis streams that can report the usage of the request they streamed.
+// Providers that cannot must not implement it; the caller then keeps the character-based accounting.
+type SynthesisUsageReporter interface {
+	// SynthesisUsage returns the usage of the completed request, false when the request produced none.
+	SynthesisUsage() (*SynthesizedSpeechUsage, bool)
+}
+
+// ErrSynthesisSessionUnsupported reports that a provider keeps no persistent synthesis session,
+// so the caller synthesizes one request per text through Provider.SynthesizeText.
+var ErrSynthesisSessionUnsupported = errors.New("insights: persistent synthesis session is not supported")
+
+// SynthesisSession is a provider-created synthesis session, fixed to one context, language and voice.
+// It streams a single text at a time and is not safe for concurrent use.
+type SynthesisSession interface {
+	// Synthesize synthesizes text and returns the stream of its audio.
+	Synthesize(text string) (io.ReadCloser, error)
+	// Close releases the session, its connections and any request in flight. It is idempotent.
+	io.Closer
+}
+
+// SynthesisSessionFactory is implemented by the providers that can keep one synthesis session open
+// across requests, typically to reuse a connection. Providers that cannot must not implement it.
+type SynthesisSessionFactory interface {
+	// OpenSynthesisSession creates the session of a language and a voice, or returns
+	// ErrSynthesisSessionUnsupported when the configuration has no persistent session.
+	OpenSynthesisSession(ctx context.Context, language, voice string) (SynthesisSession, error)
+}
+
 type SummarizeJobPayload struct {
 	RoomTableId uint64 `json:"room_table_id"`
 	RoomId      string `json:"room_id"`

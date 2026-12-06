@@ -1,8 +1,10 @@
 package insightsservice
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -93,9 +95,20 @@ func BuildChatTranslationUsageMetadata(insightsCfg *insights.InsightsConfig, usa
 	}, totalChars
 }
 
-// BuildSynthesizedSpeechUsageMetadata prices the synthesized characters of a room.
+// BuildSynthesizedSpeechUsageMetadata prices the synthesized speech of a room: the token usage of its Realtime requests,
+// or the characters of a character-priced one.
 func BuildSynthesizedSpeechUsageMetadata(insightsCfg *insights.InsightsConfig, usageMap map[string]int64, log *logrus.Entry) (metadata *plugnmeet.RoomArtifactMetadata, totalChars int64) {
 	totalChars, _ = usageMap[insightsstore.TotalUsageField]
+
+	// A Realtime room carries the usage and the price its requests booked, so the
+	// artifact matches the live cost without pricing the characters again.
+	if tokenUsage := synthesizedSpeechTokenUsage(usageMap); tokenUsage != nil {
+		return &plugnmeet.RoomArtifactMetadata{
+			UsageDetails: &plugnmeet.RoomArtifactMetadata_TokenUsage{
+				TokenUsage: tokenUsage,
+			},
+		}, totalChars
+	}
 
 	var cost float64
 	pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeSpeechSynthesis, "default")
@@ -115,6 +128,98 @@ func BuildSynthesizedSpeechUsageMetadata(insightsCfg *insights.InsightsConfig, u
 			},
 		},
 	}, totalChars
+}
+
+// synthesizedSpeechTokenUsage reads the token usage and the booked price of the
+// Realtime synthesis requests of a room, nil when it bills per character.
+func synthesizedSpeechTokenUsage(usageMap map[string]int64) *plugnmeet.RoomArtifactTokenUsage {
+	// A token-priced room keeps its token usage even when no request reported
+	// one, so its characters are never charged. A room of the old records has
+	// the request counter only, a character-priced room neither.
+	if usageMap[insightsstore.TTSUsageRealtimeTokenPriced] <= 0 && usageMap[insightsstore.TTSUsageRealtimeRequests] <= 0 {
+		return nil
+	}
+
+	promptTokens := usageMap[insightsstore.TTSUsageRealtimeInputTokens]
+	completionTokens := usageMap[insightsstore.TTSUsageRealtimeTextOutputTokens] +
+		usageMap[insightsstore.TTSUsageRealtimeAudioOutputTokens]
+	promptCost := float64(usageMap[insightsstore.TTSUsageRealtimePromptCostMicros]) / 1000000
+	completionCost := float64(usageMap[insightsstore.TTSUsageRealtimeCompletionCostMicros]) / 1000000
+
+	return &plugnmeet.RoomArtifactTokenUsage{
+		PromptTokens:                  clampToUint32(uint64(max(promptTokens, 0))),
+		CompletionTokens:              clampToUint32(uint64(max(completionTokens, 0))),
+		TotalTokens:                   clampToUint32(uint64(max(promptTokens+completionTokens, 0))),
+		Breakdown:                     usageMap,
+		PromptTokensEstimatedCost:     roundAndPointer(promptCost, 6),
+		CompletionTokensEstimatedCost: roundAndPointer(completionCost, 6),
+		TotalTokensEstimatedCost:      roundAndPointer(promptCost+completionCost, 6),
+	}
+}
+
+// synthesizedSpeechCost prices one Realtime synthesis request with the token
+// rates of its model, per modality. A Realtime request is never billed per
+// character, so a config that prices characters only charges nothing.
+func synthesizedSpeechCost(insightsCfg *insights.InsightsConfig, usage *insights.SynthesizedSpeechUsage, log *logrus.Entry) (promptCost, completionCost float64) {
+	if usage == nil {
+		return 0, 0
+	}
+
+	pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeSpeechSynthesis, usage.Model)
+	if err != nil {
+		log.WithError(err).Warnf("could not calculate the cost for speech-synthesis model %q", usage.Model)
+		return 0, 0
+	}
+
+	rates, ok := resolveAIAgentRates(pricing)
+	if !ok {
+		log.Warnf("the speech-synthesis pricing of model %q configures no token rate; its Realtime token usage is not charged (character prices do not apply)", usage.Model)
+		return 0, 0
+	}
+
+	counts := aiAgentTokenCounts{
+		input:       uint64(usage.InputTokens),
+		output:      uint64(usage.TextOutputTokens) + uint64(usage.AudioOutputTokens),
+		cachedInput: uint64(usage.CachedInputTokens),
+		audioOutput: uint64(usage.AudioOutputTokens),
+	}.clamped()
+	return rates.cost(counts.modalities())
+}
+
+// bookRealtimeSynthesisUsage books the usage of one completed Realtime synthesis
+// request exactly once: its live cost and the usage its artifact prices.
+func bookRealtimeSynthesisUsage(ctx context.Context, store *insightsstore.Store, insightsCfg *insights.InsightsConfig, roomId string, usage *insights.SynthesizedSpeechUsage, log *logrus.Entry) {
+	if store == nil || usage == nil {
+		return
+	}
+	if log == nil {
+		log = logrus.NewEntry(logrus.StandardLogger())
+	}
+
+	promptCost, completionCost := synthesizedSpeechCost(insightsCfg, usage, log)
+	promptCost, completionCost = roundCost(promptCost), roundCost(completionCost)
+
+	if err := store.AddTTSServiceTokenUsage(ctx, roomId, insightsstore.TTSServiceTokenUsage{
+		InputTokens:       int64(usage.InputTokens),
+		CachedInputTokens: int64(usage.CachedInputTokens),
+		TextOutputTokens:  int64(usage.TextOutputTokens),
+		AudioOutputTokens: int64(usage.AudioOutputTokens),
+		PromptCost:        promptCost,
+		CompletionCost:    completionCost,
+	}); err != nil {
+		log.WithError(err).Error("failed to update the TTS token usage")
+	}
+
+	if total := promptCost + completionCost; total > 0 {
+		if err := store.IncrInsightsLiveCost(ctx, roomId, insightsstore.LiveCostFieldTTS, total); err != nil {
+			log.WithError(err).Error("failed to update TTS live cost")
+		}
+	}
+}
+
+// roundCost keeps a booked price at the precision the artifacts report.
+func roundCost(cost float64) float64 {
+	return math.Round(cost*1000000) / 1000000
 }
 
 // BuildSpeechTranscriptionUsageMetadata prices the transcribed seconds of a room

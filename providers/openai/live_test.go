@@ -129,7 +129,7 @@ func TestBuildLiveSessionConfig(t *testing.T) {
 
 	cfg := buildLiveSessionConfig(defaultLiveModel, testLiveDelegationModel, "marin", opts)
 
-	if cfg.Model != live.SessionConfigModelGPTLive1 {
+	if cfg.Model != live.SessionConfigModelGPTLive1_1 {
 		t.Fatalf("unexpected model: %s", cfg.Model)
 	}
 	if cfg.Instructions.Or("") != "You are a tutor." {

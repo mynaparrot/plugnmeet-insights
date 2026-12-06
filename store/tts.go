@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"strconv"
 
 	"github.com/redis/go-redis/v9"
@@ -11,6 +12,20 @@ import (
 
 const (
 	TTSServiceRedisKey = Prefix + "insights:ttsService"
+
+	// Realtime token-usage fields of the TTS usage hash. A room whose synthesis bills per character never carries them,
+	// so existing records stay valid.
+
+	TTSUsageRealtimeRequests             = "realtime:requests"
+	TTSUsageRealtimeInputTokens          = "realtime:input_tokens"
+	TTSUsageRealtimeCachedInputTokens    = "realtime:cached_input_tokens"
+	TTSUsageRealtimeTextOutputTokens     = "realtime:text_output_tokens"
+	TTSUsageRealtimeAudioOutputTokens    = "realtime:audio_output_tokens"
+	TTSUsageRealtimePromptCostMicros     = "realtime:prompt_cost_micros"
+	TTSUsageRealtimeCompletionCostMicros = "realtime:completion_cost_micros"
+	// TTSUsageRealtimeTokenPriced marks a room whose synthesis bills per token,
+	// so its usage stays token priced even when no request reported any.
+	TTSUsageRealtimeTokenPriced = "realtime:token_priced"
 )
 
 func (s *Store) UpdateTTSServiceUsage(ctx context.Context, roomId, userId, language string, incBy int) error {
@@ -22,6 +37,64 @@ func (s *Store) UpdateTTSServiceUsage(ctx context.Context, roomId, userId, langu
 	pipe.Expire(ctx, key, s.defaultTTL)
 	_, err := pipe.Exec(ctx)
 	return err
+}
+
+// TTSServiceTokenUsage is the usage and the booked price of one completed
+// Realtime synthesis request.
+type TTSServiceTokenUsage struct {
+	InputTokens       int64
+	CachedInputTokens int64
+	TextOutputTokens  int64
+	AudioOutputTokens int64
+	PromptCost        float64
+	CompletionCost    float64
+}
+
+// AddTTSServiceTokenUsage books the token usage of one completed Realtime
+// synthesis request next to the character counts of the room.
+func (s *Store) AddTTSServiceTokenUsage(ctx context.Context, roomId string, usage TTSServiceTokenUsage) error {
+	key := fmt.Sprintf("%s:%s:usage", TTSServiceRedisKey, roomId)
+	pipe := s.rc.TxPipeline()
+	pipe.HIncrBy(ctx, key, TTSUsageRealtimeRequests, 1)
+	for _, field := range []struct {
+		key   string
+		value int64
+	}{
+		{TTSUsageRealtimeInputTokens, usage.InputTokens},
+		{TTSUsageRealtimeCachedInputTokens, usage.CachedInputTokens},
+		{TTSUsageRealtimeTextOutputTokens, usage.TextOutputTokens},
+		{TTSUsageRealtimeAudioOutputTokens, usage.AudioOutputTokens},
+		{TTSUsageRealtimePromptCostMicros, costMicros(usage.PromptCost)},
+		{TTSUsageRealtimeCompletionCostMicros, costMicros(usage.CompletionCost)},
+	} {
+		if field.value != 0 {
+			pipe.HIncrBy(ctx, key, field.key, field.value)
+		}
+	}
+	pipe.Expire(ctx, key, s.defaultTTL)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// MarkTTSServiceTokenPriced records that the synthesis of a room bills per
+// token, so its usage is never priced per character even when no request
+// reported a usage. Marking is idempotent.
+func (s *Store) MarkTTSServiceTokenPriced(ctx context.Context, roomId string) error {
+	key := fmt.Sprintf("%s:%s:usage", TTSServiceRedisKey, roomId)
+	pipe := s.rc.TxPipeline()
+	pipe.HSet(ctx, key, TTSUsageRealtimeTokenPriced, 1)
+	pipe.Expire(ctx, key, s.defaultTTL)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// costMicros rounds a price to the millionth of a unit, the precision the
+// artifacts report.
+func costMicros(cost float64) int64 {
+	if cost <= 0 {
+		return 0
+	}
+	return int64(math.Round(cost * 1000000))
 }
 
 // GetTTSServiceUserUsage retrieves the TTS usage for a single user.

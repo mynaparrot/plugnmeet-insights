@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	defaultLiveModel     = string(live.SessionConfigModelGPTLive1)
+	defaultLiveModel     = string(live.SessionConfigModelGPTLive1_1)
 	liveAudioSampleRate  = 24000
 	liveHandshakeTimeout = 15 * time.Second
 	liveCloseTimeout     = 2 * time.Second

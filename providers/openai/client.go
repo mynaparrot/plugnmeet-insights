@@ -181,7 +181,14 @@ func (p *OpenAIProvider) SynthesizeText(ctx context.Context, options []byte) (io
 		}
 	}
 
-	return synthesizeText(ctx, p.openAiClient, p.service, opts.Text, opts.Language, opts.Voice)
+	// A Realtime model streams a dedicated session per request; every other model,
+	// including self-hosted OpenAI-compatible names, keeps the Speech endpoint.
+	model := resolveSynthesisModel(p.service)
+	if IsRealtimeSynthesisModel(model) {
+		return p.synthesizeRealtime(ctx, model, opts)
+	}
+
+	return synthesizeText(ctx, p.openAiClient, p.service, model, opts.Text, opts.Language, opts.Voice)
 }
 
 // GetSupportedLanguages implements the insights.Provider interface.
