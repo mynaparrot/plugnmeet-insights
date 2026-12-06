@@ -61,6 +61,34 @@ type InsightsConfig struct {
 	Services  map[ServiceType]*ServiceConfig     `yaml:"services"`
 }
 
+// Validate rejects an ai_agent setup that the configured provider cannot serve,
+// so a misconfigured instance fails at startup instead of on its first session.
+func (ic *InsightsConfig) Validate() error {
+	if ic == nil || !ic.Enabled {
+		return nil
+	}
+
+	aiAgent, ok := ic.Services[ServiceTypeAIAgent]
+	if !ok || aiAgent == nil {
+		return nil
+	}
+	if _, _, err := ic.GetProviderAccountForService(ServiceTypeAIAgent); err != nil {
+		return err
+	}
+	if aiAgent.Provider != ProviderOpenAI {
+		return nil
+	}
+
+	model := strings.TrimSpace(aiAgent.GetOptionsString("live_model", aiAgent.GetOptionsString("realtime_model", aiAgent.GetOptionsString("model", ""))))
+	if !strings.HasPrefix(strings.ToLower(model), "gpt-live") && strings.TrimSpace(aiAgent.GetOptionsString("live_model", "")) == "" {
+		return nil
+	}
+	if strings.TrimSpace(aiAgent.GetOptionsString("delegation_model", "")) == "" {
+		return fmt.Errorf("insights.services.ai_agent: delegation_model is required when using OpenAI live model %q", model)
+	}
+	return nil
+}
+
 // ProviderAccount defines a single, uniquely identified set of credentials for a provider.
 type ProviderAccount struct {
 	ID          string                 `yaml:"id"`
@@ -146,26 +174,25 @@ func (sc *ServiceConfig) GetVoiceMappings() map[string]string {
 	return mappings
 }
 
-// CredentialsConfig now only contains the most common credential fields.
-// can use the Options field if needed extra data
+// CredentialsConfig now only contains the most common credential fields. Can use the Options field if needed extra data
 type CredentialsConfig struct {
 	APIKey string `yaml:"api_key"`
 	Region string `yaml:"region"`
 }
 
 // GetProviderAccountForService is a helper to find the correct provider account configuration for a given service.
-func (c *InsightsConfig) GetProviderAccountForService(serviceType ServiceType) (*ProviderAccount, *ServiceConfig, error) {
-	if c == nil {
+func (ic *InsightsConfig) GetProviderAccountForService(serviceType ServiceType) (*ProviderAccount, *ServiceConfig, error) {
+	if ic == nil {
 		return nil, nil, fmt.Errorf("insights config is not enabled")
 	}
 	// 1. Get the service configuration
-	serviceConfig, configOk := c.Services[serviceType]
+	serviceConfig, configOk := ic.Services[serviceType]
 	if !configOk {
 		return nil, nil, fmt.Errorf("service '%s' is not defined in config", serviceType)
 	}
 
 	// 2. Get the list of accounts for the provider type
-	providerAccounts, providerOk := c.Providers[serviceConfig.Provider]
+	providerAccounts, providerOk := ic.Providers[serviceConfig.Provider]
 	if !providerOk {
 		return nil, nil, fmt.Errorf("provider '%s' (referenced by service '%s') is not defined in config", serviceConfig.Provider, serviceType)
 	}
@@ -182,11 +209,11 @@ func (c *InsightsConfig) GetProviderAccountForService(serviceType ServiceType) (
 
 // GetProviderAccount returns the first configured account for providerType
 // (or the account matching accountID when non-empty).
-func (c *InsightsConfig) GetProviderAccount(providerType ProviderType, accountID string) (*ProviderAccount, error) {
-	if c == nil {
+func (ic *InsightsConfig) GetProviderAccount(providerType ProviderType, accountID string) (*ProviderAccount, error) {
+	if ic == nil {
 		return nil, fmt.Errorf("insights config is not enabled")
 	}
-	accounts, ok := c.Providers[providerType]
+	accounts, ok := ic.Providers[providerType]
 	if !ok || len(accounts) == 0 {
 		return nil, fmt.Errorf("provider '%s' is not defined in config", providerType)
 	}
@@ -206,12 +233,12 @@ func (c *InsightsConfig) GetProviderAccount(providerType ProviderType, accountID
 // configured for the service, in the given order. A service can price usage by
 // role (e.g. "realtime_model") or by concrete model name. If none of the keys
 // matches, it falls back to the "default" price.
-func (c *InsightsConfig) GetServiceModelPricing(serviceType ServiceType, pricingKeys ...string) (*ModelPricing, error) {
-	if c == nil {
+func (ic *InsightsConfig) GetServiceModelPricing(serviceType ServiceType, pricingKeys ...string) (*ModelPricing, error) {
+	if ic == nil {
 		return nil, fmt.Errorf("insights config is not enabled")
 	}
 	// 1. Get the service configuration
-	serviceConfig, configOk := c.Services[serviceType]
+	serviceConfig, configOk := ic.Services[serviceType]
 	if !configOk {
 		return nil, fmt.Errorf("service '%s' is not defined in config", serviceType)
 	}
