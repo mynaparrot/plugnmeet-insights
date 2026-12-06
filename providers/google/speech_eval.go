@@ -3,7 +3,6 @@ package google
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/mynaparrot/plugnmeet-insights"
 	"google.golang.org/genai"
@@ -64,7 +63,7 @@ func resolveSpeechEvalModel(service *insights.ServiceConfig) (string, error) {
 	if insights.SpeechEvalDisabled(service) {
 		return "", fmt.Errorf("speech evaluation is disabled by the speech_eval_model option")
 	}
-	if model := strings.TrimSpace(serviceOptionString(service, "speech_eval_model", "")); model != "" {
+	if model := insights.ResolveOptionDefault(serviceOptionString(service, "speech_eval_model", ""), ""); model != "" {
 		return model, nil
 	}
 

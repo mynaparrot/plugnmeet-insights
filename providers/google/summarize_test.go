@@ -33,6 +33,7 @@ type summarizeStub struct {
 	batchCreates int
 	generates    int
 	deletedFiles []string
+	models       []string
 }
 
 func newSummarizeStub(t *testing.T) *summarizeStub {
@@ -59,11 +60,13 @@ func (s *summarizeStub) handle(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, `{"name":"files/created"}`)
 	case strings.HasSuffix(r.URL.Path, ":batchGenerateContent"):
 		s.count(&s.batchCreates)
+		s.recordModel(r.URL.Path)
 		writeJSON(w, `{"name":"batches/1","metadata":{"state":"JOB_STATE_PENDING"}}`)
 	case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/batches/"):
 		writeJSON(w, `{"name":"batches/1","metadata":{"state":"JOB_STATE_PENDING"}}`)
 	case strings.HasSuffix(r.URL.Path, ":generateContent"):
 		s.count(&s.generates)
+		s.recordModel(r.URL.Path)
 		if s.generateDelay > 0 {
 			time.Sleep(s.generateDelay)
 		}
@@ -97,6 +100,27 @@ func (s *summarizeStub) counts() (uploads, batchCreates, generates int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.uploads, s.batchCreates, s.generates
+}
+
+// recordModel keeps the model the request path names.
+func (s *summarizeStub) recordModel(path string) {
+	model := ""
+	if i := strings.LastIndex(path, "models/"); i >= 0 {
+		model = path[i+len("models/"):]
+	}
+	if i := strings.Index(model, ":"); i >= 0 {
+		model = model[:i]
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.models = append(s.models, model)
+}
+
+func (s *summarizeStub) calledModels() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.models...)
 }
 
 func (s *summarizeStub) deleted() []string {
@@ -211,6 +235,50 @@ func TestStartBatchSummarizeSelectsTheMode(t *testing.T) {
 			}
 			if uploads != 1 || batchCreates != 0 || generates != 1 {
 				t.Errorf("uploads = %d, batchCreates = %d, generates = %d, want 1, 0 and 1", uploads, batchCreates, generates)
+			}
+		})
+	}
+}
+
+// TestStartBatchSummarizeResolvesTheModel checks both modes, which upload the
+// model name the caller passed.
+func TestStartBatchSummarizeResolvesTheModel(t *testing.T) {
+	tests := []struct {
+		name      string
+		mode      string
+		model     string
+		wantModel string
+	}{
+		{name: "batch falls back on a blank model", mode: "batch", model: "", wantModel: DefaultChatModel},
+		{name: "batch falls back on the default keyword", mode: "batch", model: "default", wantModel: DefaultChatModel},
+		{name: "standard falls back on a mixed case default keyword", mode: "standard", model: " DeFaUlT ", wantModel: DefaultChatModel},
+		{name: "batch keeps an explicit model and trims it", mode: "batch", model: " gemini-custom-summary ", wantModel: "gemini-custom-summary"},
+		{name: "standard keeps an explicit model and trims it", mode: "standard", model: " gemini-custom-summary ", wantModel: "gemini-custom-summary"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stub := newSummarizeStub(t)
+			rds := redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+			t.Cleanup(func() { _ = rds.Close() })
+			provider := newSummarizeTestProvider(t, stub, map[string]interface{}{"summarize_mode": tt.mode}, rds)
+
+			jobId, _, err := provider.StartBatchSummarizeAudioFile(context.Background(), writeTestMeetingAudio(t), tt.model, "")
+			if err != nil {
+				t.Fatalf("StartBatchSummarizeAudioFile() error = %v", err)
+			}
+			if tt.mode == "standard" {
+				waitForJobStatus(t, provider, jobId, insights.BatchJobStatusCompleted)
+			}
+
+			models := stub.calledModels()
+			if len(models) == 0 {
+				t.Fatal("no summarize request was sent")
+			}
+			for _, got := range models {
+				if got != tt.wantModel {
+					t.Errorf("request model = %q, want %q", got, tt.wantModel)
+				}
 			}
 		})
 	}

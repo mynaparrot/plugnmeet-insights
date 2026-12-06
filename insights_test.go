@@ -6,6 +6,32 @@ import (
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 )
 
+func TestResolveOptionDefault(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		fallback string
+		want     string
+	}{
+		{name: "unset falls back", value: "", fallback: "gemini-3.8-flash", want: "gemini-3.8-flash"},
+		{name: "blank falls back", value: "   ", fallback: "gemini-3.8-flash", want: "gemini-3.8-flash"},
+		{name: "default keyword falls back", value: "default", fallback: "gemini-3.8-flash", want: "gemini-3.8-flash"},
+		{name: "mixed case keyword falls back", value: " DeFaUlT ", fallback: "gemini-3.8-flash", want: "gemini-3.8-flash"},
+		{name: "trims an explicit value", value: "  gemini-3.8-Flash  ", fallback: "gpt-5.4-mini", want: "gemini-3.8-Flash"},
+		{name: "keeps a name that only starts with the keyword", value: "default-voice", fallback: "alloy", want: "default-voice"},
+		{name: "keeps none", value: "none", fallback: "gpt-transcribe", want: "none"},
+		{name: "keeps an empty fallback", value: "default", fallback: "", want: ""},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := ResolveOptionDefault(tt.value, tt.fallback); got != tt.want {
+				t.Fatalf("ResolveOptionDefault(%q, %q) = %q, want %q", tt.value, tt.fallback, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestAIAgentServiceTypeRoundTrip(t *testing.T) {
 	serviceType, err := ToServiceType(plugnmeet.InsightsServiceType_INSIGHTS_SERVICE_TYPE_AI_AGENT)
 	if err != nil {
@@ -65,6 +91,32 @@ func TestInsightsConfigValidate(t *testing.T) {
 		{"live model with delegation", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
 			"realtime_model":   "gpt-live-1",
 			"delegation_model": "gpt-5.4-mini",
+		}), false},
+		// The runtime resolves "default" to the built-in realtime model, so that
+		// keyword must not require a delegation model.
+		{"live_model default uses the built-in realtime model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model": "default",
+		}), false},
+		{"realtime_model default uses the built-in realtime model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"realtime_model": " DEFAULT ",
+		}), false},
+		// A live model with a "default" or blank delegation model has none at
+		// runtime, so startup must refuse it.
+		{"live model with a default delegation model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model":       "gpt-live-1.1",
+			"delegation_model": "default",
+		}), true},
+		{"live model with a blank delegation model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model":       "gpt-live-1.1",
+			"delegation_model": "   ",
+		}), true},
+		{"live_model wins over realtime_model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model":     "gpt-realtime-2.1-mini",
+			"realtime_model": "gpt-live-1",
+		}), false},
+		{"live_model default wins over a live realtime_model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model":     "default",
+			"realtime_model": "gpt-live-1",
 		}), false},
 		{"other provider is not validated", aiAgentConfig(ProviderGoogle, map[string]interface{}{"realtime_model": "gpt-live-1"}), false},
 		{"meeting summarizing without a mode", summarizeConfig(ProviderGoogle, nil), false},

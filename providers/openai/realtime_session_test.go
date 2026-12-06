@@ -120,6 +120,14 @@ func TestResolveRealtimeModel(t *testing.T) {
 			}},
 			want: "gpt-live-1",
 		},
+		{name: "a blank model falls back to the built-in model", model: "   ", want: defaultRealtimeAgentModel},
+		{name: "the default keyword falls back to the built-in model", model: "default", want: defaultRealtimeAgentModel},
+		{name: "a mixed case default keyword falls back to the built-in model", model: " DeFaUlT ", want: defaultRealtimeAgentModel},
+		{
+			name:    "a default keyword in the service options falls back to the built-in model",
+			service: &insights.ServiceConfig{Options: map[string]interface{}{"realtime_model": " DEFAULT "}},
+			want:    defaultRealtimeAgentModel,
+		},
 	}
 
 	for _, tc := range tests {
@@ -129,6 +137,28 @@ func TestResolveRealtimeModel(t *testing.T) {
 				t.Fatalf("resolveRealtimeModel(%q) = %q, want %q", tc.model, got, tc.want)
 			}
 		})
+	}
+}
+
+// TestResolveInputTranscriptionModel defaults blank and "default" values to the
+// built-in model while the values that disable transcription stay untouched.
+func TestResolveInputTranscriptionModel(t *testing.T) {
+	tests := map[string]string{
+		"":                    defaultRealtimeInputTranscriptionModel,
+		"   ":                 defaultRealtimeInputTranscriptionModel,
+		"default":             defaultRealtimeInputTranscriptionModel,
+		" DeFaUlT ":           defaultRealtimeInputTranscriptionModel,
+		" gpt-4o-transcribe ": "gpt-4o-transcribe",
+		"none":                "none",
+		"NONE":                "NONE",
+		"disabled":            "disabled",
+		"off":                 "off",
+	}
+
+	for model, want := range tests {
+		if got := resolveInputTranscriptionModel(model); got != want {
+			t.Errorf("resolveInputTranscriptionModel(%q) = %q, want %q", model, got, want)
+		}
 	}
 }
 

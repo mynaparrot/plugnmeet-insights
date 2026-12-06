@@ -3,12 +3,16 @@ package insightsservice
 import (
 	"context"
 	"errors"
+	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/livekit/media-sdk"
 	"github.com/mynaparrot/plugnmeet-insights"
+	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/sirupsen/logrus"
 )
 
@@ -802,4 +806,374 @@ func waitClosed(t *testing.T, s *fakeTranscriptionStream) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatal("stream was not closed")
+}
+
+// The synthesis worker owns one Realtime session per language and voice, falls
+// back to one request per text, and books token-priced usage.
+
+// fakeSynthesisSession records what a worker keeps in one session.
+type fakeSynthesisSession struct {
+	mu       sync.Mutex
+	texts    []string
+	closures int
+}
+
+func (s *fakeSynthesisSession) Synthesize(text string) (io.ReadCloser, error) {
+	s.mu.Lock()
+	s.texts = append(s.texts, text)
+	s.mu.Unlock()
+
+	return io.NopCloser(strings.NewReader("session audio")), nil
+}
+
+func (s *fakeSynthesisSession) Close() error {
+	s.mu.Lock()
+	s.closures++
+	s.mu.Unlock()
+
+	return nil
+}
+
+func (s *fakeSynthesisSession) synthesized() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return append([]string(nil), s.texts...)
+}
+
+func (s *fakeSynthesisSession) closeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.closures
+}
+
+// fakeSynthesisProvider offers a persistent session; the embedded interface keeps
+// the test on the methods a worker uses.
+type fakeSynthesisProvider struct {
+	insights.Provider
+
+	session   *fakeSynthesisSession
+	openError error
+
+	mu      sync.Mutex
+	opened  []string
+	oneShot []string
+}
+
+func (p *fakeSynthesisProvider) OpenSynthesisSession(ctx context.Context, language, voice string) (insights.SynthesisSession, error) {
+	p.mu.Lock()
+	p.opened = append(p.opened, language+"/"+voice)
+	p.mu.Unlock()
+
+	if p.openError != nil {
+		return nil, p.openError
+	}
+
+	return p.session, nil
+}
+
+func (p *fakeSynthesisProvider) SynthesizeText(ctx context.Context, options []byte) (io.ReadCloser, error) {
+	p.mu.Lock()
+	p.oneShot = append(p.oneShot, string(options))
+	p.mu.Unlock()
+
+	return io.NopCloser(strings.NewReader("one request audio")), nil
+}
+
+func (p *fakeSynthesisProvider) openedSessions() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return append([]string(nil), p.opened...)
+}
+
+func (p *fakeSynthesisProvider) oneShotRequests() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return append([]string(nil), p.oneShot...)
+}
+
+// legacySynthesisProvider has no session factory at all.
+type legacySynthesisProvider struct {
+	insights.Provider
+
+	mu      sync.Mutex
+	oneShot []string
+}
+
+func (p *legacySynthesisProvider) SynthesizeText(ctx context.Context, options []byte) (io.ReadCloser, error) {
+	p.mu.Lock()
+	p.oneShot = append(p.oneShot, string(options))
+	p.mu.Unlock()
+
+	return io.NopCloser(strings.NewReader("one request audio")), nil
+}
+
+func (p *legacySynthesisProvider) oneShotRequests() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return append([]string(nil), p.oneShot...)
+}
+
+// newTestTTSWorker builds the provider-facing part of a worker, without LiveKit.
+func newTestTTSWorker(provider insights.Provider) *ttsWorker {
+	return &ttsWorker{
+		ctx:      context.Background(),
+		provider: provider,
+		language: "German",
+		voice:    "cedar",
+		logger:   testLogger(),
+	}
+}
+
+// The worker keeps one session per language and voice, uses it for every queued
+// text, and owns its Close.
+func TestWorkerKeepsOneSynthesisSession(t *testing.T) {
+	session := &fakeSynthesisSession{}
+	provider := &fakeSynthesisProvider{session: session}
+	worker := newTestTTSWorker(provider)
+
+	opened, closeSession := worker.openSynthesisSession(worker.logger)
+	if opened == nil {
+		t.Fatal("the provider must open a session")
+	}
+	if got := provider.openedSessions(); len(got) != 1 || got[0] != "German/cedar" {
+		t.Errorf("opened sessions = %v, want one for German/cedar", got)
+	}
+	if got := session.closeCount(); got != 0 {
+		t.Errorf("the session was closed %d times while the worker runs", got)
+	}
+
+	for _, text := range []string{"first", "second"} {
+		stream, err := worker.synthesize(opened, text, nil)
+		if err != nil {
+			t.Fatalf("synthesize(%q) error = %v", text, err)
+		}
+		_ = stream.Close()
+	}
+	if got := session.synthesized(); len(got) != 2 || got[0] != "first" || got[1] != "second" {
+		t.Errorf("synthesized texts = %v, want both queued texts", got)
+	}
+	if got := provider.oneShotRequests(); len(got) != 0 {
+		t.Errorf("the provider synthesized %d requests of its own, want none", len(got))
+	}
+
+	closeSession()
+	if got := session.closeCount(); got != 1 {
+		t.Errorf("the session was closed %d times by the worker, want 1", got)
+	}
+}
+
+// A provider without a session factory keeps one request per text.
+func TestWorkerFallsBackToOneRequestPerText(t *testing.T) {
+	provider := &legacySynthesisProvider{}
+	worker := newTestTTSWorker(provider)
+
+	session, closeSession := worker.openSynthesisSession(worker.logger)
+	if session != nil {
+		t.Fatal("a provider without a session factory must not open a session")
+	}
+	closeSession()
+
+	options := []byte(`{"text":"hello","language":"German","voice":"cedar"}`)
+	stream, err := worker.synthesize(session, "hello", options)
+	if err != nil {
+		t.Fatalf("synthesize() error = %v", err)
+	}
+	defer func() { _ = stream.Close() }()
+
+	if got := provider.oneShotRequests(); len(got) != 1 || got[0] != string(options) {
+		t.Errorf("one-shot requests = %v, want the single request", got)
+	}
+}
+
+// An unsupported or failing factory keeps the worker on the existing path.
+func TestWorkerFallsBackWhenTheSessionIsUnavailable(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{name: "the model has no session", err: insights.ErrSynthesisSessionUnsupported},
+		{name: "opening the session failed", err: errors.New("boom")},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			provider := &fakeSynthesisProvider{openError: tt.err}
+			worker := newTestTTSWorker(provider)
+
+			session, closeSession := worker.openSynthesisSession(worker.logger)
+			if session != nil {
+				t.Fatal("a failed session must be nil")
+			}
+			closeSession()
+
+			options := []byte(`{"text":"hello"}`)
+			stream, err := worker.synthesize(session, "hello", options)
+			if err != nil {
+				t.Fatalf("synthesize() error = %v", err)
+			}
+			defer func() { _ = stream.Close() }()
+
+			if got := provider.oneShotRequests(); len(got) != 1 || got[0] != string(options) {
+				t.Errorf("one-shot requests = %v, want the fallback request", got)
+			}
+		})
+	}
+}
+
+// The characters of a token-priced request are counted, never charged, and its
+// price is booked once from its usage.
+func TestRecordSynthesisUsageChargesATokenPricedRoomOnce(t *testing.T) {
+	store := newLiveCostStore(t)
+	ctx := context.Background()
+	cfg := newSynthesisPricingConfig(nil, realtimeSynthesisPricing())
+	task := &TranscriptionSynthesisTask{
+		ctx:         ctx,
+		appCnf:      &AppConfig{Insights: cfg},
+		store:       store,
+		roomId:      "room-1",
+		tokenPriced: true,
+		logger:      testLogger(),
+	}
+
+	text := "a part of a whole"
+	task.recordSynthesisUsage("user-1", "en", text)
+
+	usageMap, err := store.GetTTSServiceRoomUsage(ctx, "room-1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := usageMap[insightsstore.TotalUsageField]; got != int64(utf8.RuneCountInString(text)) {
+		t.Errorf("character total = %d, want the queued characters", got)
+	}
+	liveCosts, err := store.GetInsightsLiveCost(ctx, "room-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cost, ok := liveCosts[insightsstore.LiveCostFieldTTS]; ok {
+		t.Errorf("live tts cost = %v, want none before the request completed", cost)
+	}
+
+	bookRealtimeSynthesisUsage(ctx, store, cfg, "room-1", testRealtimeSynthesisUsage(), testLogger())
+
+	liveCosts, err = store.GetInsightsLiveCost(ctx, "room-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := liveCosts[insightsstore.LiveCostFieldTTS]; got != 30.3 {
+		t.Errorf("live tts cost = %v, want the token price only", got)
+	}
+}
+
+// A character-priced room keeps booking its characters at dispatch.
+func TestRecordSynthesisUsageChargesCharactersOfALegacyRoom(t *testing.T) {
+	store := newLiveCostStore(t)
+	ctx := context.Background()
+	cfg := newSynthesisPricingConfig(nil, map[string]insights.ModelPricing{
+		"default": {PricePerMillionCharacters: 16},
+	})
+	task := &TranscriptionSynthesisTask{
+		ctx:    ctx,
+		appCnf: &AppConfig{Insights: cfg},
+		store:  store,
+		roomId: "room-1",
+		logger: testLogger(),
+	}
+
+	text := "a part of a whole"
+	task.recordSynthesisUsage("user-1", "en", text)
+
+	liveCosts, err := store.GetInsightsLiveCost(ctx, "room-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := float64(utf8.RuneCountInString(text)) / 1000000 * 16
+	if got := liveCosts[insightsstore.LiveCostFieldTTS]; got != want {
+		t.Errorf("live tts cost = %v, want the character price %v", got, want)
+	}
+}
+
+// The provider choice decides whether the synthesis bills per token.
+func TestPricesSynthesisByToken(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *insights.ServiceConfig
+		want    bool
+	}{
+		{name: "no service", want: false},
+		{name: "an unset model defaults to the realtime model", service: &insights.ServiceConfig{Provider: insights.ProviderOpenAI}, want: true},
+		{name: "the default keyword asks for the realtime model", service: &insights.ServiceConfig{Provider: insights.ProviderOpenAI, Options: map[string]interface{}{"model": "default"}}, want: true},
+		{name: "a realtime model bills per token", service: &insights.ServiceConfig{Provider: insights.ProviderOpenAI, Options: map[string]interface{}{"model": " GPT-Realtime-2.1 "}}, want: true},
+		{name: "a legacy model bills per character", service: &insights.ServiceConfig{Provider: insights.ProviderOpenAI, Options: map[string]interface{}{"model": "gpt-4o-mini-tts"}}, want: false},
+		{name: "another provider bills per character", service: &insights.ServiceConfig{Provider: insights.ProviderAzure}, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := pricesSynthesisByToken(tt.service); got != tt.want {
+				t.Errorf("pricesSynthesisByToken() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// A token-priced room whose requests never reported a usage keeps its token
+// artifact: its queued characters are counted, never charged.
+func TestBuildSynthesizedSpeechUsageMetadataKeepsARealtimeRoomWithoutUsage(t *testing.T) {
+	store := newLiveCostStore(t)
+	ctx := context.Background()
+	cfg := newSynthesisPricingConfig(nil, map[string]insights.ModelPricing{
+		"default": {PricePerMillionCharacters: 16},
+	})
+	task := &TranscriptionSynthesisTask{
+		ctx:         ctx,
+		appCnf:      &AppConfig{Insights: cfg},
+		store:       store,
+		roomId:      "room-1",
+		tokenPriced: true,
+		logger:      testLogger(),
+	}
+
+	text := "a part of a whole"
+	for i := 0; i < 3; i++ {
+		task.recordSynthesisUsage("user-1", "en", text)
+	}
+
+	usageMap, err := store.GetTTSServiceRoomUsage(ctx, "room-1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := usageMap[insightsstore.TTSUsageRealtimeTokenPriced]; got != 1 {
+		t.Errorf("token-priced marker = %d, want 1 written once", got)
+	}
+
+	metadata, totalChars := BuildSynthesizedSpeechUsageMetadata(cfg, usageMap, testLogger())
+	if got := 3 * int64(utf8.RuneCountInString(text)); totalChars != got {
+		t.Errorf("total chars = %d, want %d", totalChars, got)
+	}
+	if metadata.GetCharacterCountUsage() != nil {
+		t.Fatalf("a token-priced room must not report a character usage artifact: %v", metadata)
+	}
+	tokenUsage := metadata.GetTokenUsage()
+	if tokenUsage == nil {
+		t.Fatalf("metadata carries no token usage: %v", metadata)
+	}
+	if tokenUsage.GetTotalTokens() != 0 {
+		t.Errorf("tokens = %d, want none", tokenUsage.GetTotalTokens())
+	}
+	if got := tokenUsage.GetTotalTokensEstimatedCost(); got != 0 {
+		t.Errorf("cost = %v, want 0", got)
+	}
+
+	liveCosts, err := store.GetInsightsLiveCost(ctx, "room-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cost, ok := liveCosts[insightsstore.LiveCostFieldTTS]; ok {
+		t.Errorf("live tts cost = %v, want none", cost)
+	}
 }

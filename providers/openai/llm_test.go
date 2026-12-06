@@ -5,8 +5,45 @@ import (
 	"strings"
 	"testing"
 
+	sdk "github.com/openai/openai-go/v3"
+
 	"github.com/mynaparrot/plugnmeet-insights"
 )
+
+// TestResolveTextModel covers the chat and summarize calls: the requested model
+// wins, then the service option, then the built-in default.
+func TestResolveTextModel(t *testing.T) {
+	tests := []struct {
+		name    string
+		model   string
+		service *insights.ServiceConfig
+		want    string
+	}{
+		{name: "unset uses the built-in default", want: string(sdk.ChatModelGPT5_4Mini)},
+		{name: "blank uses the built-in default", model: "   ", want: string(sdk.ChatModelGPT5_4Mini)},
+		{name: "the default keyword uses the built-in default", model: "default", want: string(sdk.ChatModelGPT5_4Mini)},
+		{name: "a mixed case default keyword uses the built-in default", model: " DeFaUlT ", want: string(sdk.ChatModelGPT5_4Mini)},
+		{name: "keeps an explicit model and trims it", model: " gpt-5.4 ", want: "gpt-5.4"},
+		{
+			name:    "falls back to the service option",
+			service: &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": " gpt-5.4-mini "}},
+			want:    "gpt-5.4-mini",
+		},
+		{
+			name:    "a default keyword in the service option uses the built-in default",
+			service: &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": " DEFAULT "}},
+			want:    string(sdk.ChatModelGPT5_4Mini),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := resolveTextModel(tt.service, tt.model, "summarize_model", string(sdk.ChatModelGPT5_4Mini)); got != tt.want {
+				t.Errorf("resolveTextModel() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
 
 func TestBuildChatTools(t *testing.T) {
 	params := buildChatTools([]*insights.MCPToolSpec{

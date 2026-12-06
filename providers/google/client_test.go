@@ -140,6 +140,34 @@ func TestResolveHTTPOptions(t *testing.T) {
 	}
 }
 
+// TestResolveHTTPOptionsScopesAPIVersionPerService verifies a service level
+// api_version applies to that service only and leaves the account untouched.
+func TestResolveHTTPOptionsScopesAPIVersionPerService(t *testing.T) {
+	account := testProviderAccount("sk-test", map[string]interface{}{"api_version": "v1alpha"})
+	transcription := &insights.ServiceConfig{Options: map[string]interface{}{"api_version": "v1beta"}}
+	agent := &insights.ServiceConfig{Options: map[string]interface{}{}}
+
+	transcriptionOptions := resolveHTTPOptions(account, transcription)
+	if transcriptionOptions == nil {
+		t.Fatal("transcription HTTP options = nil, want the service override")
+	}
+	if transcriptionOptions.APIVersion != "v1beta" {
+		t.Errorf("transcription APIVersion = %q, want v1beta", transcriptionOptions.APIVersion)
+	}
+
+	agentOptions := resolveHTTPOptions(account, agent)
+	if agentOptions == nil {
+		t.Fatal("agent HTTP options = nil, want the account api version")
+	}
+	if agentOptions.APIVersion != "v1alpha" {
+		t.Errorf("agent APIVersion = %q, want v1alpha", agentOptions.APIVersion)
+	}
+
+	if got := account.GetOptionsString("api_version", ""); got != "v1alpha" {
+		t.Errorf("account api_version = %q, want v1alpha", got)
+	}
+}
+
 // TestNewProviderSendsCustomHeaders verifies the resolved HTTP options reach the
 // genai client by inspecting the request it sends to a stub endpoint.
 func TestNewProviderSendsCustomHeaders(t *testing.T) {

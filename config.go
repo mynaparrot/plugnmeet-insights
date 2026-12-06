@@ -93,11 +93,14 @@ func (ic *InsightsConfig) Validate() error {
 		return nil
 	}
 
-	model := strings.TrimSpace(aiAgent.GetOptionsString("live_model", aiAgent.GetOptionsString("realtime_model", aiAgent.GetOptionsString("model", ""))))
-	if !strings.HasPrefix(strings.ToLower(model), "gpt-live") && strings.TrimSpace(aiAgent.GetOptionsString("live_model", "")) == "" {
+	// The same precedence and default normalization the runtime resolves with, so
+	// a "default" keyword selects the built-in realtime model, not a live one.
+	configured := aiAgent.GetOptionsString("live_model", aiAgent.GetOptionsString("realtime_model", aiAgent.GetOptionsString("model", "")))
+	model := ResolveOptionDefault(configured, "")
+	if !strings.HasPrefix(strings.ToLower(model), "gpt-live") {
 		return nil
 	}
-	if strings.TrimSpace(aiAgent.GetOptionsString("delegation_model", "")) == "" {
+	if ResolveOptionDefault(aiAgent.GetOptionsString("delegation_model", ""), "") == "" {
 		return fmt.Errorf("insights.services.ai_agent: delegation_model is required when using OpenAI live model %q", model)
 	}
 	return nil
@@ -150,6 +153,15 @@ func VisionDisabled(service *ServiceConfig) bool {
 
 func optionIsNone(value string) bool {
 	return strings.EqualFold(strings.TrimSpace(value), "none")
+}
+
+// ResolveOptionDefault returns value trimmed, or fallback when the value is blank or the case-insensitive keyword "default".
+// That keyword lets a config ask for the built-in default instead of naming a value that would otherwise be sent upstream as-is.
+func ResolveOptionDefault(value, fallback string) string {
+	if value = strings.TrimSpace(value); value == "" || strings.EqualFold(value, "default") {
+		return fallback
+	}
+	return value
 }
 
 // SummarizeMode returns the summarize_mode of a service, batch when unset or unknown.

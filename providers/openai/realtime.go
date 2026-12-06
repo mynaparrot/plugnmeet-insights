@@ -95,8 +95,8 @@ func (c *realtimeClient) CreateTranscription(mainCtx context.Context, roomId, us
 }
 
 func (c *realtimeClient) createTranscriptionSession(wsURL string, stream *openaiRealtimeStream, opts *insights.TranscriptionOptions) error {
-	transcriptionModel := c.service.GetOptionsString(
-		"realtime_transcription_model",
+	transcriptionModel := insights.ResolveOptionDefault(
+		c.service.GetOptionsString("realtime_transcription_model", defaultRealtimeTranscriptionModel),
 		defaultRealtimeTranscriptionModel,
 	)
 

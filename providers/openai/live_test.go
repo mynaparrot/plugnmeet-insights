@@ -129,7 +129,7 @@ func TestBuildLiveSessionConfig(t *testing.T) {
 
 	cfg := buildLiveSessionConfig(defaultLiveModel, testLiveDelegationModel, "marin", opts)
 
-	if cfg.Model != live.SessionConfigModelGPTLive1 {
+	if cfg.Model != live.SessionConfigModelGPTLive1_1 {
 		t.Fatalf("unexpected model: %s", cfg.Model)
 	}
 	if cfg.Instructions.Or("") != "You are a tutor." {
@@ -1652,10 +1652,20 @@ func TestNestedUint32(t *testing.T) {
 }
 
 func TestCreateLiveSessionRequiresDelegationModel(t *testing.T) {
-	provider := &OpenAIProvider{}
+	// A blank or "default" delegation model is not configured, so it must never
+	// reach the delegated Responses backend.
+	tests := map[string]*insights.RealtimeSessionOptions{
+		"unset":                      {},
+		"blank":                      {Extra: map[string]any{"delegation_model": "   "}},
+		"default keyword":            {Extra: map[string]any{"delegation_model": "default"}},
+		"mixed case default keyword": {Extra: map[string]any{"delegation_model": " DeFaUlT "}},
+	}
 
-	if _, err := provider.createLiveSession(context.Background(), "gpt-live-1", &insights.RealtimeSessionOptions{}); err == nil || !strings.Contains(err.Error(), "delegation_model") {
-		t.Fatalf("expected a delegation_model error, got %v", err)
+	for name, opts := range tests {
+		provider := &OpenAIProvider{}
+		if _, err := provider.createLiveSession(context.Background(), "gpt-live-1", opts); err == nil || !strings.Contains(err.Error(), "delegation_model") {
+			t.Fatalf("%s: expected a delegation_model error, got %v", name, err)
+		}
 	}
 }
 

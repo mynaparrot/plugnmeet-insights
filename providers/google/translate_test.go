@@ -53,6 +53,26 @@ func TestResolveTranslateModel(t *testing.T) {
 			options: map[string]interface{}{"model": "gemini-3.8-flash-tts", "translate_model": "gemini-3.1-flash-lite"},
 			want:    "gemini-3.1-flash-lite",
 		},
+		{
+			name:    "trims an explicitly configured model",
+			options: map[string]interface{}{"translate_model": "  gemini-3.5-flash-lite "},
+			want:    "gemini-3.5-flash-lite",
+		},
+		{
+			name:    "falls back on the default keyword",
+			options: map[string]interface{}{"translate_model": "default"},
+			want:    defaultTranslateModel,
+		},
+		{
+			name:    "falls back on a mixed case default keyword in every option",
+			options: map[string]interface{}{"translate_model": " DeFaUlT ", "model": " DEFAULT "},
+			want:    defaultTranslateModel,
+		},
+		{
+			name:    "falls back to the generic model when the translate model is the default",
+			options: map[string]interface{}{"translate_model": "default", "model": "gemini-3.7-flash"},
+			want:    "gemini-3.7-flash",
+		},
 	}
 
 	for _, tt := range tests {

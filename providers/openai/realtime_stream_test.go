@@ -247,6 +247,63 @@ func TestRealtimeTranscriptionConfigErrorBeforeAck(t *testing.T) {
 	closeWithin(t, stream, 3*time.Second)
 }
 
+// transcriptionModelOf reads the model of the session update the client sent.
+func transcriptionModelOf(t *testing.T, msg map[string]any) string {
+	t.Helper()
+
+	session, _ := msg["session"].(map[string]any)
+	audio, _ := session["audio"].(map[string]any)
+	input, _ := audio["input"].(map[string]any)
+	transcription, _ := input["transcription"].(map[string]any)
+	model, _ := transcription["model"].(string)
+	if model == "" {
+		t.Fatalf("session update carries no transcription model: %v", msg)
+	}
+
+	return model
+}
+
+// TestRealtimeTranscriptionModelSelection asserts the session update that
+// reaches the API names the resolved model, never a blank or "default" value.
+func TestRealtimeTranscriptionModelSelection(t *testing.T) {
+	tests := []struct {
+		name      string
+		model     string
+		wantModel string
+	}{
+		{name: "unset uses the built-in model", wantModel: defaultRealtimeTranscriptionModel},
+		{name: "blank uses the built-in model", model: "   ", wantModel: defaultRealtimeTranscriptionModel},
+		{name: "the default keyword uses the built-in model", model: "default", wantModel: defaultRealtimeTranscriptionModel},
+		{name: "a mixed case default keyword uses the built-in model", model: " DeFaUlT ", wantModel: defaultRealtimeTranscriptionModel},
+		{name: "keeps an explicit model and trims it", model: " gpt-4o-transcribe ", wantModel: "gpt-4o-transcribe"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newRealtimeTestServer(t)
+			options := map[string]interface{}{"transcription_turn_detection": "server_vad"}
+			if tt.model != "" {
+				options["realtime_transcription_model"] = tt.model
+			}
+
+			stream, _ := newTestRealtimeStream(t, srv.srv.URL, options)
+			defer closeWithin(t, stream, 3*time.Second)
+
+			msg, ok := srv.nextMessage(2 * time.Second)
+			if !ok {
+				t.Fatal("no session configuration was sent")
+			}
+			if got := transcriptionModelOf(t, msg); got != tt.wantModel {
+				t.Errorf("transcription model = %q, want %q", got, tt.wantModel)
+			}
+		})
+	}
+
+	if defaultRealtimeTranscriptionModel != "gpt-realtime-whisper" {
+		t.Fatalf("default transcription model = %q, want gpt-realtime-whisper", defaultRealtimeTranscriptionModel)
+	}
+}
+
 // A full results queue must not be able to deadlock Close, which is what the
 // task calls while tearing a stream down: closing cancels the context first, so
 // the event senders unblock instead of waiting for a consumer that is gone.

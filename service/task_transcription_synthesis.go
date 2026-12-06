@@ -3,6 +3,7 @@ package insightsservice
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"io"
@@ -15,6 +16,7 @@ import (
 	lksdk "github.com/livekit/server-sdk-go/v2"
 	"github.com/mynaparrot/plugnmeet-insights"
 	inMedia "github.com/mynaparrot/plugnmeet-insights/media"
+	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
 	"github.com/mynaparrot/plugnmeet-protocol/auth"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/nats-io/nats.go"
@@ -44,10 +46,23 @@ type TranscriptionSynthesisTask struct {
 	sf           singleflight.Group
 	wg           sync.WaitGroup // tracks running ttsWorker goroutines
 	shuttingDown atomic.Bool
+	// tokenPriced reports that the synthesis bills per token, so its cost is
+	// booked from the usage a completed request reports instead of its characters.
+	tokenPriced bool
+	// tokenPricedMarked writes the token-priced marker of the room once.
+	tokenPricedMarked sync.Once
 }
 
 func NewTranscriptionSynthesisTask(ctx context.Context, appCnf *AppConfig, natsConn *nats.Conn, logger *logrus.Entry, provider insights.Provider, serviceConfig *insights.ServiceConfig, store *insightsstore.Store, broadcaster RoomBroadcaster, roomId string, transLangs []string, e2eeKey *string) *TranscriptionSynthesisTask {
 	ctx, cancel := context.WithCancel(ctx)
+	logger = logger.WithField("sub-task", "transcription-synthesis")
+	tokenPriced := pricesSynthesisByToken(serviceConfig)
+
+	// A token-priced task checks its pricing once when it starts, instead of
+	// warning for every request of every sentence.
+	if tokenPriced && appCnf != nil {
+		warnSynthesisTokenPricing(appCnf.Insights, openai.ResolveSynthesisModel(serviceConfig), logger)
+	}
 
 	return &TranscriptionSynthesisTask{
 		ctx:           ctx,
@@ -63,8 +78,17 @@ func NewTranscriptionSynthesisTask(ctx context.Context, appCnf *AppConfig, natsC
 		serviceConfig: serviceConfig,
 		voiceMappings: serviceConfig.GetVoiceMappings(),
 		workers:       make(map[string]*ttsWorker),
-		logger:        logger.WithField("sub-task", "transcription-synthesis"),
+		tokenPriced:   tokenPriced,
+		logger:        logger,
 	}
+}
+
+// pricesSynthesisByToken reports whether the configured synthesis bills per token.
+func pricesSynthesisByToken(service *insights.ServiceConfig) bool {
+	if service == nil || service.Provider != insights.ProviderOpenAI {
+		return false
+	}
+	return openai.IsRealtimeSynthesisModel(insights.ResolveOptionDefault(service.GetOptionsString("model", ""), openai.DefaultSynthesisModel))
 }
 
 // Run creates all workers and then subscribes to NATS to start the main orchestration loop.
@@ -150,6 +174,13 @@ func (t *TranscriptionSynthesisTask) recordSynthesisUsage(fromUserId, lang, text
 	if charCount == 0 {
 		return
 	}
+	if t.tokenPriced {
+		// A token-priced request books its price from its own usage once it
+		// completed, so its characters are counted, never charged. The marker
+		// keeps the room token priced should no request ever report a usage.
+		t.markTokenPriced()
+		return
+	}
 	pricing, err := t.appCnf.Insights.GetServiceModelPricing(insights.ServiceTypeSpeechSynthesis, "default")
 	if err != nil || pricing.PricePerMillionCharacters <= 0 {
 		return
@@ -158,6 +189,16 @@ func (t *TranscriptionSynthesisTask) recordSynthesisUsage(fromUserId, lang, text
 	if err := t.store.IncrInsightsLiveCost(t.ctx, t.roomId, insightsstore.LiveCostFieldTTS, delta); err != nil {
 		t.logger.WithError(err).Error("failed to update TTS live cost")
 	}
+}
+
+// markTokenPriced marks the room as token priced once. The characters are
+// queued already, so the marker must land even while the room shuts down.
+func (t *TranscriptionSynthesisTask) markTokenPriced() {
+	t.tokenPricedMarked.Do(func() {
+		if err := t.store.MarkTTSServiceTokenPriced(context.WithoutCancel(t.ctx), t.roomId); err != nil {
+			t.logger.WithError(err).Error("failed to mark the TTS room as token priced")
+		}
+	})
 }
 
 // createAgentWorker creates a new worker using singleflight to prevent duplicate creation.
@@ -210,15 +251,18 @@ func (t *TranscriptionSynthesisTask) createAgentWorker(language string) (*ttsWor
 
 		ctx, cancel := context.WithCancel(t.ctx)
 		worker := &ttsWorker{
-			ctx:       ctx,
-			cancel:    cancel,
-			provider:  t.provider,
-			room:      workerRoom,
-			publisher: publisher,
-			workQueue: make(chan string, 10),
-			language:  language,
-			voice:     voice,
-			logger:    t.logger.WithField("tts_language", language),
+			ctx:         ctx,
+			cancel:      cancel,
+			provider:    t.provider,
+			room:        workerRoom,
+			publisher:   publisher,
+			workQueue:   make(chan string, 10),
+			language:    language,
+			voice:       voice,
+			roomId:      t.roomId,
+			store:       t.store,
+			insightsCfg: t.appCnf.Insights,
+			logger:      t.logger.WithField("tts_language", language),
 		}
 
 		// Now, safely add the newly created worker to the shared map.
@@ -322,15 +366,66 @@ func (t *TranscriptionSynthesisTask) Shutdown() {
 
 // ttsWorker manages the synthesis queue and a dedicated LiveKit participant for a single language.
 type ttsWorker struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	provider  insights.Provider
-	room      *lksdk.Room
-	publisher *inMedia.AudioPublisher
-	workQueue chan string
-	language  string
-	voice     string
-	logger    *logrus.Entry
+	ctx         context.Context
+	cancel      context.CancelFunc
+	provider    insights.Provider
+	room        *lksdk.Room
+	publisher   *inMedia.AudioPublisher
+	workQueue   chan string
+	language    string
+	voice       string
+	roomId      string
+	store       *insightsstore.Store
+	insightsCfg *insights.InsightsConfig
+	logger      *logrus.Entry
+}
+
+// bookRealtimeUsage books the usage of one completed synthesis request, once,
+// when the provider reports it. The reported usage is spent already, so it is
+// booked even when the worker or the room is shutting down.
+func (w *ttsWorker) bookRealtimeUsage(stream io.Reader) {
+	reporter, ok := stream.(insights.SynthesisUsageReporter)
+	if !ok {
+		return
+	}
+	usage, ok := reporter.SynthesisUsage()
+	if !ok {
+		return
+	}
+
+	bookRealtimeSynthesisUsage(context.WithoutCancel(w.ctx), w.store, w.insightsCfg, w.roomId, usage, w.logger)
+}
+
+// openSynthesisSession opens the persistent synthesis session of the worker when
+// its provider keeps one, so consecutive texts reuse one connection. The returned
+// close is always safe to call, and a nil session means one request per text.
+func (w *ttsWorker) openSynthesisSession(log *logrus.Entry) (insights.SynthesisSession, func()) {
+	noop := func() {}
+
+	factory, ok := w.provider.(insights.SynthesisSessionFactory)
+	if !ok {
+		return nil, noop
+	}
+
+	session, err := factory.OpenSynthesisSession(w.ctx, w.language, w.voice)
+	if err != nil {
+		if !errors.Is(err, insights.ErrSynthesisSessionUnsupported) {
+			log.WithError(err).Warn("failed to open a persistent synthesis session, synthesizing one request per text")
+		}
+		return nil, noop
+	}
+
+	return session, func() { _ = session.Close() }
+}
+
+// synthesize streams the audio of one queued text, over the persistent session
+// when there is one and over one session per text otherwise.
+func (w *ttsWorker) synthesize(session insights.SynthesisSession, text string, options []byte) (io.ReadCloser, error) {
+	if session != nil {
+		return session.Synthesize(text)
+	}
+
+	return w.provider.SynthesizeText(w.ctx, options)
 }
 
 // run is the main loop for a ttsWorker. It processes the queue.
@@ -339,6 +434,9 @@ func (w *ttsWorker) run(log *logrus.Entry) {
 		w.publisher.Close()
 		w.room.Disconnect()
 	}()
+
+	session, closeSession := w.openSynthesisSession(log)
+	defer closeSession()
 
 	for {
 		select {
@@ -356,13 +454,14 @@ func (w *ttsWorker) run(log *logrus.Entry) {
 				continue
 			}
 
-			audioStream, err := w.provider.SynthesizeText(w.ctx, options)
+			audioStream, err := w.synthesize(session, text, options)
 			if err != nil {
 				log.WithError(err).Error("failed to synthesize text")
 				continue
 			}
 
 			_, err = io.Copy(w.publisher, audioStream)
+			w.bookRealtimeUsage(audioStream)
 			_ = audioStream.Close()
 
 			if err != nil && err != io.EOF {

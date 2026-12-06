@@ -81,11 +81,12 @@ func (p *OpenAIProvider) CreateRealtimeSession(ctx context.Context, model string
 }
 
 func (p *OpenAIProvider) resolveRealtimeModel(model string) string {
-	if model = strings.TrimSpace(model); model != "" {
+	if model = insights.ResolveOptionDefault(model, ""); model != "" {
 		return model
 	}
 
-	if resolved := p.serviceOption("live_model", p.serviceOption("realtime_model", p.serviceOption("model", ""))); resolved != "" {
+	configured := p.serviceOption("live_model", p.serviceOption("realtime_model", p.serviceOption("model", "")))
+	if resolved := insights.ResolveOptionDefault(configured, ""); resolved != "" {
 		return resolved
 	}
 
@@ -180,7 +181,14 @@ func (p *OpenAIProvider) SynthesizeText(ctx context.Context, options []byte) (io
 		}
 	}
 
-	return synthesizeText(ctx, p.openAiClient, p.service, opts.Text, opts.Language, opts.Voice)
+	// A Realtime model streams a dedicated session per request; every other model,
+	// including self-hosted OpenAI-compatible names, keeps the Speech endpoint.
+	model := ResolveSynthesisModel(p.service)
+	if IsRealtimeSynthesisModel(model) {
+		return p.synthesizeRealtime(ctx, model, opts)
+	}
+
+	return synthesizeText(ctx, p.openAiClient, p.service, model, opts.Text, opts.Language, opts.Voice)
 }
 
 // GetSupportedLanguages implements the insights.Provider interface.

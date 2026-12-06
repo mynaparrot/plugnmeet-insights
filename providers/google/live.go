@@ -39,9 +39,7 @@ func (p *GoogleProvider) CreateRealtimeSession(ctx context.Context, model string
 	if opts == nil {
 		opts = &insights.RealtimeSessionOptions{}
 	}
-	if model == "" {
-		model = defaultLiveModel
-	}
+	model = insights.ResolveOptionDefault(model, defaultLiveModel)
 
 	conn, err := p.client.Live.Connect(ctx, model, buildLiveConnectConfig(opts))
 	if err != nil {

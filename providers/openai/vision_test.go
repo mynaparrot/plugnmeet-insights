@@ -155,6 +155,10 @@ func TestResolveVisionModel(t *testing.T) {
 		{"falls back to the summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "custom-vision"}}, "custom-vision", false},
 		{"ignores a blank summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"summarize_model": "  "}}, string(defaultVisionModel), false},
 		{"none disables image reading", &insights.ServiceConfig{Options: map[string]interface{}{"vision_model": "none", "summarize_model": "custom-vision"}}, "", true},
+		{"the default keyword uses the built-in model", &insights.ServiceConfig{Options: map[string]interface{}{"vision_model": "default"}}, string(defaultVisionModel), false},
+		{"a mixed case default keyword falls back to the summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"vision_model": " DeFaUlT ", "summarize_model": " DEFAULT "}}, string(defaultVisionModel), false},
+		{"a default vision model uses the summarize model", &insights.ServiceConfig{Options: map[string]interface{}{"vision_model": "default", "summarize_model": "custom-summarize"}}, "custom-summarize", false},
+		{"trims an explicit vision model", &insights.ServiceConfig{Options: map[string]interface{}{"vision_model": " custom-vision "}}, "custom-vision", false},
 	}
 
 	for _, tc := range tests {
@@ -188,6 +192,10 @@ func TestResolveSpeechEvalModel(t *testing.T) {
 		{"uses the speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "custom-audio", "summarize_model": "custom-summarize"}}, "custom-audio", false},
 		{"ignores a blank speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "  "}}, string(defaultSpeechEvalModel), false},
 		{"none disables speech evaluation", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "none"}}, "", true},
+		{"the default keyword uses the built-in model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "default"}}, string(defaultSpeechEvalModel), false},
+		{"a mixed case default keyword uses the built-in model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": " DEFAULT "}}, string(defaultSpeechEvalModel), false},
+		{"a mixed case none stays disabled", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": " NoNe "}}, "", true},
+		{"trims an explicit speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": " custom-audio "}}, "custom-audio", false},
 	}
 
 	for _, tc := range tests {

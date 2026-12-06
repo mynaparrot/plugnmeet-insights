@@ -65,10 +65,10 @@ func resolveVisionModel(service *insights.ServiceConfig) (sdk.ChatModel, error) 
 		return "", fmt.Errorf("image reading is disabled by the vision_model option")
 	}
 	if service != nil {
-		if model := strings.TrimSpace(service.GetOptionsString("vision_model", "")); model != "" {
+		if model := insights.ResolveOptionDefault(service.GetOptionsString("vision_model", ""), ""); model != "" {
 			return sdk.ChatModel(model), nil
 		}
-		if model := strings.TrimSpace(service.GetOptionsString("summarize_model", "")); model != "" {
+		if model := insights.ResolveOptionDefault(service.GetOptionsString("summarize_model", ""), ""); model != "" {
 			return sdk.ChatModel(model), nil
 		}
 	}
@@ -81,7 +81,7 @@ func resolveVisionModel(service *insights.ServiceConfig) (sdk.ChatModel, error) 
 // must not disable it.
 func resolveDigestModel(service *insights.ServiceConfig) sdk.ChatModel {
 	if service != nil {
-		if model := strings.TrimSpace(service.GetOptionsString("summarize_model", "")); model != "" {
+		if model := insights.ResolveOptionDefault(service.GetOptionsString("summarize_model", ""), ""); model != "" {
 			return sdk.ChatModel(model)
 		}
 	}

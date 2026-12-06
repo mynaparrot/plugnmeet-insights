@@ -63,10 +63,10 @@ func translateText(ctx context.Context, client *genai.Client, service *insights.
 // cannot answer a GenerateContent call, so a service that names one falls back
 // to the default translation model.
 func resolveTranslateModel(service *insights.ServiceConfig) string {
-	if model := strings.TrimSpace(serviceOptionString(service, "translate_model", "")); model != "" {
+	if model := insights.ResolveOptionDefault(serviceOptionString(service, "translate_model", ""), ""); model != "" {
 		return model
 	}
-	if model := strings.TrimSpace(serviceOptionString(service, "model", "")); model != "" && !isSpeechOnlyModel(model) {
+	if model := insights.ResolveOptionDefault(serviceOptionString(service, "model", ""), ""); model != "" && !isSpeechOnlyModel(model) {
 		return model
 	}
 	return defaultTranslateModel
