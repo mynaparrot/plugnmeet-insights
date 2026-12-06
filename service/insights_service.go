@@ -27,9 +27,20 @@ type RoomBroadcaster interface {
 
 // LivekitConfig is the LiveKit server connection the insights agents join with.
 type LivekitConfig struct {
-	Host   string
-	ApiKey string
-	Secret string
+	// Host is the address the server-side agents join; it may be internal only.
+	Host string
+	// ClientHost is the address an outside participant, such as an avatar bot must join with. Empty keeps Host.
+	ClientHost string
+	ApiKey     string
+	Secret     string
+}
+
+// GetClientHost returns ClientHost when set, otherwise Host.
+func (c LivekitConfig) GetClientHost() string {
+	if c.ClientHost != "" {
+		return c.ClientHost
+	}
+	return c.Host
 }
 
 // AppConfig is the subset of the host application config the insights service

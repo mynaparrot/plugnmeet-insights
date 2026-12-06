@@ -854,7 +854,7 @@ func startAgentAudioPublisher(args *AIAgentArgs, agent *AIAgent, room *lksdk.Roo
 		AvatarID:     args.Avatar.AvatarID,
 		Endpoint:     args.Avatar.Endpoint,
 		AuthHeader:   args.Avatar.AuthHeader,
-		LiveKitURL:   args.AppConf.LivekitInfo.Host,
+		LiveKitURL:   args.AppConf.LivekitInfo.GetClientHost(),
 		LiveKitToken: twinToken,
 		LiveKitRoom:  args.Payload.RoomId,
 	})

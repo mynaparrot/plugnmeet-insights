@@ -1234,6 +1234,123 @@ func TestAIAgentAvatarBudgetStopsSession(t *testing.T) {
 	}
 }
 
+// GetClientHost keeps the internal Host for the agents, unless a public address
+// is configured for the participants that join from outside.
+func TestLivekitConfigGetClientHost(t *testing.T) {
+	const internal = "ws://livekit.internal:7880"
+
+	tests := []struct {
+		name string
+		conf LivekitConfig
+		want string
+	}{
+		{
+			name: "falls back to the host",
+			conf: LivekitConfig{Host: internal},
+			want: internal,
+		},
+		{
+			name: "prefers the client host",
+			conf: LivekitConfig{Host: internal, ClientHost: "wss://livekit.example.com"},
+			want: "wss://livekit.example.com",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.conf.GetClientHost(); got != tc.want {
+				t.Fatalf("GetClientHost() = %q, want %q", got, tc.want)
+			}
+			if tc.conf.Host != internal {
+				t.Errorf("Host = %q, want it unchanged for the internal joins", tc.conf.Host)
+			}
+		})
+	}
+}
+
+// avatarStartRecorder is an avatar session that records the config it was
+// started with and streams the voice itself, so no LiveKit room is needed.
+type avatarStartRecorder struct {
+	cfg       avatarservice.StartConfig
+	publisher *recordingPublisher
+}
+
+func (s *avatarStartRecorder) Provider() insights.ProviderType { return s.cfg.Provider }
+func (s *avatarStartRecorder) SessionID() string               { return "avatar-session" }
+func (s *avatarStartRecorder) SampleRate() int                 { return 24000 }
+func (s *avatarStartRecorder) Close(context.Context) error     { return nil }
+func (s *avatarStartRecorder) AudioPublisher() avatarservice.AudioPublisher {
+	return s.publisher
+}
+
+// The avatar bot joins from outside, so it receives the client address while the
+// agent keeps joining the internal one.
+func TestStartAgentAudioPublisherUsesTheClientHost(t *testing.T) {
+	const (
+		internalHost = "ws://livekit.internal:7880"
+		clientHost   = "wss://livekit.example.com"
+		apiKey       = "test-api-key"
+		secret       = "test-secret-that-is-long-enough-for-hmac-sha256"
+		roomId       = "room-01"
+	)
+
+	tests := []struct {
+		name       string
+		clientHost string
+		want       string
+	}{
+		{name: "client host", clientHost: clientHost, want: clientHost},
+		{name: "host fallback", clientHost: "", want: internalHost},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			avatarSession := &avatarStartRecorder{publisher: &recordingPublisher{}}
+			appConf := &AppConfig{LivekitInfo: LivekitConfig{
+				Host:       internalHost,
+				ClientHost: tc.clientHost,
+				ApiKey:     apiKey,
+				Secret:     secret,
+			}}
+			args := &AIAgentArgs{
+				AppConf:  appConf,
+				Payload:  &insights.InsightsTaskPayload{RoomId: roomId, ServiceType: insights.ServiceTypeAIAgent},
+				Features: &plugnmeet.InsightsAIAgentFeatures{},
+				Avatar: &AIAgentAvatarConfig{
+					Provider: insights.ProviderBeyondPresence,
+					AvatarID: "avatar-1",
+					APIKey:   "avatar-key",
+					StartFunc: func(_ context.Context, cfg avatarservice.StartConfig) (avatarservice.Session, error) {
+						avatarSession.cfg = cfg
+						return avatarSession, nil
+					},
+				},
+			}
+			agent := &AIAgent{ctx: context.Background(), agentUserId: "pnm_agent-ai_agent-test"}
+
+			if _, err := startAgentAudioPublisher(args, agent, nil, "Ms. Ava"); err != nil {
+				t.Fatalf("startAgentAudioPublisher: %v", err)
+			}
+
+			if got := avatarSession.cfg.LiveKitURL; got != tc.want {
+				t.Errorf("avatar LiveKitURL = %q, want %q", got, tc.want)
+			}
+			if appConf.LivekitInfo.Host != internalHost {
+				t.Errorf("Host = %q, want the internal address unchanged", appConf.LivekitInfo.Host)
+			}
+			if avatarSession.cfg.LiveKitRoom != roomId {
+				t.Errorf("avatar LiveKitRoom = %q, want %q", avatarSession.cfg.LiveKitRoom, roomId)
+			}
+			if avatarSession.cfg.LiveKitToken == "" {
+				t.Error("avatar LiveKitToken is empty")
+			}
+			if agent.avatarSession != avatarSession {
+				t.Error("the avatar session was not kept on the agent")
+			}
+		})
+	}
+}
+
 // The avatar twin is the participant the provider joins the room as, so its token
 // must name the agent in both places the proxy and the webhooks look: the
 // plugNmeet attribute and LiveKit's publish-on-behalf attribute.
