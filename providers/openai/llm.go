@@ -239,6 +239,11 @@ func assistantToolCallMessage(content string, calls []*streamedToolCall) sdk.Cha
 	return sdk.ChatCompletionMessageParamUnion{OfAssistant: &assistant}
 }
 
+// DefaultSummarizeModel is the text model the text/audio summarization uses when
+// none is configured. It is also the model the meeting-summary usage is priced
+// with; chat has no use for it, as it defaults to its own model.
+const DefaultSummarizeModel = string(sdk.ChatModelGPT5_4Mini)
+
 // resolveTextModel prefers the requested model, then the service option, then
 // the built-in default; a blank or "default" value counts as not requested.
 func resolveTextModel(service *insights.ServiceConfig, model, optionKey, fallback string) string {
@@ -254,7 +259,7 @@ func resolveTextModel(service *insights.ServiceConfig, model, optionKey, fallbac
 
 // summarize uses the non-streaming SDK call to get a summary of a conversation.
 func summarize(ctx context.Context, client sdk.Client, service *insights.ServiceConfig, model string, history []*plugnmeet.InsightsAITextChatContent) (summaryText string, promptTokens uint32, completionTokens uint32, err error) {
-	model = resolveTextModel(service, model, "summarize_model", string(sdk.ChatModelGPT5_4Mini))
+	model = resolveTextModel(service, model, "summarize_model", DefaultSummarizeModel)
 
 	messages := toOpenAIMessageParams(history)
 	messages = append(messages, sdk.UserMessage(

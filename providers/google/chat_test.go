@@ -58,10 +58,10 @@ func TestAIChatModelSelection(t *testing.T) {
 		model     string
 		wantModel string
 	}{
-		{name: "unset uses the built-in chat model", wantModel: defaultChatModel},
-		{name: "blank uses the built-in chat model", model: "   ", wantModel: defaultChatModel},
-		{name: "the default keyword uses the built-in chat model", model: "default", wantModel: defaultChatModel},
-		{name: "a mixed case default keyword uses the built-in chat model", model: " DeFaUlT ", wantModel: defaultChatModel},
+		{name: "unset uses the built-in chat model", wantModel: DefaultChatModel},
+		{name: "blank uses the built-in chat model", model: "   ", wantModel: DefaultChatModel},
+		{name: "the default keyword uses the built-in chat model", model: "default", wantModel: DefaultChatModel},
+		{name: "a mixed case default keyword uses the built-in chat model", model: " DeFaUlT ", wantModel: DefaultChatModel},
 		{name: "keeps an explicit model and trims it", model: " gemini-custom-chat ", wantModel: "gemini-custom-chat"},
 	}
 
@@ -111,8 +111,8 @@ func TestAIChatModelSelection(t *testing.T) {
 		})
 	}
 
-	if defaultChatModel != "gemini-3.8-flash" {
-		t.Fatalf("default chat model = %q, want gemini-3.8-flash", defaultChatModel)
+	if DefaultChatModel != "gemini-3.8-flash" {
+		t.Fatalf("default chat model = %q, want gemini-3.8-flash", DefaultChatModel)
 	}
 }
 

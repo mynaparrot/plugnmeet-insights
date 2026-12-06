@@ -1,12 +1,15 @@
 package insightsservice
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/mynaparrot/plugnmeet-insights"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
+	"github.com/sirupsen/logrus"
 )
 
 // newChatPricingConfig prices an ai_text_chat service with the given options.
@@ -41,6 +44,15 @@ func newSummaryPricingConfig(options map[string]interface{}, pricing map[string]
 			},
 		},
 	}
+}
+
+// newProviderSummaryPricingConfig prices a meeting_summarizing service of any provider.
+func newProviderSummaryPricingConfig(provider insights.ProviderType, options map[string]interface{}, pricing map[string]insights.ModelPricing) *insights.InsightsConfig {
+	cfg := newSummaryPricingConfig(options, pricing)
+	cfg.Providers = map[insights.ProviderType][]insights.ProviderAccount{provider: {{ID: "account-1"}}}
+	cfg.Services[insights.ServiceTypeMeetingSummarizing].Provider = provider
+
+	return cfg
 }
 
 // A million prompt and half a million completion tokens make the rates read as costs.
@@ -147,6 +159,7 @@ func TestBuildAITextChatUsageMetadataPricingKeys(t *testing.T) {
 func TestBuildMeetingSummaryUsageMetadataPricingKeys(t *testing.T) {
 	tests := []struct {
 		name      string
+		provider  insights.ProviderType
 		options   map[string]interface{}
 		pricing   map[string]insights.ModelPricing
 		wantCosts [2]float64 // prompt, completion
@@ -191,11 +204,71 @@ func TestBuildMeetingSummaryUsageMetadataPricingKeys(t *testing.T) {
 			pricing:   map[string]insights.ModelPricing{"other_model": {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4}},
 			wantCosts: [2]float64{0, 0},
 		},
+		// An unset or "default" model runs on the provider's built-in model, so a
+		// config that prices only that model must still price the summary.
+		{
+			name:      "an unset option prices the built-in google model",
+			options:   map[string]interface{}{},
+			pricing:   map[string]insights.ModelPricing{"gemini-3.8-flash": {InputPricePerMillionTokens: 3, OutputPricePerMillionTokens: 6}},
+			wantCosts: [2]float64{3, 3},
+		},
+		{
+			name:      "the default keyword prices the built-in google model",
+			options:   map[string]interface{}{"summarize_model": " DeFaUlT "},
+			pricing:   map[string]insights.ModelPricing{"gemini-3.8-flash": {InputPricePerMillionTokens: 3, OutputPricePerMillionTokens: 6}},
+			wantCosts: [2]float64{3, 3},
+		},
+		{
+			name:    "the built-in model key wins over the default price",
+			options: map[string]interface{}{},
+			pricing: map[string]insights.ModelPricing{
+				"gemini-3.8-flash": {InputPricePerMillionTokens: 3, OutputPricePerMillionTokens: 6},
+				"default":          {InputPricePerMillionTokens: 5, OutputPricePerMillionTokens: 10},
+			},
+			wantCosts: [2]float64{3, 3},
+		},
+		{
+			name:    "the role key wins over the built-in model",
+			options: map[string]interface{}{},
+			pricing: map[string]insights.ModelPricing{
+				"summarize_model":  {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4},
+				"gemini-3.8-flash": {InputPricePerMillionTokens: 3, OutputPricePerMillionTokens: 6},
+			},
+			wantCosts: [2]float64{2, 2},
+		},
+		{
+			name:      "an unset option prices the built-in openai model",
+			provider:  insights.ProviderOpenAI,
+			options:   map[string]interface{}{},
+			pricing:   map[string]insights.ModelPricing{"gpt-5.4-mini": {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4}},
+			wantCosts: [2]float64{2, 2},
+		},
+		{
+			name:      "the default keyword prices the built-in openai model",
+			provider:  insights.ProviderOpenAI,
+			options:   map[string]interface{}{"summarize_model": "default"},
+			pricing:   map[string]insights.ModelPricing{"gpt-5.4-mini": {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4}},
+			wantCosts: [2]float64{2, 2},
+		},
+		{
+			name:     "an explicit model keeps its own price",
+			provider: insights.ProviderOpenAI,
+			options:  map[string]interface{}{"summarize_model": "gpt-5.4"},
+			pricing: map[string]insights.ModelPricing{
+				"gpt-5.4":      {InputPricePerMillionTokens: 9, OutputPricePerMillionTokens: 18},
+				"gpt-5.4-mini": {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4},
+			},
+			wantCosts: [2]float64{9, 9},
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			metadata := BuildMeetingSummaryUsageMetadata(newSummaryPricingConfig(tt.options, tt.pricing),
+			provider := tt.provider
+			if provider == "" {
+				provider = insights.ProviderGoogle
+			}
+			metadata := BuildMeetingSummaryUsageMetadata(newProviderSummaryPricingConfig(provider, tt.options, tt.pricing),
 				testPromptTokens, testCompletionTokens, testPromptTokens+testCompletionTokens, "job-1", "files/abc", nil, testLogger())
 			if metadata == nil {
 				t.Fatal("expected usage metadata")
@@ -284,6 +357,33 @@ func TestSynthesizedSpeechCostDoesNotPriceCharacters(t *testing.T) {
 	}
 	if completionCost != 0 {
 		t.Errorf("completion cost = %v, want 0", completionCost)
+	}
+}
+
+// A character-only pricing of Realtime TTS warns once when the task starts, never
+// once per request, while the requests keep costing nothing.
+func TestSynthesizedSpeechCostWarnsOncePerTask(t *testing.T) {
+	cfg := newSynthesisPricingConfig(nil, map[string]insights.ModelPricing{
+		"default": {PricePerMillionCharacters: 16},
+	})
+
+	logs := &bytes.Buffer{}
+	logger := logrus.New()
+	logger.SetOutput(logs)
+	logger.SetLevel(logrus.WarnLevel)
+	log := logrus.NewEntry(logger)
+
+	warnSynthesisTokenPricing(cfg, testRealtimeSynthesisUsage().Model, log)
+
+	for i := 0; i < 3; i++ {
+		promptCost, completionCost := synthesizedSpeechCost(cfg, testRealtimeSynthesisUsage(), log)
+		if promptCost != 0 || completionCost != 0 {
+			t.Errorf("request %d cost = %v/%v, want 0/0", i, promptCost, completionCost)
+		}
+	}
+
+	if got := strings.Count(logs.String(), "configures no token rate"); got != 1 {
+		t.Errorf("the missing token rate warned %d times, want once: %s", got, logs.String())
 	}
 }
 

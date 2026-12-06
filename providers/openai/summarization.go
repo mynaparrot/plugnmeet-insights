@@ -74,7 +74,7 @@ func (p *OpenAIProvider) runBatchJob(jobId, filePath, summarizeModel, userPrompt
 		sdk.UserMessage(transcript),
 	}
 
-	summarizeModel = insights.ResolveOptionDefault(summarizeModel, string(sdk.ChatModelGPT5_4Mini))
+	summarizeModel = insights.ResolveOptionDefault(summarizeModel, DefaultSummarizeModel)
 
 	resp, err := p.openAiClient.Chat.Completions.New(ctx, sdk.ChatCompletionNewParams{
 		Model:    summarizeModel,

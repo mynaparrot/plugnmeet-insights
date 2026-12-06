@@ -117,6 +117,7 @@ type ttsRealtimeTestServer struct {
 	messages   chan map[string]any
 	speechHits atomic.Int32
 	dials      atomic.Int32
+	pings      atomic.Int32
 	gone       chan struct{}
 	goneOnce   sync.Once
 
@@ -154,6 +155,11 @@ func newTTSRealtimeTestServer(t *testing.T) *ttsRealtimeTestServer {
 			_ = conn.Close()
 			s.goneOnce.Do(func() { close(s.gone) })
 		}()
+
+		conn.SetPingHandler(func(data string) error {
+			s.pings.Add(1)
+			return conn.WriteControl(websocket.PongMessage, []byte(data), time.Now().Add(time.Second))
+		})
 
 		s.mu.Lock()
 		s.conn = conn
@@ -1200,6 +1206,338 @@ func TestSynthesisSessionCloseRacesResponseDone(t *testing.T) {
 	}
 	if after := runtime.NumGoroutine(); after > before+16 {
 		t.Errorf("goroutines = %d, want at most %d", after, before+16)
+	}
+}
+
+// Liveness: keepalive pings, the read window and the response timeout.
+
+// fakeTTSRealtimeConn records the writes of a synthetic socket and reports a
+// write that overlapped another one.
+type fakeTTSRealtimeConn struct {
+	mu       sync.Mutex
+	writes   []int
+	overlaps int
+	deadline time.Time
+	inWrite  atomic.Int32
+}
+
+func (f *fakeTTSRealtimeConn) ReadMessage() (int, []byte, error) { return 0, nil, io.EOF }
+
+func (f *fakeTTSRealtimeConn) WriteMessage(messageType int, data []byte) error {
+	if f.inWrite.Add(1) > 1 {
+		f.mu.Lock()
+		f.overlaps++
+		f.mu.Unlock()
+	}
+	defer f.inWrite.Add(-1)
+
+	// Give a second writer the chance to enter while this one is inside.
+	time.Sleep(time.Millisecond)
+
+	f.mu.Lock()
+	f.writes = append(f.writes, messageType)
+	f.mu.Unlock()
+
+	return nil
+}
+
+func (f *fakeTTSRealtimeConn) SetReadDeadline(t time.Time) error { return nil }
+
+func (f *fakeTTSRealtimeConn) SetWriteDeadline(t time.Time) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.deadline = t
+	return nil
+}
+
+func (f *fakeTTSRealtimeConn) SetPongHandler(func(appData string) error) {}
+
+func (f *fakeTTSRealtimeConn) Close() error { return nil }
+
+func (f *fakeTTSRealtimeConn) written() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.writes)
+}
+
+// Every write of one connection shares one mutex and sets a write deadline, and
+// a closed connection refuses to write at all.
+func TestTTSRealtimeConnectionSerializesWrites(t *testing.T) {
+	raw := &fakeTTSRealtimeConn{}
+	conn := &ttsRealtimeConnection{conn: raw, done: make(chan struct{})}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := conn.write(websocket.TextMessage, []byte("ping")); err != nil {
+				t.Errorf("write() error = %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	raw.mu.Lock()
+	overlaps, deadline := raw.overlaps, raw.deadline
+	raw.mu.Unlock()
+
+	if overlaps != 0 {
+		t.Errorf("%d writes overlapped, want them serialized", overlaps)
+	}
+	if got := raw.written(); got != 8 {
+		t.Errorf("the connection wrote %d messages, want 8", got)
+	}
+	if deadline.IsZero() {
+		t.Error("a write must set a write deadline")
+	}
+
+	conn.close()
+	before := raw.written()
+	if err := conn.write(websocket.TextMessage, []byte("after close")); !errors.Is(err, errTTSRealtimeConnectionClosed) {
+		t.Errorf("write after close = %v, want the closed-connection error", err)
+	}
+	if after := raw.written(); after != before {
+		t.Errorf("the closed connection wrote %d messages", after-before)
+	}
+}
+
+// Pings keep an idle session alive: the socket outlives the read window and the
+// next text still reuses it.
+func TestSynthesisSessionKeepaliveKeepsTheSocketAlive(t *testing.T) {
+	prevPing, prevWindow := realtimePingInterval, realtimeReadWindow
+	realtimePingInterval = 10 * time.Millisecond
+	realtimeReadWindow = 150 * time.Millisecond
+	t.Cleanup(func() {
+		realtimePingInterval, realtimeReadWindow = prevPing, prevWindow
+	})
+
+	srv := newTTSRealtimeTestServer(t)
+	provider := newTTSRealtimeTestProvider(t, srv.srv.URL, nil)
+	session := openTestSynthesisSession(t, provider, context.Background(), "", "")
+	defer func() { _ = session.Close() }()
+
+	first, err := session.Synthesize("first")
+	if err != nil {
+		t.Fatalf("Synthesize() error = %v", err)
+	}
+	expectRequest(t, srv, "first", "alloy", true)
+	completeResponse(t, srv, []byte{1, 2, 3}, 6, 12)
+	readAudio(t, first, []byte{1, 2, 3})
+	_ = first.Close()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for srv.pings.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if pings := srv.pings.Load(); pings == 0 {
+		t.Fatal("the session sent no keepalive ping")
+	}
+
+	// Well past the read window: the pongs must have kept the socket open.
+	time.Sleep(400 * time.Millisecond)
+
+	second, err := session.Synthesize("second")
+	if err != nil {
+		t.Fatalf("Synthesize() after the idle window error = %v", err)
+	}
+	expectRequest(t, srv, "second", "alloy", false)
+	completeResponse(t, srv, []byte{4, 5}, 7, 14)
+	readAudio(t, second, []byte{4, 5})
+	_ = second.Close()
+
+	if dials := srv.dials.Load(); dials != 1 {
+		t.Errorf("the session dialed %d sockets, want 1", dials)
+	}
+}
+
+// A request the server accepted but never answered must time out, fail only its
+// own request and retire only its own connection. The next text redials and the
+// timed-out text is never replayed.
+func TestSynthesisSessionTimesOutAnUnansweredRequest(t *testing.T) {
+	srv := newTTSRealtimeTestServer(t)
+	var creates atomic.Int32
+	srv.setOnClient(func(_ *websocket.Conn, msg map[string]any) {
+		if msg["type"] != "response.create" {
+			return
+		}
+		// The first request stays unanswered, like a lost server response.
+		if creates.Add(1) < 2 {
+			return
+		}
+		srv.send(audioDeltaOf(t, []byte{7, 8}))
+		srv.send(`{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":3,"output_tokens":4}}}`)
+	})
+
+	provider := newTTSRealtimeTestProvider(t, srv.srv.URL, nil)
+	session := openTestSynthesisSession(t, provider, context.Background(), "", "")
+	defer func() { _ = session.Close() }()
+	session.(*ttsRealtimeSession).responseTimeout = 100 * time.Millisecond
+
+	first, err := session.Synthesize("first")
+	if err != nil {
+		t.Fatalf("Synthesize() error = %v", err)
+	}
+	expectRequest(t, srv, "first", "alloy", true)
+
+	if err := readErrorWithin(t, first); !errors.Is(err, errTTSRealtimeResponseTimeout) {
+		t.Fatalf("read error = %v, want the response timeout", err)
+	}
+	if dials := srv.dials.Load(); dials != 1 {
+		t.Errorf("the session dialed %d sockets before the timeout, want 1", dials)
+	}
+
+	second, err := session.Synthesize("second")
+	if err != nil {
+		t.Fatalf("Synthesize() after the timeout error = %v", err)
+	}
+	// A fresh socket carries the next text, never the timed-out one.
+	expectRequest(t, srv, "second", "alloy", true)
+	readAudio(t, second, []byte{7, 8})
+	_ = second.Close()
+
+	if dials := srv.dials.Load(); dials != 2 {
+		t.Errorf("the session dialed %d sockets, want 2", dials)
+	}
+	if msg, ok := srv.nextMessage(200 * time.Millisecond); ok {
+		t.Errorf("the timed-out text was replayed as %v", msg)
+	}
+}
+
+// The timeout bounds the silence of a response, not its length: audio that keeps
+// arriving pushes the deadline back, so a long response completes on the socket it
+// started on.
+func TestSynthesisSessionLongResponseOutlivesTheResponseTimeout(t *testing.T) {
+	srv := newTTSRealtimeTestServer(t)
+	provider := newTTSRealtimeTestProvider(t, srv.srv.URL, nil)
+	session := openTestSynthesisSession(t, provider, context.Background(), "", "")
+	defer func() { _ = session.Close() }()
+
+	const timeout = 250 * time.Millisecond
+	session.(*ttsRealtimeSession).responseTimeout = timeout
+
+	stream, err := session.Synthesize("long")
+	if err != nil {
+		t.Fatalf("Synthesize() error = %v", err)
+	}
+	expectRequest(t, srv, "long", "alloy", true)
+
+	// Three gaps of 100ms outlast the timeout, so a timer on the total duration
+	// would fail the request long before its last delta.
+	chunks := [][]byte{{1, 2}, {3, 4}, {5, 6}, {7, 8}}
+	for i, chunk := range chunks {
+		srv.send(audioDeltaOf(t, chunk))
+		if i == len(chunks)-1 {
+			break
+		}
+		if pcm := readWithin(t, stream, len(chunk)); string(pcm) != string(chunk) {
+			t.Fatalf("pcm %d = %v, want %v", i, pcm, chunk)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	srv.send(`{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":4}}}`)
+	readAudio(t, stream, chunks[len(chunks)-1])
+	usageOf(t, stream, insights.SynthesizedSpeechUsage{
+		Model:             DefaultSynthesisModel,
+		InputTokens:       2,
+		AudioOutputTokens: 4,
+	})
+
+	if dials := srv.dials.Load(); dials != 1 {
+		t.Errorf("the session dialed %d sockets, want 1", dials)
+	}
+}
+
+// A response that completes while its timeout fires must neither deadlock nor
+// leak the goroutines of its connection.
+func TestSynthesisSessionTimeoutRacesResponseDone(t *testing.T) {
+	before := runtime.NumGoroutine()
+
+	srv := newTTSRealtimeTestServer(t)
+	provider := newTTSRealtimeTestProvider(t, srv.srv.URL, nil)
+
+	for i := 0; i < 20; i++ {
+		session := openTestSynthesisSession(t, provider, context.Background(), "", "")
+		session.(*ttsRealtimeSession).responseTimeout = time.Millisecond
+
+		stream, err := session.Synthesize("hello")
+		if err != nil {
+			t.Fatalf("Synthesize() error = %v", err)
+		}
+		expectRequest(t, srv, "hello", "alloy", true)
+
+		finished := make(chan struct{})
+		go func() {
+			defer close(finished)
+
+			var wg sync.WaitGroup
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_, _ = io.ReadAll(stream)
+			}()
+			go func() {
+				defer wg.Done()
+				srv.send(`{"type":"response.done","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":2}}}`)
+			}()
+			wg.Wait()
+		}()
+
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d deadlocked", i)
+		}
+		_ = stream.Close()
+		_ = session.Close()
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for runtime.NumGoroutine() > before+16 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > before+16 {
+		t.Errorf("goroutines = %d, want at most %d", after, before+16)
+	}
+}
+
+// The keepalive of a session stops with it: a closed session leaves no goroutine
+// behind and writes nothing more.
+func TestSynthesisSessionCloseStopsKeepalive(t *testing.T) {
+	prevPing := realtimePingInterval
+	realtimePingInterval = 5 * time.Millisecond
+	t.Cleanup(func() { realtimePingInterval = prevPing })
+
+	before := runtime.NumGoroutine()
+
+	srv := newTTSRealtimeTestServer(t)
+	provider := newTTSRealtimeTestProvider(t, srv.srv.URL, nil)
+
+	for i := 0; i < 10; i++ {
+		session := openTestSynthesisSession(t, provider, context.Background(), "", "")
+		stream, err := session.Synthesize("hello")
+		if err != nil {
+			t.Fatalf("Synthesize() error = %v", err)
+		}
+		expectRequest(t, srv, "hello", "alloy", true)
+		completeResponse(t, srv, []byte{1}, 3, 4)
+		readAudio(t, stream, []byte{1})
+		_ = stream.Close()
+
+		// The idle session is pinging while it is closed.
+		time.Sleep(20 * time.Millisecond)
+		if err := session.Close(); err != nil {
+			t.Fatalf("Close() error = %v", err)
+		}
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for runtime.NumGoroutine() > before+8 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if after := runtime.NumGoroutine(); after > before+8 {
+		t.Errorf("goroutines = %d, want at most %d", after, before+8)
 	}
 }
 

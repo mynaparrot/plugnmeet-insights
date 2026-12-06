@@ -249,9 +249,9 @@ func TestStartBatchSummarizeResolvesTheModel(t *testing.T) {
 		model     string
 		wantModel string
 	}{
-		{name: "batch falls back on a blank model", mode: "batch", model: "", wantModel: defaultChatModel},
-		{name: "batch falls back on the default keyword", mode: "batch", model: "default", wantModel: defaultChatModel},
-		{name: "standard falls back on a mixed case default keyword", mode: "standard", model: " DeFaUlT ", wantModel: defaultChatModel},
+		{name: "batch falls back on a blank model", mode: "batch", model: "", wantModel: DefaultChatModel},
+		{name: "batch falls back on the default keyword", mode: "batch", model: "default", wantModel: DefaultChatModel},
+		{name: "standard falls back on a mixed case default keyword", mode: "standard", model: " DeFaUlT ", wantModel: DefaultChatModel},
 		{name: "batch keeps an explicit model and trims it", mode: "batch", model: " gemini-custom-summary ", wantModel: "gemini-custom-summary"},
 		{name: "standard keeps an explicit model and trims it", mode: "standard", model: " gemini-custom-summary ", wantModel: "gemini-custom-summary"},
 	}

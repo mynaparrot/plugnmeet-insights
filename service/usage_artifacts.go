@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/providers/google"
+	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
@@ -18,6 +20,19 @@ import (
 
 // meetingSummaryModelKey is the role key of the meeting summary pricing.
 const meetingSummaryModelKey = "summarize_model"
+
+// meetingSummaryDefaultModel is the model a provider summarizes with when
+// summarize_model is blank or "default", so a config that prices only that model
+// still prices the summary.
+func meetingSummaryDefaultModel(provider insights.ProviderType) string {
+	switch provider {
+	case insights.ProviderGoogle:
+		return google.DefaultChatModel
+	case insights.ProviderOpenAI:
+		return openai.DefaultSummarizeModel
+	}
+	return ""
+}
 
 // BuildAITextChatUsageMetadata prices the usage of one ai_text_chat task type ("chat" or "summarize").
 // The metadata is nil when that task recorded no usage.
@@ -167,13 +182,16 @@ func synthesizedSpeechCost(insightsCfg *insights.InsightsConfig, usage *insights
 
 	pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeSpeechSynthesis, usage.Model)
 	if err != nil {
-		log.WithError(err).Warnf("could not calculate the cost for speech-synthesis model %q", usage.Model)
+		// The synthesis task reported a pricing problem once when it started.
+		log.WithError(err).Debugf("could not calculate the cost for speech-synthesis model %q", usage.Model)
 		return 0, 0
 	}
 
 	rates, ok := resolveAIAgentRates(pricing)
 	if !ok {
-		log.Warnf("the speech-synthesis pricing of model %q configures no token rate; its Realtime token usage is not charged (character prices do not apply)", usage.Model)
+		// Realtime usage never uses character pricing, so a pricing without a
+		// token rate charges nothing. The synthesis task reported it once when it
+		// started, so a request stays silent.
 		return 0, 0
 	}
 
@@ -184,6 +202,25 @@ func synthesizedSpeechCost(insightsCfg *insights.InsightsConfig, usage *insights
 		audioOutput: uint64(usage.AudioOutputTokens),
 	}.clamped()
 	return rates.cost(counts.modalities())
+}
+
+// warnSynthesisTokenPricing reports, once per synthesis task, that the pricing of
+// the effective model has no token rate. Realtime usage never uses character
+// pricing, so such a model is charged nothing; the requests themselves stay
+// silent about it.
+func warnSynthesisTokenPricing(insightsCfg *insights.InsightsConfig, model string, log *logrus.Entry) {
+	if log == nil {
+		log = logrus.NewEntry(logrus.StandardLogger())
+	}
+
+	pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeSpeechSynthesis, model)
+	if err != nil {
+		log.WithError(err).Warnf("could not price speech-synthesis model %q; its Realtime token usage is not charged", model)
+		return
+	}
+	if _, ok := resolveAIAgentRates(pricing); !ok {
+		log.Warnf("the speech-synthesis pricing of model %q configures no token rate; its Realtime token usage is not charged (character prices do not apply)", model)
+	}
 }
 
 // bookRealtimeSynthesisUsage books the usage of one completed Realtime synthesis
@@ -257,8 +294,10 @@ func BuildMeetingSummaryUsageMetadata(insightsCfg *insights.InsightsConfig, prom
 	_, service, err := insightsCfg.GetProviderAccountForService(insights.ServiceTypeMeetingSummarizing)
 	if err != nil {
 		log.WithError(err).Error("could not get service config for meeting_summarizing")
-	} else if service.Options != nil {
-		modelName := strings.TrimSpace(service.GetOptionsString(meetingSummaryModelKey, ""))
+	} else {
+		// A blank or "default" model option runs on the provider's built-in model,
+		// so its pricing must be looked up with that model too.
+		modelName := insights.ResolveOptionDefault(service.GetOptionsString(meetingSummaryModelKey, ""), meetingSummaryDefaultModel(service.Provider))
 		pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeMeetingSummarizing, meetingSummaryModelKey, modelName)
 		if err == nil {
 			promptCost = (float64(promptTokens) / 1000000) * pricing.InputPricePerMillionTokens

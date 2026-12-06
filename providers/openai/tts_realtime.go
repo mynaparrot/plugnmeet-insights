@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -27,6 +28,13 @@ const (
 	ttsRealtimeEventError            = "error"
 
 	ttsRealtimeDialTimeout = 10 * time.Second
+	ttsRealtimeSendTimeout = 10 * time.Second
+
+	// defaultTTSRealtimeResponseTimeout bounds the silence of an accepted request,
+	// not its length: every frame its response delivers pushes the deadline back,
+	// so a long response is not cut short. A request that stays silent retires its
+	// socket and fails; the next text dials a fresh one.
+	defaultTTSRealtimeResponseTimeout = 30 * time.Second
 )
 
 var (
@@ -35,14 +43,19 @@ var (
 	_ io.ReadCloser                    = (*ttsRealtimeRequest)(nil)
 	_ insights.SynthesisUsageReporter  = (*ttsRealtimeRequest)(nil)
 
-	errTTSRealtimeSessionClosed = errors.New("openai: realtime synthesis session is closed")
-	errTTSRealtimeSessionBusy   = errors.New("openai: realtime synthesis session already has a request in flight")
+	errTTSRealtimeSessionClosed    = errors.New("openai: realtime synthesis session is closed")
+	errTTSRealtimeSessionBusy      = errors.New("openai: realtime synthesis session already has a request in flight")
+	errTTSRealtimeConnectionClosed = errors.New("openai: realtime synthesis connection is closed")
+	errTTSRealtimeResponseTimeout  = errors.New("openai: realtime synthesis response inactivity timed out")
 )
 
 // ttsRealtimeConn is the subset of *websocket.Conn the synthesis needs.
 type ttsRealtimeConn interface {
 	ReadMessage() (int, []byte, error)
 	WriteMessage(messageType int, data []byte) error
+	SetReadDeadline(t time.Time) error
+	SetWriteDeadline(t time.Time) error
+	SetPongHandler(h func(appData string) error)
 	Close() error
 }
 
@@ -50,7 +63,7 @@ type ttsRealtimeConn interface {
 // language. Only a Realtime model has such a session; every other model reports
 // it as unsupported, so the caller keeps the Speech endpoint per text.
 func (p *OpenAIProvider) OpenSynthesisSession(ctx context.Context, language, voice string) (insights.SynthesisSession, error) {
-	model := resolveSynthesisModel(p.service)
+	model := ResolveSynthesisModel(p.service)
 	if !IsRealtimeSynthesisModel(model) {
 		return nil, insights.ErrSynthesisSessionUnsupported
 	}
@@ -149,6 +162,8 @@ func (p *OpenAIProvider) newRealtimeSynthesisSession(ctx context.Context, model,
 		voice:    voice,
 		log:      log.WithField("service", "openai-realtime-tts"),
 		done:     make(chan struct{}),
+
+		responseTimeout: defaultTTSRealtimeResponseTimeout,
 	}
 
 	go session.supervise()
@@ -173,6 +188,10 @@ type ttsRealtimeSession struct {
 
 	done chan struct{}
 
+	// responseTimeout bounds how long an accepted request waits for traffic of its
+	// response; each frame of it restarts the window.
+	responseTimeout time.Duration
+
 	// The identity of the current connection decides which request and which read
 	// loop still belong to the session.
 	mu     sync.Mutex
@@ -184,12 +203,37 @@ type ttsRealtimeSession struct {
 // ttsRealtimeConnection is one dialed socket of the session.
 type ttsRealtimeConnection struct {
 	conn ttsRealtimeConn
-	once sync.Once
+
+	// done is closed with the connection, so its keepalive stops.
+	done chan struct{}
+
+	// One writer per socket: session updates, requests and pings share it.
+	writeMu sync.Mutex
+	closed  atomic.Bool
+	once    sync.Once
 }
 
-// close aborts the socket, which also unblocks its read loop. It is idempotent.
+// write sends one message, never after the connection closed.
+func (c *ttsRealtimeConnection) write(messageType int, payload []byte) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	if c.closed.Load() {
+		return errTTSRealtimeConnectionClosed
+	}
+	_ = c.conn.SetWriteDeadline(time.Now().Add(ttsRealtimeSendTimeout))
+
+	return c.conn.WriteMessage(messageType, payload)
+}
+
+// close aborts the socket, which also unblocks its read loop, and stops its
+// keepalive. It is idempotent.
 func (c *ttsRealtimeConnection) close() {
-	c.once.Do(func() { _ = c.conn.Close() })
+	c.once.Do(func() {
+		c.closed.Store(true)
+		close(c.done)
+		_ = c.conn.Close()
+	})
 }
 
 // Synthesize streams the audio of one text over the session socket.
@@ -261,16 +305,21 @@ func (s *ttsRealtimeSession) dispatch(req *ttsRealtimeRequest, text string) erro
 	}
 
 	// The read loop must know which connection the request belongs to before the
-	// response starts to arrive.
+	// response starts to arrive, and the timeout must bound exactly that request.
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
 		return errTTSRealtimeSessionClosed
 	}
 	req.conn = conn
+	timeout := s.responseTimeout
+	if timeout <= 0 {
+		timeout = defaultTTSRealtimeResponseTimeout
+	}
+	req.startResponseTimeout(timeout, func() { s.timeoutRequest(req, conn, timeout) })
 	s.mu.Unlock()
 
-	if err := conn.conn.WriteMessage(websocket.TextMessage, response); err != nil {
+	if err := conn.write(websocket.TextMessage, response); err != nil {
 		return fmt.Errorf("failed to send the realtime synthesis request: %w", err)
 	}
 
@@ -302,8 +351,15 @@ func (s *ttsRealtimeSession) dial() (*ttsRealtimeConnection, error) {
 		return nil, fmt.Errorf("failed to dial openai realtime synthesis: %w", err)
 	}
 
-	conn := &ttsRealtimeConnection{conn: raw}
-	if err := raw.WriteMessage(websocket.TextMessage, s.update); err != nil {
+	conn := &ttsRealtimeConnection{conn: raw, done: make(chan struct{})}
+	// Every pong (reply to our ping) and every event extends the read window, so
+	// an idle but healthy socket is not mistaken for a dead one.
+	_ = raw.SetReadDeadline(time.Now().Add(realtimeReadWindow))
+	raw.SetPongHandler(func(string) error {
+		return raw.SetReadDeadline(time.Now().Add(realtimeReadWindow))
+	})
+
+	if err := conn.write(websocket.TextMessage, s.update); err != nil {
 		conn.close()
 		return nil, fmt.Errorf("failed to configure the openai realtime synthesis: %w", err)
 	}
@@ -319,8 +375,30 @@ func (s *ttsRealtimeSession) dial() (*ttsRealtimeConnection, error) {
 
 	// Only the one-request ownership reaches here, so connections never race.
 	go s.readLoop(conn)
+	go s.keepAlive(conn)
 
 	return conn, nil
+}
+
+// keepAlive pings the socket between the sentences of a session, so a proxy does
+// not drop an idle connection. It stops with the connection or the session.
+func (s *ttsRealtimeSession) keepAlive(conn *ttsRealtimeConnection) {
+	ticker := time.NewTicker(realtimePingInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-conn.done:
+			return
+		case <-s.ctx.Done():
+			return
+		case <-ticker.C:
+			if err := conn.write(websocket.PingMessage, nil); err != nil {
+				s.failConnection(conn, fmt.Errorf("openai realtime synthesis keepalive failed: %w", err))
+				return
+			}
+		}
+	}
 }
 
 // supervise closes the session when the caller context ends.
@@ -335,17 +413,26 @@ func (s *ttsRealtimeSession) supervise() {
 // readLoop streams the events of one connection until it ends.
 func (s *ttsRealtimeSession) readLoop(conn *ttsRealtimeConnection) {
 	for {
+		_ = conn.conn.SetReadDeadline(time.Now().Add(realtimeReadWindow))
+
 		_, data, err := conn.conn.ReadMessage()
 		if err != nil {
 			s.failConnection(conn, fmt.Errorf("openai realtime synthesis receive failed: %w", err))
 			return
 		}
 
+		// Any traffic of the peer proves the connection alive.
+		_ = conn.conn.SetReadDeadline(time.Now().Add(realtimeReadWindow))
+
 		var event ttsRealtimeServerEvent
 		if err := json.Unmarshal(data, &event); err != nil {
 			s.failConnection(conn, fmt.Errorf("openai realtime synthesis decode failed: %w", err))
 			return
 		}
+
+		// A frame the server delivered is traffic of the response this connection
+		// carries, so it pushes that request's inactivity deadline back.
+		s.touchResponseTimeout(conn)
 
 		switch event.Type {
 		case ttsRealtimeEventOutputAudioDelta:
@@ -404,6 +491,15 @@ func (s *ttsRealtimeSession) requestOf(conn *ttsRealtimeConnection) *ttsRealtime
 	return s.active
 }
 
+// touchResponseTimeout restarts the inactivity timeout of the request the
+// connection carries, so only a silent response times out. The session lock is
+// released before the request lock, so the two never nest.
+func (s *ttsRealtimeSession) touchResponseTimeout(conn *ttsRealtimeConnection) {
+	if req := s.requestOf(conn); req != nil {
+		req.touchResponseTimeout()
+	}
+}
+
 // completeResponse ends the request a finished response belongs to and reports
 // whether the connection can serve the next one.
 func (s *ttsRealtimeSession) completeResponse(conn *ttsRealtimeConnection, response *ttsRealtimeResponse) bool {
@@ -455,6 +551,25 @@ func (s *ttsRealtimeSession) failConnection(conn *ttsRealtimeConnection, err err
 	if req != nil {
 		req.end(err)
 	}
+}
+
+// timeoutRequest fails a request whose response stopped arriving, and retires
+// only the connection it carried: the next text lazily redials. The text is not
+// replayed, as the response may have been spent already.
+func (s *ttsRealtimeSession) timeoutRequest(req *ttsRealtimeRequest, conn *ttsRealtimeConnection, timeout time.Duration) {
+	s.mu.Lock()
+	if s.active != req || req.conn != conn || s.conn != conn {
+		// The response won the race, or the connection is retired already.
+		s.mu.Unlock()
+		return
+	}
+	s.active = nil
+	s.conn = nil
+	req.conn = nil
+	s.mu.Unlock()
+
+	conn.close()
+	req.end(fmt.Errorf("%w after %s of silence", errTTSRealtimeResponseTimeout, timeout))
 }
 
 // endRequest detaches the request and ends its stream. broken also retires the
@@ -534,11 +649,51 @@ type ttsRealtimeRequest struct {
 	once  sync.Once
 	mu    sync.Mutex
 	usage *insights.SynthesizedSpeechUsage
+	// timer bounds the silence of an accepted request and timeout is its window.
+	timer   *time.Timer
+	timeout time.Duration
+	ended   bool
 }
 
-// end closes the audio stream of the request, nil meaning a complete response.
+// startResponseTimeout arms the inactivity timeout of an accepted request. A
+// request that ended already never arms one.
+func (r *ttsRealtimeRequest) startResponseTimeout(timeout time.Duration, expire func()) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.ended {
+		return
+	}
+	r.timeout = timeout
+	r.timer = time.AfterFunc(timeout, expire)
+}
+
+// touchResponseTimeout restarts the inactivity timeout of the request, so a
+// response that keeps streaming never times out. A request that ended never gets
+// its timer back.
+func (r *ttsRealtimeRequest) touchResponseTimeout() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	if r.ended || r.timer == nil {
+		return
+	}
+	r.timer.Reset(r.timeout)
+}
+
+// end closes the audio stream of the request, nil meaning a complete response,
+// and stops its timeout.
 func (r *ttsRealtimeRequest) end(err error) {
 	r.once.Do(func() {
+		r.mu.Lock()
+		r.ended = true
+		timer := r.timer
+		r.timer = nil
+		r.mu.Unlock()
+
+		if timer != nil {
+			timer.Stop()
+		}
 		if err != nil {
 			_ = r.pw.CloseWithError(err)
 			return

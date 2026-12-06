@@ -25,8 +25,9 @@ func IsRealtimeSynthesisModel(model string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "gpt-realtime")
 }
 
-// resolveSynthesisModel resolves the configured speech-synthesis model.
-func resolveSynthesisModel(service *insights.ServiceConfig) string {
+// ResolveSynthesisModel resolves the configured speech-synthesis model, which is
+// also the model its Realtime token usage is priced with.
+func ResolveSynthesisModel(service *insights.ServiceConfig) string {
 	if service == nil {
 		return DefaultSynthesisModel
 	}

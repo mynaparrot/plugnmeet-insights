@@ -183,7 +183,7 @@ func (p *OpenAIProvider) SynthesizeText(ctx context.Context, options []byte) (io
 
 	// A Realtime model streams a dedicated session per request; every other model,
 	// including self-hosted OpenAI-compatible names, keeps the Speech endpoint.
-	model := resolveSynthesisModel(p.service)
+	model := ResolveSynthesisModel(p.service)
 	if IsRealtimeSynthesisModel(model) {
 		return p.synthesizeRealtime(ctx, model, opts)
 	}

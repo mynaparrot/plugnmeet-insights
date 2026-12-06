@@ -93,11 +93,14 @@ func (ic *InsightsConfig) Validate() error {
 		return nil
 	}
 
-	model := strings.TrimSpace(aiAgent.GetOptionsString("live_model", aiAgent.GetOptionsString("realtime_model", aiAgent.GetOptionsString("model", ""))))
-	if !strings.HasPrefix(strings.ToLower(model), "gpt-live") && strings.TrimSpace(aiAgent.GetOptionsString("live_model", "")) == "" {
+	// The same precedence and default normalization the runtime resolves with, so
+	// a "default" keyword selects the built-in realtime model, not a live one.
+	configured := aiAgent.GetOptionsString("live_model", aiAgent.GetOptionsString("realtime_model", aiAgent.GetOptionsString("model", "")))
+	model := ResolveOptionDefault(configured, "")
+	if !strings.HasPrefix(strings.ToLower(model), "gpt-live") {
 		return nil
 	}
-	if strings.TrimSpace(aiAgent.GetOptionsString("delegation_model", "")) == "" {
+	if ResolveOptionDefault(aiAgent.GetOptionsString("delegation_model", ""), "") == "" {
 		return fmt.Errorf("insights.services.ai_agent: delegation_model is required when using OpenAI live model %q", model)
 	}
 	return nil

@@ -14,9 +14,8 @@ import (
 	"google.golang.org/genai"
 )
 
-// defaultChatModel is the text model used by the chat and the summarization
-// calls when the caller names no model.
-const defaultChatModel = "gemini-3.8-flash"
+// DefaultChatModel is the text model the chat and the summarization calls use when the caller names no model.
+const DefaultChatModel = "gemini-3.8-flash"
 
 // newChatStream handles the real-time streaming chat with Gemini using a stateful chat session.
 func newChatStream(ctx context.Context, client *genai.Client, model string, history []*plugnmeet.InsightsAITextChatContent, logger *logrus.Entry) (<-chan *plugnmeet.InsightsAITextChatStreamResult, error) {

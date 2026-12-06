@@ -25,7 +25,7 @@ const (
 
 // StartBatchSummarizeAudioFile implements the provider interface, serving both the batch API and the standard mode.
 func (p *GoogleProvider) StartBatchSummarizeAudioFile(ctx context.Context, filePath, summarizeModel, userPrompt string) (string, string, error) {
-	summarizeModel = insights.ResolveOptionDefault(summarizeModel, defaultChatModel)
+	summarizeModel = insights.ResolveOptionDefault(summarizeModel, DefaultChatModel)
 
 	if insights.SummarizeMode(p.service) == insights.SummarizeModeStandard {
 		return p.startStandardSummarize(ctx, filePath, summarizeModel, userPrompt)

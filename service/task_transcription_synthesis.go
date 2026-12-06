@@ -55,6 +55,14 @@ type TranscriptionSynthesisTask struct {
 
 func NewTranscriptionSynthesisTask(ctx context.Context, appCnf *AppConfig, natsConn *nats.Conn, logger *logrus.Entry, provider insights.Provider, serviceConfig *insights.ServiceConfig, store *insightsstore.Store, broadcaster RoomBroadcaster, roomId string, transLangs []string, e2eeKey *string) *TranscriptionSynthesisTask {
 	ctx, cancel := context.WithCancel(ctx)
+	logger = logger.WithField("sub-task", "transcription-synthesis")
+	tokenPriced := pricesSynthesisByToken(serviceConfig)
+
+	// A token-priced task checks its pricing once when it starts, instead of
+	// warning for every request of every sentence.
+	if tokenPriced && appCnf != nil {
+		warnSynthesisTokenPricing(appCnf.Insights, openai.ResolveSynthesisModel(serviceConfig), logger)
+	}
 
 	return &TranscriptionSynthesisTask{
 		ctx:           ctx,
@@ -70,8 +78,8 @@ func NewTranscriptionSynthesisTask(ctx context.Context, appCnf *AppConfig, natsC
 		serviceConfig: serviceConfig,
 		voiceMappings: serviceConfig.GetVoiceMappings(),
 		workers:       make(map[string]*ttsWorker),
-		tokenPriced:   pricesSynthesisByToken(serviceConfig),
-		logger:        logger.WithField("sub-task", "transcription-synthesis"),
+		tokenPriced:   tokenPriced,
+		logger:        logger,
 	}
 }
 

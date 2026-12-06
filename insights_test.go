@@ -92,6 +92,32 @@ func TestInsightsConfigValidate(t *testing.T) {
 			"realtime_model":   "gpt-live-1",
 			"delegation_model": "gpt-5.4-mini",
 		}), false},
+		// The runtime resolves "default" to the built-in realtime model, so that
+		// keyword must not require a delegation model.
+		{"live_model default uses the built-in realtime model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model": "default",
+		}), false},
+		{"realtime_model default uses the built-in realtime model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"realtime_model": " DEFAULT ",
+		}), false},
+		// A live model with a "default" or blank delegation model has none at
+		// runtime, so startup must refuse it.
+		{"live model with a default delegation model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model":       "gpt-live-1.1",
+			"delegation_model": "default",
+		}), true},
+		{"live model with a blank delegation model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model":       "gpt-live-1.1",
+			"delegation_model": "   ",
+		}), true},
+		{"live_model wins over realtime_model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model":     "gpt-realtime-2.1-mini",
+			"realtime_model": "gpt-live-1",
+		}), false},
+		{"live_model default wins over a live realtime_model", aiAgentConfig(ProviderOpenAI, map[string]interface{}{
+			"live_model":     "default",
+			"realtime_model": "gpt-live-1",
+		}), false},
 		{"other provider is not validated", aiAgentConfig(ProviderGoogle, map[string]interface{}{"realtime_model": "gpt-live-1"}), false},
 		{"meeting summarizing without a mode", summarizeConfig(ProviderGoogle, nil), false},
 		{"meeting summarizing batch mode", summarizeConfig(ProviderGoogle, map[string]interface{}{"summarize_mode": "batch"}), false},
