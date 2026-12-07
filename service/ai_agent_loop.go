@@ -223,6 +223,10 @@ func (a *AIAgent) redial() {
 	if a.newSession == nil {
 		return
 	}
+	// A session that is closing must not open a new socket, and Stop already waits for the loops.
+	if a.stopping.Load() || a.ctx.Err() != nil {
+		return
+	}
 	if budget := a.sessionBudget(); budget > 0 && time.Since(a.startedAt) >= budget {
 		// Never stop from a loop goroutine: Stop waits for the loops to finish.
 		go a.Stop("budget")
@@ -238,14 +242,26 @@ func (a *AIAgent) redial() {
 		return
 	}
 
+	// Stop nils the session before it closes it, so installing here after a stop
+	// started would leak the freshly dialled socket.
+	a.sessionMu.Lock()
+	if a.stopping.Load() || a.ctx.Err() != nil {
+		a.sessionMu.Unlock()
+		if err := session.Close(); err != nil {
+			a.logger.WithError(err).Debug("ai agent: failed to close the redialled session")
+		}
+		return
+	}
+	old := a.session
+	a.session = session
+	a.wg.Add(1)
+	a.sessionMu.Unlock()
+
+	// The abort above returns before this point: a redial that lost the race with
+	// Stop must not retire the running loop or install the abandoned session.
 	a.loopMu.Lock()
 	loop := a.trackLoop(session)
 	a.loopMu.Unlock()
-
-	a.sessionMu.Lock()
-	old := a.session
-	a.session = session
-	a.sessionMu.Unlock()
 
 	a.redialMu.Lock()
 	a.sessionOpenedAt = time.Now()
@@ -257,7 +273,6 @@ func (a *AIAgent) redial() {
 		}
 	}
 
-	a.wg.Add(1)
 	go func() {
 		defer a.wg.Done()
 		a.readEventLoop(loop)

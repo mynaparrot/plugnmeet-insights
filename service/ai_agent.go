@@ -89,6 +89,15 @@ var aiAgentThinkingIdle = 12 * time.Second
 // rechecked, so the timer lands after the last frame reached the listener.
 const aiAgentPlayoutGrace = 150 * time.Millisecond
 
+// aiAgentAvatarCloseBudget bounds the avatar shutdown, so a wedged avatar socket
+// cannot hold the stop of the room.
+const aiAgentAvatarCloseBudget = 5 * time.Second
+
+// aiAgentTeardownTimeout bounds the resource teardown of Stop, so a wedged SDK,
+// socket or wait group can never block the stop forever. A variable so tests can
+// shorten it.
+var aiAgentTeardownTimeout = 10 * time.Second
+
 // errAIAgentStopped is returned by every control that needs a live session.
 // Without it a pause would flip a finished session back to PAUSED and report
 // success to the caller that mirrors the state.
@@ -1064,6 +1073,9 @@ func (a *AIAgent) AgentName() string { return a.agentName }
 // Done is closed once the agent has fully stopped.
 func (a *AIAgent) Done() <-chan struct{} { return a.done }
 
+// IsStopping reports whether Stop has already claimed the session.
+func (a *AIAgent) IsStopping() bool { return a.stopping.Load() }
+
 // SetLearner records the learner of the session and flushes the telemetry, so
 // the paired participant reaches Redis as soon as the pairing happens. Once the
 // participant is known only missing details are accepted: a supervisor joining
@@ -1164,11 +1176,23 @@ func (a *AIAgent) Start() {
 	a.maybeScheduleOpeningGreeting()
 }
 
-// Stop ends the session exactly once and releases every resource.
+// Stop ends the session exactly once and releases every resource. A second
+// caller waits for the stop in progress, so nobody returns before the telemetry
+// is flushed and onStopped ran.
 func (a *AIAgent) Stop(reason string) {
 	if !a.stopping.CompareAndSwap(false, true) {
+		// Bounded: onStopped can stop the agent again (an ended room), which must
+		// not deadlock the caller that is waiting for it.
+		select {
+		case <-a.done:
+		case <-time.After(aiAgentTeardownTimeout):
+			a.logger.WithField("timeout", aiAgentTeardownTimeout).Warn("ai agent: waiting for the running stop timed out")
+		}
 		return
 	}
+	// Closed after onStopped, so a waiting Stop returns once the stop completed.
+	defer close(a.done)
+
 	a.logger.WithField("reason", reason).Info("ai agent: stopping")
 	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED, reason)
 
@@ -1187,41 +1211,64 @@ func (a *AIAgent) Stop(reason string) {
 
 	a.cancel()
 
-	if session := a.currentSession(); session != nil {
-		if err := session.Close(); err != nil {
-			a.logger.WithError(err).Debug("ai agent: failed to close the realtime session")
-		}
-	}
-	if a.roomAgent != nil {
-		a.roomAgent.Shutdown()
-	}
-	if a.publisher != nil {
-		a.publisher.Close()
-	}
-	// The avatar bot leaves with its own session; the shutdown of the room
-	// connection above only disconnects the agent itself.
-	if a.avatarSession != nil {
-		_ = a.avatarSession.Close(context.Background())
-	}
-
-	// The tool serialization lock is keyed by the provider session id of the
-	// calls, so it goes with the session.
-	if a.executor != nil {
-		a.executor.ReleaseSession(a.sessionId)
-	}
-
 	unregisterActiveAIAgent(a)
-	a.wg.Wait()
-	// A summary still in flight updates the state, so wait for it before the
-	// closing flush reads it.
-	a.summarizeWg.Wait()
+	// The session is detached while holding the lock, so a redial cannot install
+	// one after Stop closed it.
+	a.sessionMu.Lock()
+	session := a.session
+	a.session = nil
+	a.sessionMu.Unlock()
+
+	a.teardown(session)
 	// Flush before logUsage so the stored snapshot matches what is logged.
 	a.persistTelemetry(reason)
 	a.logUsage()
-	close(a.done)
 
 	if a.onStopped != nil {
 		a.onStopped(reason)
+	}
+}
+
+// teardown releases the resources of the session, bounded by
+// aiAgentTeardownTimeout: a wedged SDK, socket or wait group is abandoned instead
+// of blocking the stop of the room.
+func (a *AIAgent) teardown(session insights.RealtimeSession) {
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		if session != nil {
+			if err := session.Close(); err != nil {
+				a.logger.WithError(err).Debug("ai agent: failed to close the realtime session")
+			}
+		}
+		if a.roomAgent != nil {
+			a.roomAgent.Shutdown()
+		}
+		if a.publisher != nil {
+			a.publisher.Close()
+		}
+		// The avatar bot leaves with its own session; the shutdown of the room
+		// connection above only disconnects the agent itself.
+		if a.avatarSession != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), aiAgentAvatarCloseBudget)
+			defer cancel()
+			_ = a.avatarSession.Close(ctx)
+		}
+		// The tool serialization lock is keyed by the provider session id of the
+		// calls, so it goes with the session.
+		if a.executor != nil {
+			a.executor.ReleaseSession(a.sessionId)
+		}
+		a.wg.Wait()
+		// A summary still in flight updates the state, so wait for it before the
+		// closing flush reads it.
+		a.summarizeWg.Wait()
+	}()
+
+	select {
+	case <-released:
+	case <-time.After(aiAgentTeardownTimeout):
+		a.logger.WithField("timeout", aiAgentTeardownTimeout).Warn("ai agent: teardown timed out, continuing the stop")
 	}
 }
 

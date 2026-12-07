@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1688,7 +1689,8 @@ func TestAIAgentGivesUpWhenTheProviderKeepsClosingTheSession(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the agent must stop instead of redialling forever")
 	}
-	if env.agent.currentSession() != env.session {
+	// The stop detaches the session, so none may survive it.
+	if env.agent.currentSession() != nil {
 		t.Error("no new session may be opened once the redial budget is spent")
 	}
 }
@@ -3052,5 +3054,188 @@ func TestIsTeachingTool(t *testing.T) {
 		if isTeachingTool(name) {
 			t.Errorf("%q must not be recorded", name)
 		}
+	}
+}
+
+// blockingCloseSession keeps Close blocked until the test releases it, modelling
+// a wedged provider SDK.
+type blockingCloseSession struct {
+	*fake.Session
+	release chan struct{}
+}
+
+func (s *blockingCloseSession) Close() error {
+	<-s.release
+	return s.Session.Close()
+}
+
+// closeCountingSession records how often the session was closed.
+type closeCountingSession struct {
+	*fake.Session
+	mu     sync.Mutex
+	closes int
+}
+
+func (s *closeCountingSession) Close() error {
+	s.mu.Lock()
+	s.closes++
+	s.mu.Unlock()
+	return s.Session.Close()
+}
+
+func (s *closeCountingSession) closeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closes
+}
+
+// A session whose Close never returns must not hold the stop of the room: Stop
+// gives up after aiAgentTeardownTimeout, still flushes and still reports the stop.
+func TestAIAgentStopIsBoundedByTheTeardownTimeout(t *testing.T) {
+	previous := aiAgentTeardownTimeout
+	aiAgentTeardownTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { aiAgentTeardownTimeout = previous })
+
+	stopped := make(chan string, 1)
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.OnStopped = func(reason string) { stopped <- reason }
+	})
+	blocking := &blockingCloseSession{Session: fake.NewSession(), release: make(chan struct{})}
+	t.Cleanup(func() { close(blocking.release) })
+
+	env.agent.sessionMu.Lock()
+	env.agent.session = blocking
+	env.agent.sessionMu.Unlock()
+
+	returned := make(chan struct{})
+	go func() {
+		env.agent.Stop("error")
+		close(returned)
+	}()
+
+	select {
+	case <-returned:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop blocked on the wedged session close")
+	}
+	select {
+	case reason := <-stopped:
+		if reason != "error" {
+			t.Errorf("stop reason = %q, want the caller's reason", reason)
+		}
+	default:
+		t.Error("onStopped did not run before Stop returned")
+	}
+	select {
+	case <-env.agent.Done():
+	default:
+		t.Error("Done must be closed when Stop returns")
+	}
+}
+
+// A stop that races another one must not return before the telemetry flush and
+// onStopped of the running stop finished.
+func TestAIAgentConcurrentStopWaitsForTheRunningStop(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var finished atomic.Bool
+	var once sync.Once
+
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.OnStopped = func(string) {
+			once.Do(func() { close(entered) })
+			<-release
+			finished.Store(true)
+		}
+	})
+
+	first := make(chan struct{})
+	go func() {
+		env.agent.Stop("room_ended")
+		close(first)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first stop never reached onStopped")
+	}
+
+	second := make(chan struct{})
+	go func() {
+		env.agent.Stop("error")
+		close(second)
+	}()
+	select {
+	case <-second:
+		t.Fatal("the second stop returned before the running stop completed")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(release)
+	for name, done := range map[string]chan struct{}{"first": first, "second": second} {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("the %s stop did not return", name)
+		}
+	}
+	if !finished.Load() {
+		t.Error("a stop returned before onStopped completed")
+	}
+	select {
+	case <-env.agent.Done():
+	default:
+		t.Error("Done must be closed once every stop returned")
+	}
+}
+
+// A redial that completes while the stop is in progress must close the freshly
+// dialled session instead of installing it, and must not hold the stop.
+func TestAIAgentRedialDuringStopClosesTheNewSession(t *testing.T) {
+	dialStarted := make(chan struct{})
+	dialGate := make(chan struct{})
+	next := &closeCountingSession{Session: fake.NewSession()}
+
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) {
+			close(dialStarted)
+			<-dialGate
+			return next, nil
+		}
+	})
+
+	redialed := make(chan struct{})
+	go func() {
+		env.agent.redial()
+		close(redialed)
+	}()
+	select {
+	case <-dialStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the redial never dialled")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		env.agent.Stop("room_ended")
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop blocked on the redial in progress")
+	}
+
+	close(dialGate)
+	select {
+	case <-redialed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the redial did not return after the stop")
+	}
+	if got := next.closeCount(); got != 1 {
+		t.Errorf("redialled session closed %d times, want it closed once", got)
+	}
+	if env.agent.currentSession() != nil {
+		t.Error("a session installed after the stop was never closed")
 	}
 }
