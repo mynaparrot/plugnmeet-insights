@@ -236,8 +236,11 @@ func functionArgsJSON(args map[string]any) string {
 func summarize(ctx context.Context, client *genai.Client, model string, history []*plugnmeet.InsightsAITextChatContent) (summaryText string, promptTokens uint32, completionTokens uint32, err error) {
 	genaiHistory := toGenaiContent(history)
 
-	// Add a specific instruction for summarization at the end of the content slice.
-	genaiHistory = append(genaiHistory, genai.NewContentFromText("Summarize the following conversation in a concise paragraph.", genai.RoleUser))
+	// A history with its own SYSTEM instruction already says how to summarize;
+	// the default one would only contradict it.
+	if insights.NeedsDefaultSummarizePrompt(history) {
+		genaiHistory = append(genaiHistory, genai.NewContentFromText("Summarize the following conversation in a concise paragraph.", genai.RoleUser))
+	}
 
 	// Call GenerateContent with the model name and the complete history slice
 	var resp *genai.GenerateContentResponse

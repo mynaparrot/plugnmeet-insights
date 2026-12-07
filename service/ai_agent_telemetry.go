@@ -15,6 +15,38 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights"
 )
 
+const (
+	// maxSegmentNoteRunes bounds one segment note so the final summary can read
+	// several of them.
+	maxSegmentNoteRunes = 800
+	// rollingSummarySegments is how many segment notes the running summary and
+	// the reconnect handoff keep.
+	rollingSummarySegments = 3
+)
+
+// segmentNoteInstruction is the explicit summarization instruction of the
+// rolling summary, so no provider appends its own generic one.
+const segmentNoteInstruction = `You write the segment notes of a live 1-on-1 session.
+Summarize only the newest window of turns into one dense, factual note that always states:
+- the concepts or subtopics taught, and the surfaces and tools used (voice, whiteboard, notepad, quiz, chat);
+- what the participant said, asked or completed, and whether they showed understanding, difficulty or a misconception;
+- the exercise, discussion or stopping point the window ended on.
+Use the earlier running summary only to avoid repeating what is already covered.
+Reply with the note only: no preamble, no headings, no JSON.`
+
+// buildRollingSummary renders the running summary from the newest segment notes,
+// so a reconnected or restarted agent still knows how the session got here.
+func buildRollingSummary(notes []string) string {
+	if len(notes) == 0 {
+		return ""
+	}
+	kept := notes
+	if len(kept) > rollingSummarySegments {
+		kept = kept[len(kept)-rollingSummarySegments:]
+	}
+	return truncateRunes(strings.Join(kept, " "), maxReconnectHandoffSummaryRunes)
+}
+
 func (a *AIAgent) recordUserTranscript(ev insights.RealtimeEvent) {
 	if !ev.Final || strings.TrimSpace(ev.Text) == "" {
 		return
@@ -26,21 +58,41 @@ func (a *AIAgent) recordUserTranscript(ev insights.RealtimeEvent) {
 }
 
 // recordTranscriptTurn keeps the tail of the conversation and counts the
-// participant's turns; partial results never reach it.
+// participant's turns; partial results never reach it. The same turn joins the
+// full transcript ledger, which still knows it after the ring buffer dropped it.
+// Only speech joins the ledger: a server-side context note is not part of the
+// conversation the artifact records.
 func (a *AIAgent) recordTranscriptTurn(role, text string) {
-	text = truncateRunes(strings.TrimSpace(text), maxTranscriptTurnChars)
-	if text == "" {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return
+	}
+	if role == transcriptRoleParticipant || role == transcriptRoleAgent {
+		a.appendTranscriptEntry(insightsstore.AISessionTranscriptEntry{
+			Role: role,
+			Text: truncateRunes(trimmed, maxFullTranscriptTurnChars),
+		})
+	}
+
+	a.recordRecentTurn(role, truncateRunes(trimmed, maxTranscriptTurnChars))
+}
+
+// recordRecentTurn keeps one turn in the ring buffer the reconnect handoff and
+// the rolling summary read. A tool or context note is not a participant turn, so
+// only speech and chat count towards turnsCount.
+func (a *AIAgent) recordRecentTurn(role, text string) {
+	if text = strings.TrimSpace(text); text == "" {
 		return
 	}
 
 	a.stateMu.Lock()
 	a.state.transcript = append(a.state.transcript, insightsstore.AISessionTranscriptTurn{Role: role, Text: text})
-	a.state.totalTranscriptTurns++
 	if excess := len(a.state.transcript) - maxSessionTranscriptTurns; excess > 0 {
 		kept := make([]insightsstore.AISessionTranscriptTurn, maxSessionTranscriptTurns)
 		copy(kept, a.state.transcript[excess:])
 		a.state.transcript = kept
 	}
+	a.state.totalTranscriptTurns++
 	if role == transcriptRoleParticipant {
 		a.state.turnsCount++
 	}
@@ -48,6 +100,36 @@ func (a *AIAgent) recordTranscriptTurn(role, text string) {
 	a.stateMu.Unlock()
 
 	a.requestSummary(pending)
+}
+
+// appendTranscriptEntry adds one line to the full transcript ledger of the room.
+// A full ledger only stops growing: the snapshot then records that the
+// transcript is the newest part of the session, not all of it.
+func (a *AIAgent) appendTranscriptEntry(entry insightsstore.AISessionTranscriptEntry) {
+	if a.store == nil {
+		return
+	}
+	entry.Text = strings.TrimSpace(entry.Text)
+	if entry.Text == "" && strings.TrimSpace(entry.ToolName) == "" {
+		return
+	}
+
+	a.stateMu.Lock()
+	if a.state.transcriptSeq >= maxFullTranscriptEntries {
+		a.state.transcriptTruncated = true
+		a.stateMu.Unlock()
+		return
+	}
+	a.state.transcriptSeq++
+	entry.Sequence = a.state.transcriptSeq
+	a.stateMu.Unlock()
+
+	entry.Timestamp = time.Now().UnixMilli()
+	ctx, cancel := context.WithTimeout(context.Background(), aiAgentTelemetryTimeout)
+	defer cancel()
+	if err := a.store.AppendAIAgentTranscriptEntries(ctx, a.roomId, entry); err != nil {
+		a.logger.WithError(err).Debug("ai agent: failed to append to the full transcript")
+	}
 }
 
 // requestSummary rolls the running summary forward once enough unsummarized
@@ -78,8 +160,70 @@ func (a *AIAgent) requestSummary(pending int) {
 	}()
 }
 
-// summarizeConversation folds the unsummarized turns into the running summary.
-// The reported tokens are recorded even when the model fails, so the usage stays exact.
+// transcriptToolNoise lists the tools that say nothing about the lesson.
+var transcriptToolNoise = map[string]struct{}{
+	"manage_user_wait_clock":      {},
+	"whiteboard_laser_point":      {},
+	"whiteboard_capture_snapshot": {},
+	"get_room_info":               {},
+	"get_poll_results":            {},
+}
+
+// transcriptTeachingTools lists the tools whose execution is part of the lesson:
+// what the agent explained, drew, wrote, quizzed, evaluated or fetched.
+var transcriptTeachingTools = map[string]struct{}{
+	"whiteboard_write_content":     {},
+	"whiteboard_draw_diagram":      {},
+	"whiteboard_draw_shapes":       {},
+	"whiteboard_draw_freehand_svg": {},
+	"whiteboard_manage_board":      {},
+	"notepad_write":                {},
+	"notepad_read":                 {},
+	"create_quiz":                  {},
+	"create_poll":                  {},
+	"record_learning_progress":     {},
+	"evaluate_speech":              {},
+	"fetch_external_knowledge":     {},
+	"send_ai_chat_message":         {},
+	"set_workspace_lock":           {},
+	"manage_countdown_timer":       {},
+	"report_off_topic_attempt":     {},
+}
+
+// recordToolTranscript keeps a teaching tool call in the record as its name only:
+// the ledger entry carries no arguments or output, and a compact note joins the
+// recent turns so the rolling summary and the reconnect handoff see the workspace
+// work too.
+func (a *AIAgent) recordToolTranscript(toolName string) {
+	if !isTeachingTool(toolName) {
+		return
+	}
+
+	a.appendTranscriptEntry(insightsstore.AISessionTranscriptEntry{
+		Role:     transcriptRoleTool,
+		ToolName: toolName,
+	})
+	a.recordRecentTurn(transcriptRoleContext, "[tool: "+toolName+"]")
+}
+
+// isTeachingTool reports whether the call belongs in the transcript: the noisy
+// tools never do, and neither does an unknown tool.
+func isTeachingTool(toolName string) bool {
+	if toolName == "" {
+		return false
+	}
+	if _, noisy := transcriptToolNoise[toolName]; noisy {
+		return false
+	}
+	if _, teaching := transcriptTeachingTools[toolName]; teaching {
+		return true
+	}
+	return strings.HasPrefix(toolName, "ext_")
+}
+
+// summarizeConversation folds the unsummarized turns into one segment note and
+// the running summary. The reported tokens are recorded even when the model
+// fails, so the usage stays exact.
 func (a *AIAgent) summarizeConversation() {
 	a.stateMu.Lock()
 	prevSummary := strings.TrimSpace(a.state.rollingSummary)
@@ -93,7 +237,11 @@ func (a *AIAgent) summarizeConversation() {
 		return
 	}
 
-	history := make([]*plugnmeet.InsightsAITextChatContent, 0, len(recent)+1)
+	history := make([]*plugnmeet.InsightsAITextChatContent, 0, len(recent)+2)
+	history = append(history, &plugnmeet.InsightsAITextChatContent{
+		Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM,
+		Text: segmentNoteInstruction,
+	})
 	if prevSummary != "" {
 		history = append(history, &plugnmeet.InsightsAITextChatContent{
 			Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM,
@@ -121,7 +269,13 @@ func (a *AIAgent) summarizeConversation() {
 	a.state.summaryOutputTokens += uint64(completionTokens)
 	updated := err == nil && strings.TrimSpace(summary) != ""
 	if updated {
-		a.state.rollingSummary = strings.TrimSpace(summary)
+		a.state.segmentNotes = append(a.state.segmentNotes, truncateRunes(strings.TrimSpace(summary), maxSegmentNoteRunes))
+		if excess := len(a.state.segmentNotes) - maxSegmentNotes; excess > 0 {
+			kept := make([]string, maxSegmentNotes)
+			copy(kept, a.state.segmentNotes[excess:])
+			a.state.segmentNotes = kept
+		}
+		a.state.rollingSummary = buildRollingSummary(a.state.segmentNotes)
 		a.state.summarizedTurns = targetTurnCount
 	}
 	a.stateMu.Unlock()
@@ -324,6 +478,7 @@ func (a *AIAgent) TelemetrySnapshot(endReason string) insightsstore.AIAgentSessi
 		toolsUsed[name] = count
 	}
 	transcript := append([]insightsstore.AISessionTranscriptTurn(nil), state.transcript...)
+	segmentNotes := append([]string(nil), state.segmentNotes...)
 	speechEvaluations := append([]insightsstore.AISpeechEvaluationRecord(nil), state.speechEvaluations...)
 	a.stateMu.Unlock()
 
@@ -392,6 +547,9 @@ func (a *AIAgent) TelemetrySnapshot(endReason string) insightsstore.AIAgentSessi
 		RollingSummary:       state.rollingSummary,
 		SummarizedTurns:      state.summarizedTurns,
 		TotalTranscriptTurns: state.totalTranscriptTurns,
+		SegmentNotes:         segmentNotes,
+		TranscriptSeq:        state.transcriptSeq,
+		TranscriptTruncated:  state.transcriptTruncated,
 		SummaryInputTokens:   state.summaryInputTokens,
 		SummaryOutputTokens:  state.summaryOutputTokens,
 
@@ -518,6 +676,9 @@ func (a *AIAgent) seedStateFromTelemetry(t *insightsstore.AIAgentSessionTelemetr
 	state.transcript = append([]insightsstore.AISessionTranscriptTurn(nil), t.Transcript...)
 	state.rollingSummary = t.RollingSummary
 	state.summarizedTurns = t.SummarizedTurns
+	state.segmentNotes = append([]string(nil), t.SegmentNotes...)
+	state.transcriptSeq = t.TranscriptSeq
+	state.transcriptTruncated = t.TranscriptTruncated
 	state.totalTranscriptTurns = t.TotalTranscriptTurns
 	if state.totalTranscriptTurns < len(state.transcript) {
 		state.totalTranscriptTurns = len(state.transcript)

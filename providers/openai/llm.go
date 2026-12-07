@@ -265,9 +265,13 @@ func summarize(ctx context.Context, client sdk.Client, service *insights.Service
 	model = resolveTextModel(service, model, "summarize_model", DefaultSummarizeModel)
 
 	messages := toOpenAIMessageParams(history)
-	messages = append(messages, sdk.UserMessage(
-		"Summarize the preceding conversation in a concise paragraph.",
-	))
+	// A history with its own SYSTEM instruction already says how to summarize;
+	// the default one would only contradict it.
+	if insights.NeedsDefaultSummarizePrompt(history) {
+		messages = append(messages, sdk.UserMessage(
+			"Summarize the preceding conversation in a concise paragraph.",
+		))
+	}
 
 	resp, err := client.Chat.Completions.New(ctx, sdk.ChatCompletionNewParams{
 		Model:    model,

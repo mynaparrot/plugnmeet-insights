@@ -318,3 +318,88 @@ func TestFunctionArgsJSON(t *testing.T) {
 		t.Errorf("functionArgsJSON = %q, want the model's arguments", got)
 	}
 }
+
+// TestSummarizeKeepsTheCallerInstruction locks in that the default summarize
+// demand only reaches a bare conversation: a caller that writes its own SYSTEM
+// instruction must not get a contradicting prompt.
+func TestSummarizeKeepsTheCallerInstruction(t *testing.T) {
+	tests := []struct {
+		name    string
+		history []*plugnmeet.InsightsAITextChatContent
+		want    bool
+	}{
+		{
+			name: "a bare conversation gets the default demand",
+			history: []*plugnmeet.InsightsAITextChatContent{{
+				Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER,
+				Text: "what is a fraction?",
+			}},
+			want: true,
+		},
+		{
+			name: "a running summary is context, not an instruction",
+			history: []*plugnmeet.InsightsAITextChatContent{
+				{
+					Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM,
+					Text: "This is the running summary of the session so far: halves.",
+				},
+				{
+					Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER,
+					Text: "what is a fraction?",
+				},
+			},
+			want: true,
+		},
+		{
+			name: "an explicit instruction wins",
+			history: []*plugnmeet.InsightsAITextChatContent{
+				{
+					Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM,
+					Text: "Reply with one JSON object only: evaluation, continuation, narrative_summary.",
+				},
+				{
+					Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER,
+					Text: "what is a fraction?",
+				},
+			},
+			want: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var body string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read request: %v", err)
+				}
+				body = string(raw)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"the lesson covered fractions"}]},` +
+					`"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}`))
+			}))
+			t.Cleanup(server.Close)
+
+			provider, err := NewProvider(context.Background(),
+				testProviderAccount("test-key", map[string]interface{}{"endpoint": server.URL}),
+				&insights.ServiceConfig{}, logrus.New().WithField("test", "google-summarize"))
+			if err != nil {
+				t.Fatalf("NewProvider() error = %v", err)
+			}
+
+			text, _, _, err := provider.AIChatTextSummarize(context.Background(), "", tt.history)
+			if err != nil {
+				t.Fatalf("AIChatTextSummarize() error = %v", err)
+			}
+			if text != "the lesson covered fractions" {
+				t.Errorf("summary = %q, want the model answer", text)
+			}
+
+			got := strings.Contains(body, "Summarize the following conversation in a concise paragraph.")
+			if got != tt.want {
+				t.Errorf("default prompt present = %v, want %v (body %s)", got, tt.want, body)
+			}
+		})
+	}
+}

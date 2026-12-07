@@ -200,6 +200,78 @@ func TestAIAgentSessionTelemetryRoundTrip(t *testing.T) {
 	}
 }
 
+func TestAIAgentTranscriptLedgerRoundTrip(t *testing.T) {
+	s, rc := newMCPTestService(t)
+	ctx := context.Background()
+
+	if entries, err := s.GetAIAgentTranscriptEntries(ctx, "room-tr"); err != nil || len(entries) != 0 {
+		t.Fatalf("a cold ledger must be empty (entries %v, err %v)", entries, err)
+	}
+
+	want := []AISessionTranscriptEntry{
+		{Sequence: 1, Timestamp: 1700000000000, Role: "participant", Text: "what is a half"},
+		{Sequence: 2, Timestamp: 1700000001000, Role: "agent", Text: "one of two equal parts"},
+		{Sequence: 3, Timestamp: 1700000002000, Role: "tool", ToolName: "whiteboard_write_content"},
+	}
+	if err := s.AppendAIAgentTranscriptEntries(ctx, "room-tr", want...); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := s.GetAIAgentTranscriptEntries(ctx, "room-tr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("entries = %+v, want %+v", got, want)
+	}
+	if ttl, err := rc.TTL(ctx, aiAgentTranscriptKey("room-tr")).Result(); err != nil || ttl <= 0 {
+		t.Errorf("ttl = %s (err %v), want the store default", ttl, err)
+	}
+}
+
+func TestAIAgentPreviousSessionContext(t *testing.T) {
+	s, rc := newMCPTestService(t)
+	ctx := context.Background()
+
+	if got, err := s.GetAIAgentPreviousSessionContext(ctx, "room-p", "user-1"); err != nil || got != "" {
+		t.Fatalf("a cold room must load nothing (got %q, err %v)", got, err)
+	}
+
+	key := aiAgentPrevContextKey("room-p")
+	if want := AiAgentRedisKey + ":room-p:prev_context"; key != want {
+		t.Fatalf("key = %q, want %q", key, want)
+	}
+
+	// The value is trimmed on the way in and read back per participant.
+	if err := s.SaveAIAgentPreviousSessionContext(ctx, "room-p", "user-1", "  user memory  "); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetAIAgentPreviousSessionContext(ctx, "room-p", "user-1"); got != "user memory" {
+		t.Errorf("context = %q, want the participant memory", got)
+	}
+	// Another participant reads the room-wide context instead.
+	if err := s.SaveAIAgentPreviousSessionContext(ctx, "room-p", "", "room memory"); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := s.GetAIAgentPreviousSessionContext(ctx, "room-p", "user-2"); got != "room memory" {
+		t.Errorf("context = %q, want the room-wide memory", got)
+	}
+	if got, _ := s.GetAIAgentPreviousSessionContext(ctx, "room-p", ""); got != "room memory" {
+		t.Errorf("context = %q, want the room-wide memory without a user", got)
+	}
+
+	// An empty value writes nothing, and a room without an id is ignored.
+	if err := s.SaveAIAgentPreviousSessionContext(ctx, "room-p", "user-3", "   "); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rc.HGet(ctx, key, "user-3").Result(); err == nil {
+		t.Error("an empty context must not be stored")
+	}
+	if err := s.SaveAIAgentPreviousSessionContext(ctx, "", "user-3", "nowhere"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDeleteAIAgentSessionData(t *testing.T) {
 	s, rc := newMCPTestService(t)
 	ctx := context.Background()
@@ -210,9 +282,21 @@ func TestDeleteAIAgentSessionData(t *testing.T) {
 	if err := s.RecordAILearningProgress(ctx, "room-flush", AIProgressEntry{Concept: "past tense", Status: "practicing"}); err != nil {
 		t.Fatal(err)
 	}
-	keys := []string{aiAgentTelemetryKey("room-flush"), aiAgentProgressKey("room-flush")}
-	if exists, err := rc.Exists(ctx, keys...).Result(); err != nil || exists != 2 {
-		t.Fatalf("expected both session keys before the delete (exists %d, err %v)", exists, err)
+	if err := s.AppendAIAgentTranscriptEntries(ctx, "room-flush",
+		AISessionTranscriptEntry{Sequence: 1, Role: "participant", Text: "hello"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SaveAIAgentPreviousSessionContext(ctx, "room-flush", "user-1", "covered halves"); err != nil {
+		t.Fatal(err)
+	}
+	keys := []string{
+		aiAgentTelemetryKey("room-flush"),
+		aiAgentProgressKey("room-flush"),
+		aiAgentTranscriptKey("room-flush"),
+		aiAgentPrevContextKey("room-flush"),
+	}
+	if exists, err := rc.Exists(ctx, keys...).Result(); err != nil || exists != 4 {
+		t.Fatalf("expected every session key before the delete (exists %d, err %v)", exists, err)
 	}
 
 	s.DeleteAIAgentSessionData(ctx, "room-flush")
@@ -225,6 +309,12 @@ func TestDeleteAIAgentSessionData(t *testing.T) {
 	}
 	if entries, err := s.GetAILearningProgress(ctx, "room-flush"); err != nil || len(entries) != 0 {
 		t.Fatalf("progress survived the delete (%+v, err %v)", entries, err)
+	}
+	if entries, err := s.GetAIAgentTranscriptEntries(ctx, "room-flush"); err != nil || len(entries) != 0 {
+		t.Fatalf("transcript survived the delete (%+v, err %v)", entries, err)
+	}
+	if got, err := s.GetAIAgentPreviousSessionContext(ctx, "room-flush", "user-1"); err != nil || got != "" {
+		t.Fatalf("previous session context survived the delete (%q, err %v)", got, err)
 	}
 
 	// Deleting a room that never had a session is a no-op.

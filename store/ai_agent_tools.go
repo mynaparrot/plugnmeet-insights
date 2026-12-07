@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/redis/go-redis/v9"
@@ -46,8 +47,20 @@ func aiAgentProgressKey(roomId string) string {
 	return fmt.Sprintf("%s:%s:progress", AiAgentRedisKey, roomId)
 }
 
+// aiAgentPrevContextKey is the hash of the previous_session_context of the
+// room's participants, one field per user.
+func aiAgentPrevContextKey(roomId string) string {
+	return fmt.Sprintf("%s:%s:prev_context", AiAgentRedisKey, roomId)
+}
+
 func aiAgentTelemetryKey(roomId string) string {
 	return fmt.Sprintf("%s:%s:telemetry", AiAgentRedisKey, roomId)
+}
+
+// aiAgentTranscriptKey is the list of the session's full transcript ledger: the
+// turns the 40-turn ring buffer of the agent dropped stay readable here.
+func aiAgentTranscriptKey(roomId string) string {
+	return fmt.Sprintf("%s:%s:transcript", AiAgentRedisKey, roomId)
 }
 
 // AIQuizMetadata is the answer key of a quiz poll.
@@ -67,6 +80,16 @@ type AIProgressEntry struct {
 type AISessionTranscriptTurn struct {
 	Role string `json:"role"` // "participant" or "agent"
 	Text string `json:"text"`
+}
+
+// AISessionTranscriptEntry is one line of the full transcript ledger, which also
+// records what the agent did on the workspace surfaces, not only speech.
+type AISessionTranscriptEntry struct {
+	Sequence  uint32 `json:"sequence"`
+	Timestamp int64  `json:"timestamp"`
+	Role      string `json:"role"` // "participant", "agent", "tool"
+	Text      string `json:"text,omitempty"`
+	ToolName  string `json:"tool_name,omitempty"`
 }
 
 // AIPronunciationIssue is one sound the examiner reported as wrong.
@@ -160,6 +183,13 @@ type AIAgentSessionTelemetry struct {
 	// TotalTranscriptTurns counts every turn ever appended, so the unsummarized
 	// tail stays known after the transcript ring buffer dropped the oldest ones.
 	TotalTranscriptTurns int `json:"total_transcript_turns,omitempty"`
+	// SegmentNotes are the structured notes the rolling summary wrote at each
+	// window, so the final summary still knows the beginning of a long session.
+	SegmentNotes []string `json:"segment_notes,omitempty"`
+	// TranscriptSeq is the last sequence number appended to the full transcript
+	// ledger, and TranscriptTruncated says the ledger hit its safety cap.
+	TranscriptSeq       uint32 `json:"transcript_seq,omitempty"`
+	TranscriptTruncated bool   `json:"transcript_truncated,omitempty"`
 	// Cumulative tokens the rolling summaries spent during the session.
 	SummaryInputTokens  uint64 `json:"summary_input_tokens,omitempty"`
 	SummaryOutputTokens uint64 `json:"summary_output_tokens,omitempty"`
@@ -357,10 +387,110 @@ func (s *Store) GetAIAgentSessionTelemetry(ctx context.Context, roomId string) (
 	return telemetry, nil
 }
 
+// AppendAIAgentTranscriptEntries appends entries to the session's transcript
+// ledger in one round trip, refreshing its TTL so a long session keeps it.
+func (s *Store) AppendAIAgentTranscriptEntries(ctx context.Context, roomId string, entries ...AISessionTranscriptEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	key := aiAgentTranscriptKey(roomId)
+	encoded := make([]interface{}, 0, len(entries))
+	for _, entry := range entries {
+		raw, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		encoded = append(encoded, raw)
+	}
+
+	pipe := s.rc.TxPipeline()
+	pipe.RPush(ctx, key, encoded...)
+	pipe.Expire(ctx, key, s.defaultTTL)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// GetAIAgentTranscriptEntries returns the whole transcript ledger of the room.
+func (s *Store) GetAIAgentTranscriptEntries(ctx context.Context, roomId string) ([]AISessionTranscriptEntry, error) {
+	raw, err := s.rc.LRange(ctx, aiAgentTranscriptKey(roomId), 0, -1).Result()
+	if err != nil {
+		if errors.Is(err, redis.Nil) {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	entries := make([]AISessionTranscriptEntry, 0, len(raw))
+	for _, value := range raw {
+		entry := AISessionTranscriptEntry{}
+		if json.Unmarshal([]byte(value), &entry) != nil {
+			continue
+		}
+		entries = append(entries, entry)
+	}
+	return entries, nil
+}
+
+// SaveAIAgentPreviousSessionContext stores the memory of an earlier session for
+// one participant of the room. A room-wide context, e.g. the breakout room's
+// ai_agent_context set without a user, is kept under the "default" field.
+func (s *Store) SaveAIAgentPreviousSessionContext(ctx context.Context, roomId, userId, prevContext string) error {
+	prevContext = strings.TrimSpace(prevContext)
+	if roomId == "" || prevContext == "" {
+		return nil
+	}
+
+	field := strings.TrimSpace(userId)
+	if field == "" {
+		field = "default"
+	}
+
+	key := aiAgentPrevContextKey(roomId)
+	pipe := s.rc.TxPipeline()
+	pipe.HSet(ctx, key, field, prevContext)
+	pipe.Expire(ctx, key, s.defaultTTL)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// GetAIAgentPreviousSessionContext returns the memory the participant brought
+// into the room, or the room-wide one when they brought none.
+func (s *Store) GetAIAgentPreviousSessionContext(ctx context.Context, roomId, userId string) (string, error) {
+	key := aiAgentPrevContextKey(roomId)
+	field := strings.TrimSpace(userId)
+	if field == "" {
+		field = "default"
+	}
+
+	prevContext, err := s.rc.HGet(ctx, key, field).Result()
+	if err == nil {
+		return prevContext, nil
+	}
+	if !errors.Is(err, redis.Nil) {
+		return "", err
+	}
+	if field == "default" {
+		return "", nil
+	}
+
+	// the participant brought none, so the room-wide context applies
+	prevContext, err = s.rc.HGet(ctx, key, "default").Result()
+	if errors.Is(err, redis.Nil) {
+		return "", nil
+	}
+	return prevContext, err
+}
+
 // DeleteAIAgentSessionData drops what one session left behind; the summary that
 // follows reads it before calling this.
 func (s *Store) DeleteAIAgentSessionData(ctx context.Context, roomId string) {
-	if err := s.rc.Del(ctx, aiAgentTelemetryKey(roomId), aiAgentProgressKey(roomId)).Err(); err != nil {
+	keys := []string{
+		aiAgentTelemetryKey(roomId),
+		aiAgentProgressKey(roomId),
+		aiAgentTranscriptKey(roomId),
+		aiAgentPrevContextKey(roomId),
+	}
+	if err := s.rc.Del(ctx, keys...).Err(); err != nil {
 		s.logger.WithError(err).Debug("failed to delete the ai agent session data")
 	}
 }

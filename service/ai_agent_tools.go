@@ -195,7 +195,9 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 	// The sentinel is inert and instant: run it inline so the refusal that
 	// follows already carries the redirect hint.
 	if ev.ToolName == toolNameReportOffTopic {
-		a.sendToolResult(session, ev.CallID, ev.ToolName, a.executor.Execute(a.ctx, call))
+		res := a.executor.Execute(a.ctx, call)
+		a.recordToolTranscript(ev.ToolName)
+		a.sendToolResult(session, ev.CallID, ev.ToolName, res)
 		return
 	}
 
@@ -208,6 +210,8 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 	// Never block the event loop: audio and barge-in keep flowing while a tool runs.
 	go func() {
 		res := a.executor.Execute(a.ctx, call)
+		// What the tool did to the lesson is part of the record, not only speech.
+		a.recordToolTranscript(ev.ToolName)
 		fields := logrus.Fields{
 			"callId":     ev.CallID,
 			"tool":       ev.ToolName,

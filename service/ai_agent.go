@@ -42,16 +42,25 @@ const (
 	maxSessionTranscriptTurns = 40
 	// maxTranscriptTurnChars bounds one turn so a rambling answer cannot dominate the payload.
 	maxTranscriptTurnChars = 240
+	// maxFullTranscriptTurnChars bounds one entry of the full transcript ledger: it is
+	// the record itself, so it may carry the whole answer.
+	maxFullTranscriptTurnChars = 4000
+	// maxFullTranscriptEntries caps the ledger, so an endless session cannot fill Redis.
+	maxFullTranscriptEntries = 2000
+	// maxSegmentNotes caps the rolling segment notes kept for the final summary.
+	maxSegmentNotes = 50
 	// aiAgentTelemetryTimeout bounds the flush that outlives a cancelled session.
 	aiAgentTelemetryTimeout = 3 * time.Second
 	// defaultAISummarizeWindow is how many unsummarized transcript turns trigger he background summary:
 	// eight turns are four question-answer exchanges.
 	defaultAISummarizeWindow = 8
 	// aiAgentSummarizeTimeout bounds one background summary, so a slow model can never hold the session.
-	aiAgentSummarizeTimeout = 20 * time.Second
+	aiAgentSummarizeTimeout = 30 * time.Second
 
 	transcriptRoleParticipant = "participant"
 	transcriptRoleAgent       = "agent"
+	// transcriptRoleTool marks a completed tool call in the full transcript ledger.
+	transcriptRoleTool = "tool"
 	// transcriptRoleContext marks a server-side note (a poll answer, a timer) that
 	// reached the session: it belongs to the record but is not a participant turn.
 	transcriptRoleContext = "context"
@@ -198,6 +207,11 @@ type aiAgentRuntimeState struct {
 	// summarizedTurns the turn count it covered.
 	rollingSummary  string
 	summarizedTurns int
+	// segmentNotes are the notes the rolling summary wrote at each window, and
+	// transcriptSeq the last sequence number of the full transcript ledger.
+	segmentNotes        []string
+	transcriptSeq       uint32
+	transcriptTruncated bool
 	// The rolling summaries are billed apart from the session tokens.
 	summaryInputTokens  uint64
 	summaryOutputTokens uint64

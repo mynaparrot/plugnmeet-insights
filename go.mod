@@ -12,8 +12,8 @@ require (
 	github.com/livekit/media-sdk v0.1.1
 	github.com/livekit/protocol v1.54.1
 	github.com/livekit/server-sdk-go/v2 v2.20.1
-	github.com/modelcontextprotocol/go-sdk v1.9.0
-	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261203222047-fbd508963281
+	github.com/modelcontextprotocol/go-sdk v1.9.1
+	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261207173526-dcc4acb08388
 	github.com/nats-io/nats.go v1.56.0
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/pion/webrtc/v4 v4.2.26

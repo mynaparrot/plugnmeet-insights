@@ -288,6 +288,42 @@ type TranscriptionStream interface {
 	Results() <-chan *TranscriptionEvent
 }
 
+// summarizationContextPrefixes start the SYSTEM messages that only carry earlier
+// context: they recall a previous summary instead of telling the model how to
+// summarize, so they do not replace the default summarization instruction.
+var summarizationContextPrefixes = []string{
+	"this is the running summary of the session so far",
+	"this is a summary of the previous conversation",
+}
+
+// NeedsDefaultSummarizePrompt reports whether history carries no summarization
+// instruction of its own, so the provider may append its default "summarize the
+// conversation" demand. A caller that writes its own SYSTEM instruction (a JSON
+// report overlay, a segment note, a knowledge digest) gets no default prompt:
+// the two would contradict each other.
+func NeedsDefaultSummarizePrompt(history []*plugnmeet.InsightsAITextChatContent) bool {
+	for _, item := range history {
+		if item == nil || item.GetRole() != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM {
+			continue
+		}
+		text := strings.ToLower(strings.TrimSpace(item.GetText()))
+		if text == "" {
+			continue
+		}
+		contextOnly := false
+		for _, prefix := range summarizationContextPrefixes {
+			if strings.HasPrefix(text, prefix) {
+				contextOnly = true
+				break
+			}
+		}
+		if !contextOnly {
+			return false
+		}
+	}
+	return true
+}
+
 // Provider is the master interface for all AI services.
 type Provider interface {
 	// CreateTranscription initializes a real-time transcription stream for speech-to-text.

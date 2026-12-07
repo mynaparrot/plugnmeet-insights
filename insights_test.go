@@ -172,3 +172,52 @@ func TestSummarizeMode(t *testing.T) {
 		})
 	}
 }
+
+// TestNeedsDefaultSummarizePrompt locks in when a provider may append its own
+// "summarize the conversation" demand: a running summary is context, while any
+// other SYSTEM message already says how to summarize.
+func TestNeedsDefaultSummarizePrompt(t *testing.T) {
+	system := func(text string) *plugnmeet.InsightsAITextChatContent {
+		return &plugnmeet.InsightsAITextChatContent{
+			Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM,
+			Text: text,
+		}
+	}
+	user := &plugnmeet.InsightsAITextChatContent{
+		Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER,
+		Text: "what is a fraction?",
+	}
+
+	tests := []struct {
+		name    string
+		history []*plugnmeet.InsightsAITextChatContent
+		want    bool
+	}{
+		{name: "an empty history needs the default", history: nil, want: true},
+		{name: "a bare conversation needs the default", history: []*plugnmeet.InsightsAITextChatContent{user}, want: true},
+		{name: "nil entries are skipped", history: []*plugnmeet.InsightsAITextChatContent{nil, user}, want: true},
+		{
+			name:    "the running summary is context only",
+			history: []*plugnmeet.InsightsAITextChatContent{system("This is the running summary of the session so far: halves."), user},
+			want:    true,
+		},
+		{
+			name:    "an empty system message does not count",
+			history: []*plugnmeet.InsightsAITextChatContent{system("   "), user},
+			want:    true,
+		},
+		{
+			name:    "a JSON overlay instruction replaces the default",
+			history: []*plugnmeet.InsightsAITextChatContent{system(`Reply with one JSON object: {"evaluation":{}}`), user},
+			want:    false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := NeedsDefaultSummarizePrompt(tt.history); got != tt.want {
+				t.Errorf("NeedsDefaultSummarizePrompt() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

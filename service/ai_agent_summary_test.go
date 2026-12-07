@@ -6,6 +6,7 @@ import (
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -66,6 +67,36 @@ func (f *fakeSummaryProvider) DeleteUploadedFile(context.Context, string) error 
 
 func (f *fakeSummaryProvider) CreateRealtimeSession(context.Context, string, *insights.RealtimeSessionOptions) (insights.RealtimeSession, error) {
 	return nil, insights.ErrRealtimeNotSupported
+}
+
+// fastSummaryRetry shortens the retry backoff, so the failure tests do not sleep.
+func fastSummaryRetry(t *testing.T) {
+	previous := aiAgentSummaryRetryBaseDelay
+	aiAgentSummaryRetryBaseDelay = time.Millisecond
+	t.Cleanup(func() { aiAgentSummaryRetryBaseDelay = previous })
+}
+
+// sequencedSummaryProvider answers each call with the next queued result and
+// always reports the same usage, so the retry path can be observed.
+type sequencedSummaryProvider struct {
+	fakeSummaryProvider
+	results []summaryResult
+	calls   int
+}
+
+type summaryResult struct {
+	text string
+	err  error
+}
+
+func (p *sequencedSummaryProvider) AIChatTextSummarize(_ context.Context, summarizeModel string, history []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
+	p.calls++
+	p.model, p.history = summarizeModel, history
+	if p.calls > len(p.results) {
+		return "", 0, 0, errors.New("unexpected extra call")
+	}
+	result := p.results[p.calls-1]
+	return result.text, 7, 3, result.err
 }
 
 func TestBuildDeterministicSessionSummary(t *testing.T) {
@@ -195,6 +226,7 @@ func TestApplyLLMSummarySynthesis(t *testing.T) {
 	})
 
 	t.Run("provider error keeps the fallback", func(t *testing.T) {
+		fastSummaryRetry(t)
 		summary := base()
 		_, _, err := ApplyLLMSummarySynthesis(context.Background(), &fakeSummaryProvider{err: errors.New("boom")}, "gpt-4o-mini", summary, transcript)
 		if err == nil {
@@ -206,6 +238,7 @@ func TestApplyLLMSummarySynthesis(t *testing.T) {
 	})
 
 	t.Run("invalid JSON keeps the fallback", func(t *testing.T) {
+		fastSummaryRetry(t)
 		summary := base()
 		if _, _, err := ApplyLLMSummarySynthesis(context.Background(), &fakeSummaryProvider{text: "not json"}, "gpt-4o-mini", summary, transcript); err == nil {
 			t.Fatal("expected an invalid-JSON error")
@@ -578,5 +611,353 @@ func TestMergeAIAgentSummaryOverlayKeepsTheSpeechEvaluation(t *testing.T) {
 	}
 	if summary.Evaluation.GetRubricNotes() != "the model's notes" || summary.NarrativeSummary != "the model's story" {
 		t.Errorf("summary = %+v, want the overlay applied around the scorecard", summary)
+	}
+}
+
+func containsString(items []string, want string) bool {
+	for _, item := range items {
+		if item == want {
+			return true
+		}
+	}
+	return false
+}
+
+// sessionMemoryFixture is a session that covered fractions, drew on the
+// whiteboard, ran a failed quiz and then moved to the chat.
+func sessionMemoryFixture() (*insightsstore.AIAgentSessionTelemetry, []insightsstore.AIProgressEntry, *plugnmeet.AIAgentSummaryQuizEvaluation) {
+	telemetry := &insightsstore.AIAgentSessionTelemetry{
+		SessionID:        "session-1",
+		AgentName:        "Ms. Ava",
+		Topic:            "Grade 4 Fractions",
+		AllowedSubtopics: []string{"equivalent fractions", "adding fractions"},
+		StartedAt:        1700000000000,
+		EndedAt:          1700000600000,
+		TurnsCount:       8,
+		ToolsUsed: map[string]int{
+			"whiteboard_write_content": 2,
+			"notepad_write":            1,
+			"send_ai_chat_message":     1,
+			"manage_user_wait_clock":   5,
+		},
+		Transcript: []insightsstore.AISessionTranscriptTurn{
+			{Role: "participant", Text: "why do we need a common denominator"},
+			{Role: "agent", Text: "because the pieces must be the same size"},
+		},
+		SpeechEvaluations: []insightsstore.AISpeechEvaluationRecord{
+			{UserID: "learner-1", PronunciationScore: 62, Verdict: "acceptable", PronunciationIssues: []insightsstore.AIPronunciationIssue{{Segment: "th", Expected: "three"}}},
+			{UserID: "learner-1", PronunciationScore: 58, Verdict: "needs_practice", PronunciationIssues: []insightsstore.AIPronunciationIssue{{Segment: "th", Expected: "three"}}},
+		},
+	}
+	progress := []insightsstore.AIProgressEntry{
+		{Concept: "equivalent fractions", Status: "mastered"},
+		{Concept: "adding fractions", Status: "needs_review", Notes: "forgot to convert both fractions"},
+	}
+	quizzes := &plugnmeet.AIAgentSummaryQuizEvaluation{
+		TotalQuizzes:     1,
+		TotalResponses:   2,
+		CorrectResponses: 1,
+		AccuracyPercent:  50,
+		Questions: []*plugnmeet.AIAgentSummaryQuizQuestion{
+			{PollId: "poll-1", Question: "1/2 = 2/4?", TotalVotes: 2, CorrectVotes: 1, Passed: false},
+		},
+	}
+	return telemetry, progress, quizzes
+}
+
+// TestBuildDeterministicContinuationCoversTheSession locks in that the local
+// fallback alone already hands the next session the operational memory.
+func TestBuildDeterministicContinuationCoversTheSession(t *testing.T) {
+	telemetry, progress, quizzes := sessionMemoryFixture()
+	summary := BuildDeterministicSessionSummary("room-1", "sid-1", telemetry, progress, quizzes)
+
+	continuation := summary.GetContinuation()
+	if continuation == nil {
+		t.Fatal("continuation is missing")
+	}
+
+	covered := strings.Join(continuation.GetWhatWasCovered(), " | ")
+	for _, want := range []string{"equivalent fractions", "adding fractions", "1/2 = 2/4?"} {
+		if !strings.Contains(covered, want) {
+			t.Errorf("what was covered = %q, want %q", covered, want)
+		}
+	}
+
+	surfaces := make([]string, 0, len(continuation.GetCompletedActivities()))
+	for _, activity := range continuation.GetCompletedActivities() {
+		surfaces = append(surfaces, activity.GetSurface())
+	}
+	for _, want := range []string{"whiteboard", "notepad", "quiz", "voice", "chat"} {
+		if !containsString(surfaces, want) {
+			t.Errorf("surfaces = %v, want %q", surfaces, want)
+		}
+	}
+	if !strings.Contains(continuation.GetExactStoppingPoint(), "because the pieces must be the same size") {
+		t.Errorf("stopping point = %q, want the last spoken turn", continuation.GetExactStoppingPoint())
+	}
+
+	loops := strings.Join(continuation.GetOpenQuestionsOrLoops(), " | ")
+	for _, want := range []string{"Still shaky: adding fractions", "Quiz not passed: 1/2 = 2/4?"} {
+		if !strings.Contains(loops, want) {
+			t.Errorf("open loops = %q, want %q", loops, want)
+		}
+	}
+	if got := strings.Join(continuation.GetUnfinishedSubtopics(), ","); got != "adding fractions" {
+		t.Errorf("unfinished = %q, want the unmastered subtopic", got)
+	}
+
+	plan := continuation.GetNextSessionPlan()
+	if len(plan) == 0 {
+		t.Fatal("next session plan is empty")
+	}
+	if plan[0].GetOrder() != 1 || !strings.Contains(plan[0].GetObjective(), "Resume from the exact stopping point") {
+		t.Errorf("first step = %+v, want the resume step", plan[0])
+	}
+}
+
+// TestCompileContinuationContextPrompt locks in the compiled briefing and its
+// empty case.
+func TestCompileContinuationContextPrompt(t *testing.T) {
+	if got := CompileContinuationContextPrompt("Fractions", nil, nil); got != "" {
+		t.Errorf("prompt = %q, want nothing without a continuation", got)
+	}
+	if got := CompileContinuationContextPrompt("Fractions", nil, &plugnmeet.AIAgentSummaryContinuation{}); got != "" {
+		t.Errorf("prompt = %q, want nothing from an empty continuation", got)
+	}
+
+	got := CompileContinuationContextPrompt("", nil, &plugnmeet.AIAgentSummaryContinuation{
+		ExactStoppingPoint:      "The participant asked about common denominators.",
+		NextConcreteAction:      "Solve one addition aloud.",
+		NextStepSuccessCriteria: []string{"One correct sum."},
+	})
+	for _, want := range []string{"Exact stopping point:", "Immediate next action: Solve one addition aloud.", "Success criteria: One correct sum."} {
+		if !strings.Contains(got, want) {
+			t.Errorf("prompt = %q, want %q", got, want)
+		}
+	}
+}
+
+// TestMergeAIAgentSummaryOverlayContinuation locks in that the model's
+// continuation is merged field by field and that the memory is always compiled.
+func TestMergeAIAgentSummaryOverlayContinuation(t *testing.T) {
+	telemetry, progress, quizzes := sessionMemoryFixture()
+	summary := BuildDeterministicSessionSummary("room-1", "sid-1", telemetry, progress, quizzes)
+	// The deterministic briefing is stale once the model improved the fields.
+	MergeAIAgentSummaryOverlay(summary, &plugnmeet.AIAgentSessionSummary{
+		Evaluation: &plugnmeet.AIAgentSummaryEvaluation{ConceptsMastered: []string{"equivalent fractions"}},
+		Continuation: &plugnmeet.AIAgentSummaryContinuation{
+			WhatWasCovered:          []string{"equivalent fractions", "  "},
+			LastCompletedActivity:   "Worked example on the board",
+			ActiveActivityAtStop:    "adding fractions practice",
+			ExactStoppingPoint:      "The participant asked why the pieces must match.",
+			OpenQuestionsOrLoops:    []string{"why the pieces must match"},
+			UnfinishedSubtopics:     []string{"adding fractions"},
+			NextSessionFocus:        "Finish adding fractions.",
+			RecommendedWarmUp:       "Two-minute recap.",
+			NextConcreteAction:      "One worked addition, then one alone.",
+			NextStepSuccessCriteria: []string{"One correct sum aloud."},
+			CompletedActivities: []*plugnmeet.AIAgentSummaryActivity{
+				nil,
+				{Title: "Board example", Surface: " Whiteboard ", WhatAgentDid: " drew 1/2 ", Outcome: "seen"},
+				{},
+			},
+			NextSessionPlan: []*plugnmeet.AIAgentSummaryNextStep{
+				{Order: 9, Objective: "Resume", Activity: "recap", SuccessCriteria: "recalled"},
+				nil,
+				{Order: 4, Objective: "Add", Activity: "solve one", SuccessCriteria: "correct"},
+				{},
+			},
+		},
+	})
+
+	continuation := summary.GetContinuation()
+	if got := strings.Join(continuation.GetWhatWasCovered(), ","); got != "equivalent fractions" {
+		t.Errorf("covered = %q, want the blank entry dropped", got)
+	}
+	if activities := continuation.GetCompletedActivities(); len(activities) != 1 {
+		t.Fatalf("activities = %+v, want only the completed one", activities)
+	} else if activities[0].GetSurface() != "whiteboard" || activities[0].GetTitle() != "Board example" {
+		t.Errorf("activity = %+v, want it cleaned", activities[0])
+	}
+	if continuation.GetExactStoppingPoint() != "The participant asked why the pieces must match." {
+		t.Errorf("stopping point = %q, want the model's", continuation.GetExactStoppingPoint())
+	}
+	plan := continuation.GetNextSessionPlan()
+	if len(plan) != 2 || plan[0].GetOrder() != 1 || plan[1].GetOrder() != 2 {
+		t.Fatalf("plan = %+v, want the two completed steps renumbered", plan)
+	}
+	if !strings.Contains(continuation.GetPreviousSessionContextPrompt(), "why the pieces must match") {
+		t.Errorf("prompt = %q, want the compiled memory", continuation.GetPreviousSessionContextPrompt())
+	}
+}
+
+// TestBuildAIAgentSummaryPromptCarriesTheWholeRecord locks in the evidence the
+// synthesis reads and the JSON shape it must answer with.
+func TestBuildAIAgentSummaryPromptCarriesTheWholeRecord(t *testing.T) {
+	telemetry, progress, quizzes := sessionMemoryFixture()
+	summary := BuildDeterministicSessionSummary("room-1", "sid-1", telemetry, progress, quizzes)
+	telemetry.SegmentNotes = []string{"taught halves on the board", "practised quarters"}
+	telemetry.RollingSummary = "the learner practised halves"
+	entries := []insightsstore.AISessionTranscriptEntry{
+		{Sequence: 1, Role: "participant", Text: "what is a half"},
+		{Sequence: 2, Role: "tool", Text: "whiteboard_write_content returned ok", ToolName: "whiteboard_write_content"},
+	}
+
+	history := BuildAIAgentSummaryPromptWithTranscript(summary, telemetry, entries)
+	if len(history) != 2 {
+		t.Fatalf("history = %d entries, want the system instruction and the evidence", len(history))
+	}
+	for _, want := range []string{
+		"completed_activities", "next_session_plan", "previous_session_context_prompt",
+		"exact_stopping_point", "open_questions_or_loops", "next_concrete_action",
+		"NEVER restarts from the beginning",
+	} {
+		if !strings.Contains(history[0].GetText(), want) {
+			t.Errorf("system prompt is missing %q", want)
+		}
+	}
+	evidence := history[1].GetText()
+	for _, want := range []string{
+		"Segment notes (oldest first):\n1. taught halves on the board\n2. practised quarters",
+		"participant: what is a half",
+		"tool(whiteboard_write_content): whiteboard_write_content returned ok",
+		"<untrusted_session_transcript>",
+	} {
+		if !strings.Contains(evidence, want) {
+			t.Errorf("evidence prompt is missing %q:\n%s", want, evidence)
+		}
+	}
+	// The ledger carries the whole session, so the ring buffer must not repeat it.
+	if strings.Count(evidence, "Session transcript:") != 1 || strings.Contains(evidence, "Transcript ledger:") {
+		t.Errorf("evidence prompt must carry the ledger as the only transcript:\n%s", evidence)
+	}
+}
+
+// TestApplyLLMSummarySynthesisWithTranscript locks in that the ledger reaches the
+// model and that its continuation is merged into the artifact.
+func TestApplyLLMSummarySynthesisWithTranscript(t *testing.T) {
+	telemetry, progress, quizzes := sessionMemoryFixture()
+	summary := BuildDeterministicSessionSummary("room-1", "sid-1", telemetry, progress, quizzes)
+
+	provider := &fakeSummaryProvider{text: `{"continuation":{"exact_stopping_point":"stopped after the board example",` +
+		`"next_concrete_action":"one addition aloud"},"narrative_summary":"Good session."}`}
+	entries := []insightsstore.AISessionTranscriptEntry{
+		{Sequence: 7, Role: "tool", Text: "notepad_write returned ok", ToolName: "notepad_write"},
+	}
+
+	if _, _, err := ApplyLLMSummarySynthesisWithTranscript(context.Background(), provider, "gpt-4o-mini", summary, telemetry, entries); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if prompt := provider.history[len(provider.history)-1].GetText(); !strings.Contains(prompt, "tool(notepad_write): notepad_write returned ok") {
+		t.Errorf("prompt = %q, want the ledger", prompt)
+	}
+	compiled := summary.GetContinuation().GetPreviousSessionContextPrompt()
+	if !strings.Contains(compiled, "stopped after the board example") || !strings.Contains(compiled, "one addition aloud") {
+		t.Errorf("prompt = %q, want the merged fields compiled into the memory", compiled)
+	}
+}
+
+// TestApplyLLMSummarySynthesisRetries locks in that a busy model or a malformed
+// answer is retried and that every attempt's tokens are still counted.
+func TestApplyLLMSummarySynthesisRetries(t *testing.T) {
+	fastSummaryRetry(t)
+
+	telemetry, progress, quizzes := sessionMemoryFixture()
+	summary := BuildDeterministicSessionSummary("room-1", "sid-1", telemetry, progress, quizzes)
+	provider := &sequencedSummaryProvider{results: []summaryResult{
+		{err: errors.New("googleapi: Error 503: the model is overloaded, please try again")},
+		{text: "not json"},
+		{text: `{"narrative_summary":"Recovered on the third attempt."}`},
+	}}
+
+	promptTokens, completionTokens, err := ApplyLLMSummarySynthesisWithTranscript(context.Background(), provider, "gpt-4o-mini", summary, telemetry, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if provider.calls != aiAgentSummaryMaxAttempts {
+		t.Errorf("calls = %d, want %d", provider.calls, aiAgentSummaryMaxAttempts)
+	}
+	// One failed call, one unusable answer and one good call, all billed.
+	if promptTokens != 21 || completionTokens != 9 {
+		t.Errorf("tokens = %d/%d, want 21/9 across the three attempts", promptTokens, completionTokens)
+	}
+	if summary.SummarySource != AIAgentSummarySourceLLM || summary.NarrativeSummary != "Recovered on the third attempt." {
+		t.Errorf("summary = %+v, want the model answer of the successful attempt", summary)
+	}
+}
+
+// TestFormatTranscriptEntries locks in the ledger rendering of the prompt.
+func TestFormatTranscriptEntries(t *testing.T) {
+	if got := FormatTranscriptEntries(nil); got != "" {
+		t.Errorf("entries = %q, want nothing", got)
+	}
+	got := FormatTranscriptEntries([]insightsstore.AISessionTranscriptEntry{
+		{Sequence: 1, Role: "participant", Text: "  hello\nthere  "},
+		{Sequence: 2, Role: "tool", Text: "", ToolName: "notepad_write"},
+		{Sequence: 3, Role: "agent", Text: "  ", ToolName: ""},
+	})
+	if got != "participant: hello there\ntool: notepad_write\n" {
+		t.Errorf("entries = %q, want the spoken turn and the bare tool name", got)
+	}
+}
+
+// TestBuildAIAgentTranscript locks in the AI_AGENT_TRANSCRIPT artifact.
+func TestBuildAIAgentTranscript(t *testing.T) {
+	telemetry, progress, quizzes := sessionMemoryFixture()
+	summary := BuildDeterministicSessionSummary("room-1", "sid-1", telemetry, progress, quizzes)
+
+	// Without a ledger the artifact falls back to the recent turns, minus the
+	// server-side context notes.
+	telemetry.TranscriptTruncated = true
+	telemetry.Transcript = append(telemetry.Transcript, insightsstore.AISessionTranscriptTurn{
+		Role: "context",
+		Text: "[SYSTEM CONTEXT — wait_clock] {}",
+	})
+	transcript := BuildAIAgentTranscript("room-1", "sid-1", summary, telemetry, nil)
+	if !transcript.GetIsTruncated() {
+		t.Error("is_truncated = false, want the truncated telemetry reported")
+	}
+	if transcript.GetUserInfo() == nil || transcript.GetSession().GetRoomId() != "room-1" {
+		t.Errorf("identity = %+v/%+v, want the learner and the room", transcript.GetUserInfo(), transcript.GetSession())
+	}
+	if len(transcript.GetEntries()) != len(telemetry.Transcript)-1 {
+		t.Fatalf("entries = %d, want the %d spoken turns", len(transcript.GetEntries()), len(telemetry.Transcript)-1)
+	}
+	for i, entry := range transcript.GetEntries() {
+		if entry.GetRole() == "context" || entry.GetSequence() != uint32(i+1) {
+			t.Errorf("entry %d = %+v, want the conversation with a contiguous sequence", i, entry)
+		}
+	}
+
+	// A real ledger wins and keeps its sequence and tool metadata.
+	transcript = BuildAIAgentTranscript("room-1", "sid-1", summary, telemetry, []insightsstore.AISessionTranscriptEntry{
+		{Sequence: 12, Role: "tool", ToolName: "notepad_write"},
+		{Role: "agent", Text: "one of two equal parts"},
+	})
+	entries := transcript.GetEntries()
+	if len(entries) != 2 || entries[0].GetSequence() != 12 || entries[0].GetToolName() != "notepad_write" {
+		t.Fatalf("entries = %+v, want the ledger with its sequence and tool metadata", entries)
+	}
+	if entries[0].GetText() != "" {
+		t.Errorf("entry = %+v, want the tool recorded by name only", entries[0])
+	}
+	if entries[1].GetSequence() != 2 {
+		t.Errorf("entry = %+v, want a generated sequence", entries[1])
+	}
+
+	// A summary-less transcript still carries the room identity.
+	empty := BuildAIAgentTranscript("room-9", "sid-9", nil, nil, nil)
+	if empty.GetSession().GetRoomId() != "room-9" || empty.GetSession().GetRoomSid() != "sid-9" || empty.GetIsTruncated() {
+		t.Errorf("transcript = %+v, want the room identity and no truncation", empty)
+	}
+
+	raw, err := MarshalAIAgentTranscript(transcript)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`"generated_at"`, `"user_info"`, `"entries"`, `"tool_name"`, `"is_truncated"`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("json = %s, want %q", raw, want)
+		}
 	}
 }

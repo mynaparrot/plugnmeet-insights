@@ -820,8 +820,22 @@ func TestAIAgentTelemetrySnapshot(t *testing.T) {
 		{Role: "participant", Text: "what is a quarter"},
 		{Role: "agent", Text: "one of four equal parts"},
 	}
-	if !reflect.DeepEqual(snapshot.Transcript, want) {
-		t.Fatalf("transcript = %+v, want %+v", snapshot.Transcript, want)
+	if len(snapshot.Transcript) <= len(want) || !reflect.DeepEqual(snapshot.Transcript[:len(want)], want) {
+		t.Fatalf("transcript = %+v, want the two spoken turns first", snapshot.Transcript)
+	}
+	// The teaching tools join the recent turns as context notes, so the running
+	// summary and the handoff know what happened on the workspace surfaces.
+	recorded := ""
+	for _, turn := range snapshot.Transcript[len(want):] {
+		if turn.Role != "context" {
+			t.Errorf("turn = %+v, want a context note", turn)
+		}
+		recorded += turn.Text + "\n"
+	}
+	for _, toolName := range []string{"whiteboard_write_content", "report_off_topic_attempt"} {
+		if !strings.Contains(recorded, "[tool: "+toolName+"]") {
+			t.Errorf("transcript = %q, want the %s action recorded", recorded, toolName)
+		}
 	}
 
 	// A still-running session reports no end time.
@@ -1013,12 +1027,16 @@ func TestAIAgentRollingSummaryRunsInBackground(t *testing.T) {
 	mu.Lock()
 	first := histories[0]
 	mu.Unlock()
-	if len(first) != 2 {
-		t.Fatalf("history = %d entries, want the two turns", len(first))
+	if len(first) != 3 {
+		t.Fatalf("history = %d entries, want the segment instruction and the two turns", len(first))
 	}
-	if first[0].GetRole() != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER ||
-		first[1].GetRole() != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_MODEL {
-		t.Errorf("roles = %v/%v, want USER/MODEL", first[0].GetRole(), first[1].GetRole())
+	if first[0].GetRole() != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM ||
+		!strings.Contains(first[0].GetText(), "segment notes") {
+		t.Errorf("instruction = %v, want the explicit segment note instruction", first[0])
+	}
+	if first[1].GetRole() != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER ||
+		first[2].GetRole() != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_MODEL {
+		t.Errorf("roles = %v/%v, want USER/MODEL", first[1].GetRole(), first[2].GetRole())
 	}
 
 	// The next window folds into the previous summary instead of starting over.
@@ -1034,8 +1052,12 @@ func TestAIAgentRollingSummaryRunsInBackground(t *testing.T) {
 	last := histories[len(histories)-1]
 	mu.Unlock()
 	if last[0].GetRole() != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM ||
-		!strings.Contains(last[0].GetText(), "the learner practised halves") {
-		t.Fatalf("history = %v, want the running summary first", last[0])
+		!strings.Contains(last[0].GetText(), "segment notes") {
+		t.Fatalf("history = %v, want the segment instruction first", last[0])
+	}
+	if last[1].GetRole() != plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_SYSTEM ||
+		!strings.Contains(last[1].GetText(), "the learner practised halves") {
+		t.Fatalf("history = %v, want the running summary next", last[1])
 	}
 	if snapshot := env.agent.TelemetrySnapshot(""); snapshot.SummaryInputTokens != 60 || snapshot.SummaryOutputTokens != 20 {
 		t.Errorf("summary tokens = (%d, %d), want the cumulative (60, 20)",
@@ -2911,5 +2933,124 @@ func TestRecordSpeechEvaluationConcurrentSnapshot(t *testing.T) {
 
 	if kept := len(env.agent.TelemetrySnapshot("").SpeechEvaluations); kept != aiAgentMaxSpeechEvaluations {
 		t.Errorf("records = %d, want the ring capped at %d", kept, aiAgentMaxSpeechEvaluations)
+	}
+}
+
+// TestAIAgentFullTranscriptLedger locks in that every turn reaches the full
+// ledger, beyond the 40-turn ring buffer of the telemetry, and that only the
+// teaching tools join it.
+func TestAIAgentFullTranscriptLedger(t *testing.T) {
+	store := newLiveCostStore(t)
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) { args.Store = store })
+	ctx := context.Background()
+
+	env.session.Push(
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "what is a half", Final: true},
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptAgent, Text: "one of two equal parts", Final: true},
+	)
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").TranscriptSeq == 2
+	}, "the turns reached the ledger")
+
+	// A teaching tool belongs to the record by name only, a noisy one does not.
+	env.agent.recordToolTranscript("whiteboard_write_content")
+	env.agent.recordToolTranscript("manage_user_wait_clock")
+	env.agent.recordToolTranscript("ext_search_notes")
+	// A server-side context frame is not part of the conversation.
+	env.agent.recordTranscriptTurn(transcriptRoleContext, "[SYSTEM CONTEXT — wait_clock] {}")
+
+	entries, err := store.GetAIAgentTranscriptEntries(ctx, env.agent.roomId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 4 {
+		t.Fatalf("entries = %d, want the two turns and the two teaching tools: %+v", len(entries), entries)
+	}
+	for i, entry := range entries {
+		if entry.Sequence != uint32(i+1) || entry.Timestamp == 0 {
+			t.Errorf("entry %d = %+v, want a monotonic sequence and a timestamp", i, entry)
+		}
+		if entry.Role == transcriptRoleContext {
+			t.Errorf("entry %d = %+v, want no context frame in the ledger", i, entry)
+		}
+	}
+	if entries[0].Role != transcriptRoleParticipant || entries[0].Text != "what is a half" {
+		t.Errorf("entry 0 = %+v, want the participant turn", entries[0])
+	}
+	if entries[2].Role != transcriptRoleTool || entries[2].ToolName != "whiteboard_write_content" || entries[2].Text != "" {
+		t.Errorf("entry 2 = %+v, want the whiteboard tool recorded by name only", entries[2])
+	}
+	if entries[3].ToolName != "ext_search_notes" || entries[3].Text != "" {
+		t.Errorf("entry 3 = %+v, want the external tool recorded by name only", entries[3])
+	}
+
+	// The recent turns carry a note of the same actions, so the running summary
+	// and the reconnect handoff see them too.
+	snapshot := env.agent.TelemetrySnapshot("")
+	var notes []string
+	for _, turn := range snapshot.Transcript {
+		if strings.HasPrefix(turn.Text, "[tool: ") {
+			notes = append(notes, turn.Text)
+		}
+	}
+	if len(notes) != 2 || notes[0] != "[tool: whiteboard_write_content]" || notes[1] != "[tool: ext_search_notes]" {
+		t.Errorf("tool notes = %v, want one per teaching tool, named by the tool", notes)
+	}
+	if snapshot.TurnsCount != 1 {
+		t.Errorf("turnsCount = %d, want the single participant turn", snapshot.TurnsCount)
+	}
+}
+
+// TestAIAgentTranscriptLedgerStopsAtTheCap locks in that the ledger stops growing
+// and that a long turn is kept whole in the ledger but clipped in the ring buffer.
+func TestAIAgentTranscriptLedgerStopsAtTheCap(t *testing.T) {
+	store := newLiveCostStore(t)
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) { args.Store = store })
+	ctx := context.Background()
+
+	long := strings.Repeat("a", maxTranscriptTurnChars*3)
+	env.agent.recordTranscriptTurn(transcriptRoleAgent, long)
+	entries, err := store.GetAIAgentTranscriptEntries(ctx, env.agent.roomId)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || len([]rune(entries[0].Text)) != len(long) {
+		t.Fatalf("entries = %+v, want the whole %d-rune turn", entries, len(long))
+	}
+	if recent := env.agent.TelemetrySnapshot("").Transcript; len(recent) != 1 || len([]rune(recent[0].Text)) >= len(long) {
+		t.Errorf("recent turn = %+v, want it clipped", recent)
+	}
+
+	env.agent.stateMu.Lock()
+	env.agent.state.transcriptSeq = maxFullTranscriptEntries
+	env.agent.stateMu.Unlock()
+
+	env.agent.recordTranscriptTurn(transcriptRoleParticipant, "one more question")
+	snapshot := env.agent.TelemetrySnapshot("")
+	if !snapshot.TranscriptTruncated {
+		t.Error("transcriptTruncated = false, want the cap reported")
+	}
+	if entries, err = store.GetAIAgentTranscriptEntries(ctx, env.agent.roomId); err != nil || len(entries) != 1 {
+		t.Errorf("entries = %+v (err %v), want nothing appended past the cap", entries, err)
+	}
+}
+
+// TestIsTeachingTool locks in which tool calls belong in the transcript.
+func TestIsTeachingTool(t *testing.T) {
+	for _, name := range []string{
+		"whiteboard_write_content", "notepad_write", "create_quiz", "evaluate_speech",
+		"fetch_external_knowledge", "report_off_topic_attempt", "ext_anything",
+	} {
+		if !isTeachingTool(name) {
+			t.Errorf("%q must be recorded", name)
+		}
+	}
+	for _, name := range []string{
+		"", "manage_user_wait_clock", "whiteboard_laser_point", "whiteboard_capture_snapshot",
+		"get_room_info", "get_poll_results", "unknown_tool",
+	} {
+		if isTeachingTool(name) {
+			t.Errorf("%q must not be recorded", name)
+		}
 	}
 }
