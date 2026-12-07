@@ -77,7 +77,7 @@ func (s *summarizeStub) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		answer, _ := json.Marshal(s.answer)
 		writeJSON(w, `{"candidates":[{"content":{"role":"model","parts":[{"text":`+string(answer)+
-			`}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":30,"totalTokenCount":150}}`)
+			`}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":120,"candidatesTokenCount":30,"thoughtsTokenCount":10,"totalTokenCount":160}}`)
 	case r.Method == http.MethodDelete:
 		s.mu.Lock()
 		s.deletedFiles = append(s.deletedFiles, r.URL.Path)
@@ -311,8 +311,10 @@ func TestStandardSummarizeJobLifecycle(t *testing.T) {
 	if done.Summary != "<h3>Decisions</h3>" {
 		t.Errorf("summary = %q, want the parsed summary", done.Summary)
 	}
-	if done.PromptTokens != 120 || done.CompletionTokens != 30 || done.TotalTokens != 150 {
-		t.Errorf("tokens = %d/%d/%d, want 120/30/150", done.PromptTokens, done.CompletionTokens, done.TotalTokens)
+	// The thinking tokens are billed as output, so they join the completion while
+	// the reported total stays untouched.
+	if done.PromptTokens != 120 || done.CompletionTokens != 40 || done.TotalTokens != 160 {
+		t.Errorf("tokens = %d/%d/%d, want 120/40/160", done.PromptTokens, done.CompletionTokens, done.TotalTokens)
 	}
 
 	// the state has to outlive the janitor polling interval

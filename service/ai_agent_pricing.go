@@ -7,6 +7,8 @@ import (
 	"sync"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/providers/google"
+	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
@@ -102,7 +104,7 @@ func BuildAIAgentSessionUsages(insightsCfg *insights.InsightsConfig, telemetry *
 	// the tokens are recorded but the platform never prices them.
 	custom := aiAgentUsesCustomProvider(telemetry)
 
-	realtimeModel := aiAgentRealtimeModel(insightsCfg, log)
+	realtimeModel := aiAgentRealtimeModel(insightsCfg)
 	usages := make(map[string]*plugnmeet.RoomArtifactTokenUsage, 5)
 
 	switch {
@@ -167,7 +169,7 @@ func BuildAIAgentSessionUsages(insightsCfg *insights.InsightsConfig, telemetry *
 	if summaryPrompt > 0 || summaryCompletion > 0 {
 		var promptCost, completionCost float64
 		if !custom {
-			summaryModel := aiAgentSummaryModel(insightsCfg, summarizeModel, log)
+			summaryModel := aiAgentSummaryModel(insightsCfg, summarizeModel)
 			promptCost = estimateTokensCost(insightsCfg, insights.ServiceTypeAIAgent, summaryPrompt, true, log, aiAgentSummarizePricingKey, summaryModel)
 			completionCost = estimateTokensCost(insightsCfg, insights.ServiceTypeAIAgent, summaryCompletion, false, log, aiAgentSummarizePricingKey, summaryModel)
 		}
@@ -253,16 +255,15 @@ func summaryTokensIncludingRolling(telemetry *insightsstore.AIAgentSessionTeleme
 }
 
 // aiAgentSummaryModel names the model the summary tokens are priced at: the one
-// that synthesized the summary, else the configured one, because a session whose
-// only summaries were the rolling ones still has to be priced.
-func aiAgentSummaryModel(insightsCfg *insights.InsightsConfig, summarizeModel string, log *logrus.Entry) string {
-	if model := strings.TrimSpace(summarizeModel); model != "" {
+// that synthesized the summary, else the effective summarize model, because a
+// session whose only summaries were the rolling ones still has to be priced. A
+// blank or "default" argument ran on the configured default, so it is priced at
+// the model that default resolves to.
+func aiAgentSummaryModel(insightsCfg *insights.InsightsConfig, summarizeModel string) string {
+	if model := insights.ResolveOptionDefault(summarizeModel, ""); model != "" {
 		return model
 	}
-	if model := aiAgentServiceOption(insightsCfg, aiAgentSummarizePricingKey, log); model != "" {
-		return model
-	}
-	return "default"
+	return EffectiveModel(insightsCfg, insights.ServiceTypeAIAgent, aiAgentSummarizePricingKey)
 }
 
 // Pricing keys of the ai_agent service. Like the options of the same name, every
@@ -293,16 +294,31 @@ func aiAgentServiceOption(insightsCfg *insights.InsightsConfig, key string, log 
 	return strings.TrimSpace(service.GetOptionsString(key, ""))
 }
 
-// aiAgentRealtimeModel returns the model of the session itself: the live model
-// when one is configured, else the realtime model, else "default".
-func aiAgentRealtimeModel(insightsCfg *insights.InsightsConfig, log *logrus.Entry) string {
-	if model := aiAgentServiceOption(insightsCfg, aiAgentLivePricingKey, log); model != "" {
-		return model
+// aiAgentRealtimeModel returns the model the session itself runs, resolved
+// through the live role exactly like the runtime does: the live model, then the
+// realtime model, then the generic model, then the provider's built-in model. An
+// explicit blank or "default" selects that built-in model, not a concrete one.
+func aiAgentRealtimeModel(insightsCfg *insights.InsightsConfig) string {
+	return EffectiveModel(insightsCfg, insights.ServiceTypeAIAgent, aiAgentLivePricingKey)
+}
+
+// aiAgentSessionModel returns the model the realtime session is opened with. It
+// resolves the live role exactly like the pricing does (aiAgentRealtimeModel), so
+// the running session and its price can never name different models: the live
+// model, then the realtime model, then the generic model, else the provider's
+// built-in live model. Google has no live option of its own.
+func aiAgentSessionModel(service *insights.ServiceConfig) string {
+	if service == nil {
+		return ""
 	}
-	if model := aiAgentServiceOption(insightsCfg, aiAgentRealtimePricingKey, log); model != "" {
-		return model
+	switch service.Provider {
+	case insights.ProviderGoogle:
+		return google.ResolveLiveModel(service)
+	case insights.ProviderOpenAI:
+		return openai.ResolveRealtimeModel(service)
 	}
-	return "default"
+
+	return service.GetOptionsString("realtime_model", service.GetOptionsString("model", ""))
 }
 
 // aiAgentDelegationModel returns the model of the delegated text backend of a
@@ -344,9 +360,9 @@ func aiAgentSpeechEvalModel(insightsCfg *insights.InsightsConfig, log *logrus.En
 	}
 	switch service.Provider {
 	case insights.ProviderGoogle:
-		return "gemini-3.8-flash"
+		return google.DefaultSpeechEvalModel
 	case insights.ProviderOpenAI:
-		return "gpt-audio-1.5"
+		return string(openai.DefaultSpeechEvalModel)
 	}
 	return "default"
 }
@@ -359,7 +375,7 @@ func aiAgentVisionPricingKeys(insightsCfg *insights.InsightsConfig, summarizeMod
 		aiAgentVisionPricingKey,
 		aiAgentServiceOption(insightsCfg, aiAgentVisionPricingKey, log),
 		aiAgentSummarizePricingKey,
-		aiAgentSummaryModel(insightsCfg, summarizeModel, log),
+		aiAgentSummaryModel(insightsCfg, summarizeModel),
 		"default",
 	}
 }
@@ -375,7 +391,7 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 	// recorded; the usage stays complete otherwise.
 	custom := aiAgentUsesCustomProvider(telemetry)
 
-	realtimeModel := aiAgentRealtimeModel(insightsCfg, log)
+	realtimeModel := aiAgentRealtimeModel(insightsCfg)
 	delegationModel := aiAgentDelegationModel(insightsCfg, log)
 
 	// The rolling summaries of the session count towards the same summary role as
@@ -389,7 +405,7 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 
 	var promptCost, completionCost, totalCost float64
 	if !custom {
-		summaryModel := aiAgentSummaryModel(insightsCfg, summarizeModel, log)
+		summaryModel := aiAgentSummaryModel(insightsCfg, summarizeModel)
 		sessionPromptCost, sessionCompletionCost := estimateModalitiesTokenCost(insightsCfg, session.modalities(), log, aiAgentRealtimePricingKey, realtimeModel)
 		delegationPromptCost, delegationCompletionCost := estimateModalitiesTokenCost(insightsCfg, delegation.modalities(), log, aiAgentDelegationPricingKey, delegationModel)
 		speechEvalPromptCost, speechEvalCompletionCost := estimateModalitiesTokenCost(insightsCfg, speechEval.modalities(), log,

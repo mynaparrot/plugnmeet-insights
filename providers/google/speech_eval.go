@@ -10,9 +10,9 @@ import (
 
 const (
 	speechEvalMIMEType = "audio/wav"
-	// defaultSpeechEvalModel is the audio-input model of the examiner, kept apart
+	// DefaultSpeechEvalModel is the audio-input model of the examiner, kept apart
 	// from the vision and summarize models of the service.
-	defaultSpeechEvalModel = "gemini-3.8-flash"
+	DefaultSpeechEvalModel = "gemini-3.8-flash"
 )
 
 var _ insights.SpeechEvaluatorProvider = (*GoogleProvider)(nil)
@@ -67,7 +67,7 @@ func resolveSpeechEvalModel(service *insights.ServiceConfig) (string, error) {
 		return model, nil
 	}
 
-	return defaultSpeechEvalModel, nil
+	return DefaultSpeechEvalModel, nil
 }
 
 // speechEvalUsage reads the reported usage, keeping the audio modality split so

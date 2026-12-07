@@ -29,8 +29,9 @@ type OpenAIProvider struct {
 }
 
 var (
-	_ insights.Provider             = (*OpenAIProvider)(nil)
-	_ insights.ToolTextChatProvider = (*OpenAIProvider)(nil)
+	_ insights.Provider                 = (*OpenAIProvider)(nil)
+	_ insights.ToolTextChatProvider     = (*OpenAIProvider)(nil)
+	_ insights.TranslationUsageReporter = (*OpenAIProvider)(nil)
 )
 
 // NewProvider creates a new OpenAI provider.
@@ -85,7 +86,17 @@ func (p *OpenAIProvider) resolveRealtimeModel(model string) string {
 		return model
 	}
 
-	configured := p.serviceOption("live_model", p.serviceOption("realtime_model", p.serviceOption("model", "")))
+	return ResolveRealtimeModel(p.service)
+}
+
+// ResolveRealtimeModel resolves the session model of a service: the live, then
+// the realtime option, then its generic model, else the built-in realtime model.
+func ResolveRealtimeModel(service *insights.ServiceConfig) string {
+	if service == nil {
+		return defaultRealtimeAgentModel
+	}
+
+	configured := service.GetOptionsString("live_model", service.GetOptionsString("realtime_model", service.GetOptionsString("model", "")))
 	if resolved := insights.ResolveOptionDefault(configured, ""); resolved != "" {
 		return resolved
 	}
@@ -170,6 +181,11 @@ func (p *OpenAIProvider) CreateTranscription(ctx context.Context, roomId, userId
 // TranslateText performs stateless translation using the chat completion API.
 func (p *OpenAIProvider) TranslateText(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, error) {
 	return translateText(ctx, p.openAiClient, p.service, text, sourceLang, targetLangs)
+}
+
+// TranslateTextWithUsage performs stateless translation and reports the tokens it spent.
+func (p *OpenAIProvider) TranslateTextWithUsage(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, *insights.TextTranslationUsage, error) {
+	return translateTextWithUsage(ctx, p.openAiClient, p.service, text, sourceLang, targetLangs)
 }
 
 // SynthesizeText performs stateless text-to-speech synthesis.

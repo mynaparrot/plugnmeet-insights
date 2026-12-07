@@ -2,10 +2,13 @@ package google
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/sirupsen/logrus"
 )
 
 func TestResolveTranslateModel(t *testing.T) {
@@ -16,7 +19,7 @@ func TestResolveTranslateModel(t *testing.T) {
 	}{
 		{
 			name: "defaults without a service config",
-			want: defaultTranslateModel,
+			want: DefaultTranslateModel,
 		},
 		{
 			name:    "uses an explicit translate model",
@@ -31,22 +34,22 @@ func TestResolveTranslateModel(t *testing.T) {
 		{
 			name:    "never uses the transcription model",
 			options: map[string]interface{}{"model": "gemini-3.5-transcribe-live"},
-			want:    defaultTranslateModel,
+			want:    DefaultTranslateModel,
 		},
 		{
 			name:    "never uses a batch transcription model",
 			options: map[string]interface{}{"model": "gemini-3.5-transcribe"},
-			want:    defaultTranslateModel,
+			want:    DefaultTranslateModel,
 		},
 		{
 			name:    "never uses the tts model",
 			options: map[string]interface{}{"model": "gemini-3.8-flash-tts"},
-			want:    defaultTranslateModel,
+			want:    DefaultTranslateModel,
 		},
 		{
 			name:    "never uses a live model",
 			options: map[string]interface{}{"model": "gemini-3.8-live"},
-			want:    defaultTranslateModel,
+			want:    DefaultTranslateModel,
 		},
 		{
 			name:    "prefers the translate model over a speech model",
@@ -61,12 +64,12 @@ func TestResolveTranslateModel(t *testing.T) {
 		{
 			name:    "falls back on the default keyword",
 			options: map[string]interface{}{"translate_model": "default"},
-			want:    defaultTranslateModel,
+			want:    DefaultTranslateModel,
 		},
 		{
 			name:    "falls back on a mixed case default keyword in every option",
 			options: map[string]interface{}{"translate_model": " DeFaUlT ", "model": " DEFAULT "},
-			want:    defaultTranslateModel,
+			want:    DefaultTranslateModel,
 		},
 		{
 			name:    "falls back to the generic model when the translate model is the default",
@@ -82,14 +85,14 @@ func TestResolveTranslateModel(t *testing.T) {
 				service = &insights.ServiceConfig{Options: tt.options}
 			}
 
-			if got := resolveTranslateModel(service); got != tt.want {
-				t.Fatalf("resolveTranslateModel() = %q, want %q", got, tt.want)
+			if got := ResolveTranslateModel(service); got != tt.want {
+				t.Fatalf("ResolveTranslateModel() = %q, want %q", got, tt.want)
 			}
 		})
 	}
 
-	if defaultTranslateModel != "gemini-3.1-flash-lite" {
-		t.Fatalf("default model = %q, want gemini-3.1-flash-lite", defaultTranslateModel)
+	if DefaultTranslateModel != "gemini-3.1-flash-lite" {
+		t.Fatalf("default model = %q, want gemini-3.1-flash-lite", DefaultTranslateModel)
 	}
 }
 
@@ -121,17 +124,88 @@ func TestTranslateTextSkipsEmptyInput(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// A nil client proves no API call is made.
-			result, err := translateText(context.Background(), nil, nil, tt.text, "en", tt.targets)
+			result, usage, err := translateTextWithUsage(context.Background(), nil, nil, tt.text, "en", tt.targets)
 			if err != nil {
-				t.Fatalf("translateText() error = %v", err)
+				t.Fatalf("translateTextWithUsage() error = %v", err)
 			}
 			if result == nil {
-				t.Fatal("translateText() = nil, want an empty result")
+				t.Fatal("translateTextWithUsage() = nil, want an empty result")
 			}
 			if len(result.Translations) != 0 {
 				t.Fatalf("translations = %v, want none", result.Translations)
 			}
+			if usage != nil {
+				t.Fatalf("usage = %+v, want none for a skipped request", usage)
+			}
 		})
+	}
+}
+
+// The usage of one translation request is read from the response metadata: the
+// cached input is reported apart and the thinking tokens count as output.
+func TestTranslateTextWithUsageCapturesTheUsage(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"es-419\":\"buenos días\"}"}]},"finishReason":"STOP"}],` +
+			`"usageMetadata":{"promptTokenCount":120,"cachedContentTokenCount":40,"candidatesTokenCount":20,"thoughtsTokenCount":7,"totalTokenCount":147}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := NewProvider(context.Background(), testProviderAccount("test-key", map[string]interface{}{"endpoint": server.URL}),
+		&insights.ServiceConfig{Options: map[string]interface{}{"translate_model": "gemini-3.5-flash-lite"}},
+		logrus.New().WithField("test", "google-translate"))
+	if err != nil {
+		t.Fatalf("NewProvider() error = %v", err)
+	}
+
+	result, usage, err := provider.(*GoogleProvider).TranslateTextWithUsage(context.Background(), "good morning", "en", []string{"es-419"})
+	if err != nil {
+		t.Fatalf("TranslateTextWithUsage() error = %v", err)
+	}
+	if got := result.GetTranslations()["es-419"]; got != "buenos días" {
+		t.Errorf("translation = %q, want buenos días", got)
+	}
+	if usage == nil {
+		t.Fatal("usage = nil, want the response usage")
+	}
+	if usage.Model != "gemini-3.5-flash-lite" {
+		t.Errorf("usage model = %q, want the resolved model", usage.Model)
+	}
+	if usage.InputTokens != 120 || usage.CachedInputTokens != 40 {
+		t.Errorf("usage input = (%d, cached %d), want (120, 40)", usage.InputTokens, usage.CachedInputTokens)
+	}
+	// The candidates and the thinking tokens are both billed as output.
+	if usage.OutputTokens != 27 {
+		t.Errorf("usage output = %d, want 27", usage.OutputTokens)
+	}
+	if requests != 1 {
+		t.Errorf("requests = %d, want 1", requests)
+	}
+}
+
+// TranslateText keeps its signature and simply drops the usage.
+func TestTranslateTextDropsTheUsage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"{\"fr-FR\":\"bonjour\"}"}]}}],` +
+			`"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := NewProvider(context.Background(), testProviderAccount("test-key", map[string]interface{}{"endpoint": server.URL}),
+		&insights.ServiceConfig{}, logrus.New().WithField("test", "google-translate"))
+	if err != nil {
+		t.Fatalf("NewProvider() error = %v", err)
+	}
+
+	result, err := provider.TranslateText(context.Background(), "good morning", "en", []string{"fr-FR"})
+	if err != nil {
+		t.Fatalf("TranslateText() error = %v", err)
+	}
+	if got := result.GetTranslations()["fr-FR"]; got != "bonjour" {
+		t.Errorf("translation = %q, want bonjour", got)
 	}
 }
 

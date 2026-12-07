@@ -181,7 +181,8 @@ func (t *TranscriptionSynthesisTask) recordSynthesisUsage(fromUserId, lang, text
 		t.markTokenPriced()
 		return
 	}
-	pricing, err := t.appCnf.Insights.GetServiceModelPricing(insights.ServiceTypeSpeechSynthesis, "default")
+	modelName := EffectiveModel(t.appCnf.Insights, insights.ServiceTypeSpeechSynthesis, transcriptionModelKey)
+	pricing, err := t.appCnf.Insights.GetServiceModelPricing(insights.ServiceTypeSpeechSynthesis, transcriptionModelKey, modelName)
 	if err != nil || pricing.PricePerMillionCharacters <= 0 {
 		return
 	}

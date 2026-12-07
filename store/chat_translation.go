@@ -11,13 +11,81 @@ import (
 
 const (
 	ChatTranslationRedisKey = Prefix + "insights:chatTranslationService"
+
+	// Token-usage fields of the chat translation hash. Only a request of a
+	// token-priced provider carries them, so the character records of a legacy
+	// room stay valid.
+
+	ChatTranslationUsageRequests             = "translation:requests"
+	ChatTranslationUsageInputTokens          = "translation:input_tokens"
+	ChatTranslationUsageCachedInputTokens    = "translation:cached_input_tokens"
+	ChatTranslationUsageOutputTokens         = "translation:output_tokens"
+	ChatTranslationUsagePromptCostMicros     = "translation:prompt_cost_micros"
+	ChatTranslationUsageCompletionCostMicros = "translation:completion_cost_micros"
+	// ChatTranslationUsageTokenPriced marks a room whose translation bills per
+	// token: a token-billed request is never also charged per character, while
+	// mixed character costs are tracked separately.
+	ChatTranslationUsageTokenPriced = "translation:token_priced"
+	// ChatTranslationUsageCharacterCostMicros is the price the character-billed
+	// requests of a room booked, so the artifact of a mixed room adds them to the
+	// token costs without pricing its characters again.
+	ChatTranslationUsageCharacterCostMicros = "translation:character_cost_micros"
 )
 
+// ChatTranslationTokenUsage is the usage and the booked price of one token-billed
+// translation request.
+type ChatTranslationTokenUsage struct {
+	InputTokens       int64
+	CachedInputTokens int64
+	OutputTokens      int64
+	PromptCost        float64
+	CompletionCost    float64
+}
+
+// AddChatTranslationTokenUsage books the token usage of one translation request
+// next to the character counts of the room, and marks the room token priced.
+func (s *Store) AddChatTranslationTokenUsage(ctx context.Context, roomId string, usage ChatTranslationTokenUsage) error {
+	key := fmt.Sprintf("%s:%s:usage", ChatTranslationRedisKey, roomId)
+	pipe := s.rc.TxPipeline()
+	pipe.HIncrBy(ctx, key, ChatTranslationUsageRequests, 1)
+	for _, field := range []struct {
+		key   string
+		value int64
+	}{
+		{ChatTranslationUsageInputTokens, usage.InputTokens},
+		{ChatTranslationUsageCachedInputTokens, usage.CachedInputTokens},
+		{ChatTranslationUsageOutputTokens, usage.OutputTokens},
+		{ChatTranslationUsagePromptCostMicros, costMicros(usage.PromptCost)},
+		{ChatTranslationUsageCompletionCostMicros, costMicros(usage.CompletionCost)},
+	} {
+		if field.value != 0 {
+			pipe.HIncrBy(ctx, key, field.key, field.value)
+		}
+	}
+	pipe.HSet(ctx, key, ChatTranslationUsageTokenPriced, 1)
+	pipe.Expire(ctx, key, s.defaultTTL)
+	_, err := pipe.Exec(ctx)
+	return err
+}
+
+// UpdateChatTranslationUsage books the translated characters of one request
+// without charging them.
 func (s *Store) UpdateChatTranslationUsage(ctx context.Context, roomId, userId string, incBy int) error {
+	return s.UpdateChatTranslationUsageAndCost(ctx, roomId, userId, incBy, 0)
+}
+
+// UpdateChatTranslationUsageAndCost books the translated characters of one
+// request and, when nonzero, the price it was charged per character, in one
+// transaction, so the artifact of a room mixing both billing modes reports what
+// the live cost booked.
+func (s *Store) UpdateChatTranslationUsageAndCost(ctx context.Context, roomId, userId string, incBy int, characterCost float64) error {
 	key := fmt.Sprintf("%s:%s:usage", ChatTranslationRedisKey, roomId)
 	pipe := s.rc.TxPipeline()
 	pipe.HIncrBy(ctx, key, userId, int64(incBy))
 	pipe.HIncrBy(ctx, key, TotalUsageField, int64(incBy))
+	if micros := costMicros(characterCost); micros != 0 {
+		pipe.HIncrBy(ctx, key, ChatTranslationUsageCharacterCostMicros, micros)
+	}
 	pipe.Expire(ctx, key, s.defaultTTL)
 	_, err := pipe.Exec(ctx)
 	return err

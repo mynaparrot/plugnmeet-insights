@@ -23,7 +23,7 @@ func TestResolveTTSSettings(t *testing.T) {
 	}{
 		{
 			name:      "uses the documented defaults",
-			wantModel: defaultTTSModel,
+			wantModel: DefaultTTSModel,
 			wantVoice: defaultTTSVoice,
 			wantRate:  defaultTTSSampleRate,
 		},
@@ -31,21 +31,21 @@ func TestResolveTTSSettings(t *testing.T) {
 			name:      "prefers the requested voice",
 			options:   map[string]interface{}{"default_voice": "Puck"},
 			voice:     "Aoede",
-			wantModel: defaultTTSModel,
+			wantModel: DefaultTTSModel,
 			wantVoice: "Aoede",
 			wantRate:  defaultTTSSampleRate,
 		},
 		{
 			name:      "falls back to the service default voice",
 			options:   map[string]interface{}{"default_voice": "Puck"},
-			wantModel: defaultTTSModel,
+			wantModel: DefaultTTSModel,
 			wantVoice: "Puck",
 			wantRate:  defaultTTSSampleRate,
 		},
 		{
 			name:      "keeps a supported sample rate",
 			options:   map[string]interface{}{"tts_sample_rate": "24000"},
-			wantModel: defaultTTSModel,
+			wantModel: DefaultTTSModel,
 			wantVoice: defaultTTSVoice,
 			wantRate:  24000,
 		},
@@ -59,21 +59,21 @@ func TestResolveTTSSettings(t *testing.T) {
 		{
 			name:      "falls back on a blank model",
 			options:   map[string]interface{}{"model": "   "},
-			wantModel: defaultTTSModel,
+			wantModel: DefaultTTSModel,
 			wantVoice: defaultTTSVoice,
 			wantRate:  defaultTTSSampleRate,
 		},
 		{
 			name:      "falls back on the default keyword",
 			options:   map[string]interface{}{"model": "default"},
-			wantModel: defaultTTSModel,
+			wantModel: DefaultTTSModel,
 			wantVoice: defaultTTSVoice,
 			wantRate:  defaultTTSSampleRate,
 		},
 		{
 			name:      "falls back on a mixed case default keyword",
 			options:   map[string]interface{}{"model": " DeFaUlT "},
-			wantModel: defaultTTSModel,
+			wantModel: DefaultTTSModel,
 			wantVoice: defaultTTSVoice,
 			wantRate:  defaultTTSSampleRate,
 		},
@@ -99,8 +99,8 @@ func TestResolveTTSSettings(t *testing.T) {
 		})
 	}
 
-	if defaultTTSModel != "gemini-3.8-flash-tts" {
-		t.Fatalf("default model = %q, want gemini-3.8-flash-tts", defaultTTSModel)
+	if DefaultTTSModel != "gemini-3.8-flash-tts" {
+		t.Fatalf("default model = %q, want gemini-3.8-flash-tts", DefaultTTSModel)
 	}
 	if defaultTTSVoice != "Kore" {
 		t.Fatalf("default voice = %q, want Kore", defaultTTSVoice)

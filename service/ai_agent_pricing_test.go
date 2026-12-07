@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/providers/google"
+	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
@@ -1728,6 +1730,286 @@ func TestBuildAIAgentSessionUsagesVision(t *testing.T) {
 	vision = BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeyVision]
 	if got := vision.GetTotalTokensEstimatedCost(); !floatEquals(got, 6) {
 		t.Errorf("vision cost = %v, want the explicit vision_model price 6", got)
+	}
+}
+
+// A deployment that prices only the concrete models the provider runs, without
+// naming them in the options, is still billed at their rates.
+func TestBuildAIAgentSessionUsagesDefaultModelPricing(t *testing.T) {
+	log := testLogger()
+
+	t.Run("the google session is priced at its built-in live model", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderGoogle, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			"gemini-3.8-live": {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4},
+		})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{InputTokens: 1000000, OutputTokens: 500000}
+
+		session, ok := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySession]
+		if !ok {
+			t.Fatal("the session usage is missing")
+		}
+		if got := session.GetTotalTokensEstimatedCost(); !floatEquals(got, 4) {
+			t.Errorf("session cost = %v, want the built-in live model rate 4", got)
+		}
+	})
+
+	t.Run("the google summary is priced at its built-in summarize model", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderGoogle, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			"gemini-3.8-flash": {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 3},
+		})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{SummaryInputTokens: 1000000, SummaryOutputTokens: 500000}
+
+		summary, ok := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySummary]
+		if !ok {
+			t.Fatal("the summary usage is missing")
+		}
+		if got := summary.GetTotalTokensEstimatedCost(); !floatEquals(got, 2.5) {
+			t.Errorf("summary cost = %v, want the built-in summarize model rate 2.5", got)
+		}
+	})
+
+	t.Run("the openai summary is priced at its built-in summarize model", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderOpenAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			"gpt-5.4-mini": {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 3},
+		})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{SummaryInputTokens: 1000000, SummaryOutputTokens: 500000}
+
+		if got := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySummary].GetTotalTokensEstimatedCost(); !floatEquals(got, 2.5) {
+			t.Errorf("summary cost = %v, want the built-in summarize model rate 2.5", got)
+		}
+	})
+
+	// The delegated text model of a live session must be named: an unset option is
+	// never priced at an invented model, only at the default rate.
+	t.Run("an unset delegation model keeps the default rate", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderOpenAI, insights.ServiceTypeAIAgent,
+			map[string]interface{}{"live_model": "gpt-live-1.1"},
+			map[string]insights.ModelPricing{
+				"gpt-5.4-mini": {InputPricePerMillionTokens: 9, OutputPricePerMillionTokens: 9},
+				"default":      {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 2},
+			})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{DelegationInputTokens: 1000000, DelegationOutputTokens: 500000}
+
+		delegation, ok := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeyDelegation]
+		if !ok {
+			t.Fatal("the delegation usage is missing")
+		}
+		if got := delegation.GetPromptTokensEstimatedCost(); !floatEquals(got, 1) {
+			t.Errorf("delegation prompt cost = %v, want the default rate 1", got)
+		}
+		if got := delegation.GetCompletionTokensEstimatedCost(); !floatEquals(got, 1) {
+			t.Errorf("delegation completion cost = %v, want the default rate 1", got)
+		}
+
+		// Naming the delegation model prices it at its own rate.
+		cfg.Services[insights.ServiceTypeAIAgent].Options["delegation_model"] = "gpt-5.4-mini"
+		if got := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeyDelegation].GetTotalTokensEstimatedCost(); !floatEquals(got, 13.5) {
+			t.Errorf("delegation cost = %v, want the explicit model rate 13.5", got)
+		}
+	})
+}
+
+// The pricing keys must never be the raw argument or option of a role: a blank
+// or "default" value is resolved to the model the runtime really runs, so a
+// config that prices only the concrete provider models is still billed.
+func TestAIAgentPricingResolvesTheRunModel(t *testing.T) {
+	log := testLogger()
+	builtInRealtime := openai.ResolveRealtimeModel(nil)
+	// The roles are priced per minute and per token, so both session shapes resolve
+	// their model through the same path.
+	openAIPricing := map[string]insights.ModelPricing{
+		builtInRealtime: {PricePerMinute: 1, InputPricePerMillionTokens: 1},
+		"gpt-realtime":  {PricePerMinute: 5, InputPricePerMillionTokens: 1},
+		"gpt-live-1.1":  {PricePerMinute: 3, InputPricePerMillionTokens: 1},
+		"default":       {PricePerMinute: 9, InputPricePerMillionTokens: 9},
+	}
+	googlePricing := map[string]insights.ModelPricing{
+		google.DefaultLiveModel: {PricePerMinute: 7, InputPricePerMillionTokens: 1},
+		"gemini-generic":        {PricePerMinute: 2, InputPricePerMillionTokens: 1},
+		"default":               {PricePerMinute: 9, InputPricePerMillionTokens: 9},
+	}
+
+	t.Run("the summarize model argument", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			summarizeModel string
+			wantCost       float64
+		}{
+			{"unset", "", 2.5},
+			{"blank", "   ", 2.5},
+			{"default", "default", 2.5},
+			{"default in another case", "Default", 2.5},
+			{"a concrete model", "gpt-5.4", 6.5},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := newProviderServicePricingConfig(insights.ProviderOpenAI, insights.ServiceTypeAIAgent, nil,
+					map[string]insights.ModelPricing{
+						"gpt-5.4-mini": {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 3},
+						"gpt-5.4":      {InputPricePerMillionTokens: 4, OutputPricePerMillionTokens: 5},
+						"default":      {InputPricePerMillionTokens: 9, OutputPricePerMillionTokens: 9},
+					})
+
+				summary := BuildAIAgentSessionUsages(cfg, nil, testPromptTokens, testCompletionTokens, tt.summarizeModel, log)[aiAgentUsageKeySummary]
+				if got := summary.GetTotalTokensEstimatedCost(); !floatEquals(got, tt.wantCost) {
+					t.Errorf("summary cost for %q = %v, want %v", tt.summarizeModel, got, tt.wantCost)
+				}
+			})
+		}
+	})
+
+	// The summarize_model option is normalized the same way, so it cannot become a
+	// pricing key of its own either.
+	t.Run("a default summarize option is priced at the built-in summarize model", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderOpenAI, insights.ServiceTypeAIAgent,
+			map[string]interface{}{"summarize_model": "default"},
+			map[string]insights.ModelPricing{
+				"gpt-5.4-mini": {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 3},
+				"default":      {InputPricePerMillionTokens: 9, OutputPricePerMillionTokens: 9},
+			})
+
+		summary := BuildAIAgentSessionUsages(cfg, nil, testPromptTokens, testCompletionTokens, "", log)[aiAgentUsageKeySummary]
+		if got := summary.GetTotalTokensEstimatedCost(); !floatEquals(got, 2.5) {
+			t.Errorf("summary cost = %v, want the built-in summarize model rate 2.5", got)
+		}
+	})
+
+	t.Run("the session model", func(t *testing.T) {
+		tests := []struct {
+			name     string
+			provider insights.ProviderType
+			options  map[string]interface{}
+			wantCost float64
+		}{
+			{
+				name:     "a concrete live model is priced by its own name",
+				provider: insights.ProviderOpenAI,
+				options:  map[string]interface{}{"live_model": "gpt-live-1.1", "realtime_model": "gpt-realtime"},
+				wantCost: 3,
+			},
+			{
+				name:     "an unset live model follows the realtime model",
+				provider: insights.ProviderOpenAI,
+				options:  map[string]interface{}{"realtime_model": "gpt-realtime"},
+				wantCost: 5,
+			},
+			{
+				name:     "a default live model selects the built-in realtime model",
+				provider: insights.ProviderOpenAI,
+				options:  map[string]interface{}{"live_model": "default", "realtime_model": "gpt-realtime"},
+				wantCost: 1,
+			},
+			{
+				name:     "a blank live model selects the built-in realtime model",
+				provider: insights.ProviderOpenAI,
+				options:  map[string]interface{}{"live_model": "   ", "realtime_model": "gpt-realtime"},
+				wantCost: 1,
+			},
+			{
+				name:     "a default realtime model selects the built-in realtime model",
+				provider: insights.ProviderOpenAI,
+				options:  map[string]interface{}{"realtime_model": "default", "model": "gpt-realtime"},
+				wantCost: 1,
+			},
+			{
+				name:     "no model option at all selects the built-in realtime model",
+				provider: insights.ProviderOpenAI,
+				wantCost: 1,
+			},
+			{
+				name:     "the google session follows the realtime model",
+				provider: insights.ProviderGoogle,
+				options:  map[string]interface{}{"realtime_model": "gemini-generic"},
+				wantCost: 2,
+			},
+			{
+				name:     "the google session follows the generic model",
+				provider: insights.ProviderGoogle,
+				options:  map[string]interface{}{"model": "gemini-generic"},
+				wantCost: 2,
+			},
+			{
+				name:     "a default google realtime model selects the built-in live model",
+				provider: insights.ProviderGoogle,
+				options:  map[string]interface{}{"realtime_model": "default", "model": "gemini-generic"},
+				wantCost: 7,
+			},
+			{
+				name:     "no google model option at all selects the built-in live model",
+				provider: insights.ProviderGoogle,
+				wantCost: 7,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				pricing := openAIPricing
+				if tt.provider == insights.ProviderGoogle {
+					pricing = googlePricing
+				}
+				cfg := newProviderServicePricingConfig(tt.provider, insights.ServiceTypeAIAgent, tt.options, pricing)
+
+				// One minute of Live audio is priced at the per-minute rate of the model.
+				session := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: 60000}, 0, 0, "", log)[aiAgentUsageKeySession]
+				if session == nil {
+					t.Fatal("the session usage is missing")
+				}
+				if got := session.GetTotalTokensEstimatedCost(); !floatEquals(got, tt.wantCost) {
+					t.Errorf("session cost = %v, want %v", got, tt.wantCost)
+				}
+
+				// The token-based session and the room total resolve it the same way.
+				tokens := &insightsstore.AIAgentSessionTelemetry{InputTokens: testPromptTokens}
+				priced := BuildAIAgentSessionUsages(cfg, tokens, 0, 0, "", log)[aiAgentUsageKeySession]
+				if priced.GetTotalTokensEstimatedCost() <= 0 {
+					t.Errorf("token session cost = %v, want a priced rate", priced.GetTotalTokensEstimatedCost())
+				}
+			})
+		}
+	})
+}
+
+// The realtime session is opened with the model its price resolves, so a
+// configured live model reaches the session instead of being ignored.
+func TestAIAgentSessionModelMatchesThePricedModel(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider insights.ProviderType
+		options  map[string]interface{}
+		want     string
+	}{
+		{name: "openai prefers the live model", provider: insights.ProviderOpenAI, options: map[string]interface{}{"live_model": "gpt-live-1.1", "realtime_model": "gpt-realtime-2.1-mini"}, want: "gpt-live-1.1"},
+		{name: "openai follows the realtime model without a live model", provider: insights.ProviderOpenAI, options: map[string]interface{}{"realtime_model": "gpt-realtime-2.1-mini"}, want: "gpt-realtime-2.1-mini"},
+		{name: "openai follows the generic model without a realtime model", provider: insights.ProviderOpenAI, options: map[string]interface{}{"model": "gpt-realtime-2.1-mini"}, want: "gpt-realtime-2.1-mini"},
+		{name: "openai keeps the built-in realtime model for a default live model", provider: insights.ProviderOpenAI, options: map[string]interface{}{"live_model": "default"}, want: "gpt-realtime-2.1-mini"},
+		{name: "google keeps the realtime model over the generic one", provider: insights.ProviderGoogle, options: map[string]interface{}{"realtime_model": "gemini-3.8-live", "model": "gemini-generic"}, want: "gemini-3.8-live"},
+		{name: "google keeps the built-in live model for a blank option", provider: insights.ProviderGoogle, options: map[string]interface{}{"realtime_model": "  "}, want: "gemini-3.8-live"},
+		// Google never runs a live model, so the generic role must not price one.
+		{name: "google ignores a live model it does not run", provider: insights.ProviderGoogle, options: map[string]interface{}{"live_model": "gpt-live-1.1", "realtime_model": "gemini-3.8-live"}, want: "gemini-3.8-live"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := newProviderServicePricingConfig(tt.provider, insights.ServiceTypeAIAgent, tt.options, nil)
+			_, service, err := cfg.GetProviderAccountForService(insights.ServiceTypeAIAgent)
+			if err != nil {
+				t.Fatalf("GetProviderAccountForService() error = %v", err)
+			}
+
+			if got := aiAgentSessionModel(service); got != tt.want {
+				t.Errorf("session model = %q, want %q", got, tt.want)
+			}
+			// The price never names a model the session does not run.
+			if priced := aiAgentRealtimeModel(cfg); priced != tt.want {
+				t.Errorf("priced model = %q, want the session model %q", priced, tt.want)
+			}
+		})
+	}
+
+	// A room-supplied provider never reaches a platform model.
+	if got := aiAgentSessionModel(nil); got != "" {
+		t.Errorf("session model of a missing service = %q, want none", got)
 	}
 }
 

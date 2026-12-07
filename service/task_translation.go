@@ -10,6 +10,7 @@ import (
 	"github.com/livekit/media-sdk"
 	"github.com/mynaparrot/plugnmeet-insights"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
+	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
 )
 
@@ -60,13 +61,44 @@ func (t *TranslationTask) RunStateless(ctx context.Context, options []byte) (int
 	opCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	// Call the provider's synchronous TranslateText method
-	result, err := provider.TranslateText(opCtx, opts.Text, opts.SourceLang, opts.TargetLangs)
+	return translateTextTaskResult(opCtx, provider, opts)
+}
+
+// translateTextTaskResult translates one text and returns the wrapper the caller
+// unwraps: the proto result plus the usage the provider reported, nil for a
+// provider that reports none.
+func translateTextTaskResult(ctx context.Context, provider insights.Provider, opts insights.TranslationTaskOptions) (*insights.TextTranslationResult, error) {
+	if reporter, ok := provider.(insights.TranslationUsageReporter); ok {
+		result, usage, err := reporter.TranslateTextWithUsage(ctx, opts.Text, opts.SourceLang, opts.TargetLangs)
+		if err != nil {
+			return nil, err
+		}
+		return &insights.TextTranslationResult{Result: result, Usage: usage}, nil
+	}
+
+	result, err := provider.TranslateText(ctx, opts.Text, opts.SourceLang, opts.TargetLangs)
 	if err != nil {
 		return nil, err
 	}
 
-	return result, nil
+	return &insights.TextTranslationResult{Result: result}, nil
+}
+
+// ChatTranslationTaskResult unwraps the result of a translation task: the proto
+// result to answer the client with, plus the usage its provider reported, nil
+// when it reported none or the task carries no wrapper.
+func ChatTranslationTaskResult(result interface{}) (*plugnmeet.InsightsTextTranslationResult, *insights.TextTranslationUsage) {
+	switch value := result.(type) {
+	case *insights.TextTranslationResult:
+		if value == nil {
+			return nil, nil
+		}
+		return value.Result, value.Usage
+	case *plugnmeet.InsightsTextTranslationResult:
+		return value, nil
+	}
+
+	return nil, nil
 }
 
 // RunAudioStream is not implemented for TranslationTask as it's a stateless service.

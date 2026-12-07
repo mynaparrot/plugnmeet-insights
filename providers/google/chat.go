@@ -74,9 +74,9 @@ func newChatStream(ctx context.Context, client *genai.Client, model string, hist
 
 		var promptTokens, completionTokens, totalTokens uint32
 		if streamUsageMetadata != nil {
-			promptTokens = uint32(streamUsageMetadata.PromptTokenCount)
-			completionTokens = uint32(streamUsageMetadata.CandidatesTokenCount)
-			totalTokens = uint32(streamUsageMetadata.TotalTokenCount)
+			promptTokens = tokenCount(streamUsageMetadata.PromptTokenCount)
+			completionTokens = completionTokenCount(streamUsageMetadata)
+			totalTokens = tokenCount(streamUsageMetadata.TotalTokenCount)
 		}
 
 		// Signal the end of the stream with final token counts
@@ -134,6 +134,9 @@ func newChatStreamWithTools(ctx context.Context, client *genai.Client, model str
 
 		for round := 0; round <= maxToolRounds; round++ {
 			var functionCalls []*genai.FunctionCall
+			// Every chunk of a round repeats the cumulative usage of that round's
+			// request, so only the last report counts, and only once.
+			var roundUsage *genai.GenerateContentResponseUsageMetadata
 
 			for chunk, err := range chat.SendMessageStream(ctx, prompt...) {
 				if err != nil {
@@ -147,9 +150,7 @@ func newChatStreamWithTools(ctx context.Context, client *genai.Client, model str
 
 				functionCalls = append(functionCalls, chunk.FunctionCalls()...)
 				if chunk.UsageMetadata != nil {
-					promptTokens += uint32(chunk.UsageMetadata.PromptTokenCount)
-					completionTokens += uint32(chunk.UsageMetadata.CandidatesTokenCount)
-					totalTokens += uint32(chunk.UsageMetadata.TotalTokenCount)
+					roundUsage = chunk.UsageMetadata
 				}
 
 				var textContent strings.Builder
@@ -174,6 +175,12 @@ func newChatStreamWithTools(ctx context.Context, client *genai.Client, model str
 				case <-ctx.Done():
 					return
 				}
+			}
+
+			if roundUsage != nil {
+				promptTokens += tokenCount(roundUsage.PromptTokenCount)
+				completionTokens += completionTokenCount(roundUsage)
+				totalTokens += tokenCount(roundUsage.TotalTokenCount)
 			}
 
 			if failed || !canUseTools || len(functionCalls) == 0 || round == maxToolRounds {
@@ -257,7 +264,7 @@ func summarize(ctx context.Context, client *genai.Client, model string, history 
 	summaryText = textBuilder.String()
 	if resp.UsageMetadata != nil {
 		promptTokens = uint32(resp.UsageMetadata.PromptTokenCount)
-		completionTokens = uint32(resp.UsageMetadata.CandidatesTokenCount)
+		completionTokens = completionTokenCount(resp.UsageMetadata)
 	}
 
 	return

@@ -16,7 +16,8 @@ import (
 )
 
 const (
-	defaultTranscribeLiveModel = "gemini-3.5-transcribe-live"
+	// DefaultTranscribeLiveModel is the Live model that transcribes when the service names none.
+	DefaultTranscribeLiveModel = "gemini-3.5-transcribe-live"
 	transcriptionEventBuffer   = 64
 )
 
@@ -40,7 +41,7 @@ func (p *GoogleProvider) CreateTranscription(ctx context.Context, roomId, userId
 		}
 	}
 
-	model := insights.ResolveOptionDefault(p.serviceOption("model", ""), defaultTranscribeLiveModel)
+	model := ResolveTranscriptionModel(p.service)
 	mode := p.serviceOption("transcribe_mode", string(genai.AudioTranscriptionConfigModeVerbatim))
 
 	conn, err := p.transcriptionDialer()(ctx, model, buildTranscriptionConfig(opts, mode))
@@ -55,6 +56,11 @@ func (p *GoogleProvider) CreateTranscription(ctx context.Context, roomId, userId
 	})
 
 	return newTranscriptionStream(ctx, conn, opts, p, logger), nil
+}
+
+// ResolveTranscriptionModel resolves the Live transcription model of a service.
+func ResolveTranscriptionModel(service *insights.ServiceConfig) string {
+	return insights.ResolveOptionDefault(serviceOptionString(service, "model", ""), DefaultTranscribeLiveModel)
 }
 
 // transcriptionDialer returns the dialer of transcription sockets; tests replace
@@ -267,8 +273,9 @@ func (s *transcriptionStream) dispatchFinal(text, lang string) {
 
 		result := s.result(text, false, lang)
 
+		var usage *insights.TextTranslationUsage
 		if len(s.opts.TransLangs) > 0 && s.provider != nil {
-			translation, err := s.provider.runTranslation(s.ctx, text, s.opts.SpokenLang, s.opts.TransLangs)
+			translation, translationUsage, err := s.provider.runTranslation(s.ctx, text, s.opts.SpokenLang, s.opts.TransLangs)
 			switch {
 			case err != nil:
 				if s.ctx.Err() == nil {
@@ -276,10 +283,11 @@ func (s *transcriptionStream) dispatchFinal(text, lang string) {
 				}
 			case translation != nil:
 				result.Translations = translation.Translations
+				usage = translationUsage
 			}
 		}
 
-		s.emit(&insights.TranscriptionEvent{Type: insights.EventTypeFinalResult, Result: result})
+		s.emit(&insights.TranscriptionEvent{Type: insights.EventTypeFinalResult, Result: result, Usage: usage})
 	}()
 }
 

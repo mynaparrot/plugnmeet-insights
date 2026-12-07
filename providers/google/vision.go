@@ -55,7 +55,7 @@ func tokenUsage(resp *genai.GenerateContentResponse) (promptTokens, completionTo
 	if resp == nil || resp.UsageMetadata == nil {
 		return 0, 0
 	}
-	return tokenCount(resp.UsageMetadata.PromptTokenCount), tokenCount(resp.UsageMetadata.CandidatesTokenCount)
+	return tokenCount(resp.UsageMetadata.PromptTokenCount), completionTokenCount(resp.UsageMetadata)
 }
 
 // resolveVisionModel reads the image model of the service: the dedicated vision

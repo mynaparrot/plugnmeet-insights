@@ -53,7 +53,7 @@ func newDigestTestProvider(t *testing.T, serviceOptions map[string]interface{}, 
 		encoded, _ := json.Marshal(answer)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":` + string(encoded) +
-			`}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}`))
+			`}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"thoughtsTokenCount":3,"totalTokenCount":6}}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -81,8 +81,9 @@ func TestDigestTextSendsTheDocumentAsJSON(t *testing.T) {
 	if answer != `{"summary":"Fractions."}` {
 		t.Errorf("answer = %q, want the trimmed model content", answer)
 	}
-	if promptTokens != 1 || completionTokens != 2 {
-		t.Errorf("tokens = (%d, %d), want the reported (1, 2)", promptTokens, completionTokens)
+	// The thinking tokens are billed as output, so the completion carries them.
+	if promptTokens != 1 || completionTokens != 5 {
+		t.Errorf("tokens = (%d, %d), want the reported (1, 5)", promptTokens, completionTokens)
 	}
 
 	if len(requests) != 1 {
@@ -131,7 +132,7 @@ func TestDigestTextRejectsAnEmptyTextAndEmptyAnswer(t *testing.T) {
 	if err == nil {
 		t.Fatal("an empty answer must be an error")
 	}
-	if promptTokens != 1 || completionTokens != 2 {
-		t.Errorf("tokens = (%d, %d), want the reported (1, 2) even on error", promptTokens, completionTokens)
+	if promptTokens != 1 || completionTokens != 5 {
+		t.Errorf("tokens = (%d, %d), want the reported (1, 5) even on error", promptTokens, completionTokens)
 	}
 }

@@ -209,8 +209,9 @@ func TestRealtimeHandshakeUsesResolvedAuthHeader(t *testing.T) {
 // an unset, blank or "default" model falls back to the built-in one.
 
 // newTranslateTestProvider points a provider at a stub answering with a
-// translation and reporting the model the request named.
-func newTranslateTestProvider(t *testing.T, serviceOptions map[string]interface{}, requests *[]string) *OpenAIProvider {
+// translation, reporting the model the request named and, unless usage is
+// empty, the usage block given as raw JSON.
+func newTranslateTestProvider(t *testing.T, serviceOptions map[string]interface{}, requests *[]string, usage string) *OpenAIProvider {
 	t.Helper()
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -229,10 +230,14 @@ func newTranslateTestProvider(t *testing.T, serviceOptions map[string]interface{
 		}
 		*requests = append(*requests, body.Model)
 
+		answer := `{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,` +
+			`"finish_reason":"stop","message":{"role":"assistant","content":` + quoteJSON(`{"es":"hola"}`) + `}}]`
+		if usage != "" {
+			answer += `,"usage":` + usage
+		}
+
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"c1","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,` +
-			`"finish_reason":"stop","message":{"role":"assistant","content":` + quoteJSON(`{"es":"hola"}`) +
-			`}}],"usage":{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}}`))
+		_, _ = w.Write([]byte(answer + `}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -258,12 +263,15 @@ func TestTranslateTextModelSelection(t *testing.T) {
 		{name: "the default keyword uses the built-in model", options: map[string]interface{}{"model": "default"}, wantModel: string(sdk.ChatModelGPT5_4Mini)},
 		{name: "a mixed case default keyword uses the built-in model", options: map[string]interface{}{"model": " DEFAULT "}, wantModel: string(sdk.ChatModelGPT5_4Mini)},
 		{name: "keeps an explicit model and trims it", options: map[string]interface{}{"model": " gpt-5.4 "}, wantModel: "gpt-5.4"},
+		{name: "prefers the translate role key", options: map[string]interface{}{"translate_model": "gpt-5.4-mini", "model": "gpt-5.4"}, wantModel: "gpt-5.4-mini"},
+		{name: "falls back on the service model when the role key is the default", options: map[string]interface{}{"translate_model": "default", "model": "gpt-5.4"}, wantModel: "gpt-5.4"},
+		{name: "a default role key keeps the built-in model", options: map[string]interface{}{"translate_model": "DEFAULT"}, wantModel: string(sdk.ChatModelGPT5_4Mini)},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var requests []string
-			provider := newTranslateTestProvider(t, tt.options, &requests)
+			provider := newTranslateTestProvider(t, tt.options, &requests, translateTestUsage)
 
 			result, err := provider.TranslateText(context.Background(), "a part of a whole", "en", []string{"es"})
 			if err != nil {
@@ -278,6 +286,65 @@ func TestTranslateTextModelSelection(t *testing.T) {
 		})
 	}
 }
+
+// The usage of one translation request: the cached input is a subset of the
+// prompt, and the reasoning tokens are already part of the completion count.
+func TestTranslateTextWithUsageReportsTheUsage(t *testing.T) {
+	tests := []struct {
+		name  string
+		usage string
+		want  *insights.TextTranslationUsage
+	}{
+		{
+			name: "reads the input, the cached subset and the output",
+			usage: `{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,` +
+				`"prompt_tokens_details":{"cached_tokens":40},"completion_tokens_details":{"reasoning_tokens":7}}`,
+			want: &insights.TextTranslationUsage{
+				Model:             "gpt-5.4-mini",
+				InputTokens:       120,
+				CachedInputTokens: 40,
+				OutputTokens:      30,
+			},
+		},
+		{
+			name:  "an endpoint without a usage report reports none",
+			usage: "",
+			want:  nil,
+		},
+		{
+			name:  "a zero usage reports none",
+			usage: `{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}`,
+			want:  nil,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var requests []string
+			provider := newTranslateTestProvider(t, map[string]interface{}{"translate_model": "gpt-5.4-mini"}, &requests, tt.usage)
+
+			result, usage, err := provider.TranslateTextWithUsage(context.Background(), "good morning", "en", []string{"es"})
+			if err != nil {
+				t.Fatalf("TranslateTextWithUsage() error = %v", err)
+			}
+			if result.Translations["es"] != "hola" {
+				t.Errorf("translations = %v, want the stub answer", result.Translations)
+			}
+			if tt.want == nil {
+				if usage != nil {
+					t.Fatalf("usage = %+v, want none", usage)
+				}
+				return
+			}
+			if usage == nil || *usage != *tt.want {
+				t.Fatalf("usage = %+v, want %+v", usage, tt.want)
+			}
+		})
+	}
+}
+
+// translateTestUsage is a usage block of a translation answer.
+const translateTestUsage = `{"prompt_tokens":1,"completion_tokens":2,"total_tokens":3}`
 
 // newTranscribeFileTestProvider points a provider at a stub answering with a
 // transcript and reporting the model the upload named.

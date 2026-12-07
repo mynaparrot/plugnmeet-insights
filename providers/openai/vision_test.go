@@ -187,13 +187,13 @@ func TestResolveSpeechEvalModel(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{"defaults without a service", nil, string(defaultSpeechEvalModel), false},
-		{"defaults without options", &insights.ServiceConfig{}, string(defaultSpeechEvalModel), false},
+		{"defaults without a service", nil, string(DefaultSpeechEvalModel), false},
+		{"defaults without options", &insights.ServiceConfig{}, string(DefaultSpeechEvalModel), false},
 		{"uses the speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "custom-audio", "summarize_model": "custom-summarize"}}, "custom-audio", false},
-		{"ignores a blank speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "  "}}, string(defaultSpeechEvalModel), false},
+		{"ignores a blank speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "  "}}, string(DefaultSpeechEvalModel), false},
 		{"none disables speech evaluation", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "none"}}, "", true},
-		{"the default keyword uses the built-in model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "default"}}, string(defaultSpeechEvalModel), false},
-		{"a mixed case default keyword uses the built-in model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": " DEFAULT "}}, string(defaultSpeechEvalModel), false},
+		{"the default keyword uses the built-in model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "default"}}, string(DefaultSpeechEvalModel), false},
+		{"a mixed case default keyword uses the built-in model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": " DEFAULT "}}, string(DefaultSpeechEvalModel), false},
 		{"a mixed case none stays disabled", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": " NoNe "}}, "", true},
 		{"trims an explicit speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": " custom-audio "}}, "custom-audio", false},
 	}

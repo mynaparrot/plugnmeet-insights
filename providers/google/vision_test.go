@@ -54,7 +54,7 @@ func newVisionTestProvider(t *testing.T, serviceOptions map[string]interface{}, 
 		encoded, _ := json.Marshal(answer)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":` + string(encoded) +
-			`}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"totalTokenCount":3}}`))
+			`}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1,"candidatesTokenCount":2,"thoughtsTokenCount":3,"totalTokenCount":6}}`))
 	}))
 	t.Cleanup(server.Close)
 
@@ -83,8 +83,9 @@ func TestTranscribeImageSendsTheImageAndReadsTheAnswer(t *testing.T) {
 	if text != "Fractions\n1/2 of a pie" {
 		t.Errorf("text = %q, want the model answer", text)
 	}
-	if promptTokens != 1 || completionTokens != 2 {
-		t.Errorf("tokens = (%d, %d), want the reported (1, 2)", promptTokens, completionTokens)
+	// The thinking tokens are billed as output, so the completion carries them.
+	if promptTokens != 1 || completionTokens != 5 {
+		t.Errorf("tokens = (%d, %d), want the reported (1, 5)", promptTokens, completionTokens)
 	}
 
 	if len(requests) != 1 || len(requests[0].Contents) != 1 {
@@ -129,8 +130,8 @@ func TestTranscribeImageKeepsTokensWithoutText(t *testing.T) {
 	if err == nil {
 		t.Fatal("an empty answer must be an error")
 	}
-	if promptTokens != 1 || completionTokens != 2 {
-		t.Errorf("tokens = (%d, %d), want the reported (1, 2) even on error", promptTokens, completionTokens)
+	if promptTokens != 1 || completionTokens != 5 {
+		t.Errorf("tokens = (%d, %d), want the reported (1, 5) even on error", promptTokens, completionTokens)
 	}
 }
 
@@ -143,6 +144,28 @@ func TestTranscribeImageRejectsAnEmptyImage(t *testing.T) {
 	}
 	if len(requests) != 0 {
 		t.Errorf("requests = %d, want none", len(requests))
+	}
+}
+
+// tokenUsage feeds both the image reading and the knowledge digest, so both
+// report the thinking tokens as completion.
+func TestTokenUsageCountsThinkingTokensAsOutput(t *testing.T) {
+	resp := &genai.GenerateContentResponse{UsageMetadata: &genai.GenerateContentResponseUsageMetadata{
+		PromptTokenCount:     11,
+		CandidatesTokenCount: 4,
+		ThoughtsTokenCount:   6,
+		TotalTokenCount:      21,
+	}}
+
+	promptTokens, completionTokens := tokenUsage(resp)
+	if promptTokens != 11 || completionTokens != 10 {
+		t.Errorf("tokenUsage() = (%d, %d), want (11, 10)", promptTokens, completionTokens)
+	}
+	if promptTokens, completionTokens := tokenUsage(nil); promptTokens != 0 || completionTokens != 0 {
+		t.Errorf("tokenUsage(nil) = (%d, %d), want no usage", promptTokens, completionTokens)
+	}
+	if _, completionTokens := tokenUsage(&genai.GenerateContentResponse{}); completionTokens != 0 {
+		t.Errorf("tokenUsage() without usage metadata = %d, want no usage", completionTokens)
 	}
 }
 
@@ -187,10 +210,10 @@ func TestResolveSpeechEvalModel(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{"defaults without a service", nil, defaultSpeechEvalModel, false},
-		{"defaults without options", &insights.ServiceConfig{}, defaultSpeechEvalModel, false},
+		{"defaults without a service", nil, DefaultSpeechEvalModel, false},
+		{"defaults without options", &insights.ServiceConfig{}, DefaultSpeechEvalModel, false},
 		{"uses the speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "custom-audio", "summarize_model": "custom-summarize"}}, "custom-audio", false},
-		{"ignores a blank speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "  "}}, defaultSpeechEvalModel, false},
+		{"ignores a blank speech eval model", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "  "}}, DefaultSpeechEvalModel, false},
 		{"none disables speech evaluation", &insights.ServiceConfig{Options: map[string]interface{}{"speech_eval_model": "None"}}, "", true},
 	}
 
@@ -261,7 +284,7 @@ func TestModelOptionResolution(t *testing.T) {
 			name:       "unset uses the built-in models",
 			wantVision: defaultVisionModel,
 			wantDigest: defaultVisionModel,
-			wantSpeech: defaultSpeechEvalModel,
+			wantSpeech: DefaultSpeechEvalModel,
 		},
 		{
 			name: "the default keyword uses the built-in models",
@@ -272,7 +295,7 @@ func TestModelOptionResolution(t *testing.T) {
 			},
 			wantVision: defaultVisionModel,
 			wantDigest: defaultVisionModel,
-			wantSpeech: defaultSpeechEvalModel,
+			wantSpeech: DefaultSpeechEvalModel,
 		},
 		{
 			name: "a mixed case default keyword uses the built-in models",
@@ -283,7 +306,7 @@ func TestModelOptionResolution(t *testing.T) {
 			},
 			wantVision: defaultVisionModel,
 			wantDigest: defaultVisionModel,
-			wantSpeech: defaultSpeechEvalModel,
+			wantSpeech: DefaultSpeechEvalModel,
 		},
 		{
 			name: "explicit models are kept and trimmed",
@@ -304,7 +327,7 @@ func TestModelOptionResolution(t *testing.T) {
 			},
 			wantVision: "gemini-3.7-flash",
 			wantDigest: "gemini-3.7-flash",
-			wantSpeech: defaultSpeechEvalModel,
+			wantSpeech: DefaultSpeechEvalModel,
 		},
 	}
 

@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	defaultTTSModel = "gemini-3.8-flash-tts"
+	// DefaultTTSModel is the speech-synthesis model used when the service names none.
+	DefaultTTSModel = "gemini-3.8-flash-tts"
 	defaultTTSVoice = "Kore"
 	// defaultTTSSampleRate matches the publisher the synthesis task creates for
 	// providers other than OpenAI when tts_sample_rate is not configured.
@@ -53,10 +54,15 @@ func synthesizeText(ctx context.Context, client *genai.Client, service *insights
 	return io.NopCloser(bytes.NewReader(pcm)), nil
 }
 
+// ResolveTTSModel resolves the speech-synthesis model of a service.
+func ResolveTTSModel(service *insights.ServiceConfig) string {
+	return insights.ResolveOptionDefault(serviceOptionString(service, "model", DefaultTTSModel), DefaultTTSModel)
+}
+
 // resolveTTSSettings resolves the model, the voice and the sample rate. An
 // explicitly requested voice wins over the service default.
 func resolveTTSSettings(service *insights.ServiceConfig, opts *insights.SynthesisTaskOptions) (model, voice string, sampleRate int) {
-	model = insights.ResolveOptionDefault(serviceOptionString(service, "model", defaultTTSModel), defaultTTSModel)
+	model = ResolveTTSModel(service)
 
 	voice = strings.TrimSpace(opts.Voice)
 	if voice == "" {

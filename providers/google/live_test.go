@@ -64,10 +64,10 @@ func TestCreateRealtimeSessionSendsTheModel(t *testing.T) {
 		model    string
 		wantName string
 	}{
-		{name: "unset uses the built-in model", wantName: defaultLiveModel},
-		{name: "falls back on a blank model", model: "   ", wantName: defaultLiveModel},
-		{name: "falls back on the default keyword", model: "default", wantName: defaultLiveModel},
-		{name: "falls back on a mixed case default keyword", model: " DeFaUlT ", wantName: defaultLiveModel},
+		{name: "unset uses the built-in model", wantName: DefaultLiveModel},
+		{name: "falls back on a blank model", model: "   ", wantName: DefaultLiveModel},
+		{name: "falls back on the default keyword", model: "default", wantName: DefaultLiveModel},
+		{name: "falls back on a mixed case default keyword", model: " DeFaUlT ", wantName: DefaultLiveModel},
 		{name: "keeps an explicit model and trims it", model: " gemini-custom-live ", wantName: "gemini-custom-live"},
 	}
 

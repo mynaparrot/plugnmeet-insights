@@ -20,7 +20,8 @@ const (
 	defaultLiveKitInputSampleRate = 16000
 	defaultRealtimeSampleRate     = 24000
 
-	defaultRealtimeTranscriptionModel = "gpt-realtime-whisper"
+	// DefaultRealtimeTranscriptionModel is the Live transcription model used when the service names none.
+	DefaultRealtimeTranscriptionModel = "gpt-realtime-whisper"
 
 	defaultTranscriptionCommitCheckIntervalMs = 100
 	defaultTranscriptionMinCommitMs           = 1500
@@ -94,11 +95,18 @@ func (c *realtimeClient) CreateTranscription(mainCtx context.Context, roomId, us
 	return stream, nil
 }
 
+// ResolveRealtimeTranscriptionModel resolves the model that transcribes the
+// participant's speech.
+func ResolveRealtimeTranscriptionModel(service *insights.ServiceConfig) string {
+	if service == nil {
+		return DefaultRealtimeTranscriptionModel
+	}
+
+	return insights.ResolveOptionDefault(service.GetOptionsString("realtime_transcription_model", DefaultRealtimeTranscriptionModel), DefaultRealtimeTranscriptionModel)
+}
+
 func (c *realtimeClient) createTranscriptionSession(wsURL string, stream *openaiRealtimeStream, opts *insights.TranscriptionOptions) error {
-	transcriptionModel := insights.ResolveOptionDefault(
-		c.service.GetOptionsString("realtime_transcription_model", defaultRealtimeTranscriptionModel),
-		defaultRealtimeTranscriptionModel,
-	)
+	transcriptionModel := ResolveRealtimeTranscriptionModel(c.service)
 
 	turnDetectionMode := getTranscriptionTurnDetectionMode(c.service)
 	manualCommit := shouldUseManualTranscriptionCommit(turnDetectionMode)

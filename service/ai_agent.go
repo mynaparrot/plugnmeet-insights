@@ -639,7 +639,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	boundary.MCPToolsAvailable = registry.HasExternalTools()
 	opts.SystemInstruction = BuildLockedSystemInstruction(boundary)
 
-	model := args.ServiceConfig.GetOptionsString("realtime_model", args.ServiceConfig.GetOptionsString("model", ""))
+	model := aiAgentSessionModel(args.ServiceConfig)
 	newSession := func(ctx context.Context) (insights.RealtimeSession, error) {
 		return provider.CreateRealtimeSession(ctx, model, opts)
 	}

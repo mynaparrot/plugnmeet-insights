@@ -533,8 +533,9 @@ func (s *openaiRealtimeStream) dispatchFinalTranscriptionAsync(finalText string)
 			Translations:                make(map[string]string),
 		}
 
+		var translationUsage *insights.TextTranslationUsage
 		if len(s.opts.TransLangs) > 0 && s.llmProvider != nil {
-			translationResult, err := s.llmProvider.TranslateText(
+			translationResult, usage, err := s.llmProvider.TranslateTextWithUsage(
 				s.ctx,
 				finalText,
 				s.opts.SpokenLang,
@@ -546,12 +547,15 @@ func (s *openaiRealtimeStream) dispatchFinalTranscriptionAsync(finalText string)
 				}
 			} else if translationResult != nil {
 				result.Translations = translationResult.Translations
+				// The task books the translation of the final transcript from the event.
+				translationUsage = usage
 			}
 		}
 
 		s.safeSend(&insights.TranscriptionEvent{
 			Type:   insights.EventTypeFinalResult,
 			Result: result,
+			Usage:  translationUsage,
 		})
 	}()
 }

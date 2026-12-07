@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	// defaultSpeechEvalModel is the audio-input chat default of the examiner, kept
+	// DefaultSpeechEvalModel is the audio-input chat default of the examiner, kept
 	// apart from the realtime and summarize models of the service.
-	defaultSpeechEvalModel = sdk.ChatModel("gpt-audio-1.5")
+	DefaultSpeechEvalModel = sdk.ChatModel("gpt-audio-1.5")
 	speechEvalAudioFormat  = "wav"
 )
 
@@ -82,7 +82,7 @@ func resolveSpeechEvalModel(service *insights.ServiceConfig) (sdk.ChatModel, err
 		}
 	}
 
-	return defaultSpeechEvalModel, nil
+	return DefaultSpeechEvalModel, nil
 }
 
 // speechEvalUsage reads the reported usage, keeping the audio and cache split so

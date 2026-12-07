@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	// defaultLiveModel is used when the caller does not name a model.
-	defaultLiveModel = "gemini-3.8-live"
+	// DefaultLiveModel is used when the caller does not name a model.
+	DefaultLiveModel = "gemini-3.8-live"
 	// liveAudioMIMEType is Gemini's native realtime input format: 16 kHz PCM16 mono.
 	liveAudioMIMEType = "audio/pcm;rate=16000"
 	liveEventBuffer   = 256
@@ -39,7 +39,7 @@ func (p *GoogleProvider) CreateRealtimeSession(ctx context.Context, model string
 	if opts == nil {
 		opts = &insights.RealtimeSessionOptions{}
 	}
-	model = insights.ResolveOptionDefault(model, defaultLiveModel)
+	model = insights.ResolveOptionDefault(model, DefaultLiveModel)
 
 	conn, err := p.client.Live.Connect(ctx, model, buildLiveConnectConfig(opts))
 	if err != nil {
@@ -52,6 +52,16 @@ func (p *GoogleProvider) CreateRealtimeSession(ctx context.Context, model string
 	go s.supervise(ctx, opts.MaxSessionDuration)
 
 	return s, nil
+}
+
+// ResolveLiveModel resolves the Live model of a service: the realtime option the
+// agent passes, else its generic model, else the built-in Live model.
+func ResolveLiveModel(service *insights.ServiceConfig) string {
+	if service == nil {
+		return DefaultLiveModel
+	}
+	configured := service.GetOptionsString("realtime_model", service.GetOptionsString("model", ""))
+	return insights.ResolveOptionDefault(configured, DefaultLiveModel)
 }
 
 // buildLiveConnectConfig maps provider-agnostic options onto the Live setup.
@@ -504,6 +514,16 @@ func tokenCount(v int32) uint32 {
 		return 0
 	}
 	return uint32(v)
+}
+
+// completionTokenCount counts the billed output tokens of a GenerateContent
+// response: Gemini bills the thinking tokens as output, so they belong to the
+// completion.
+func completionTokenCount(um *genai.GenerateContentResponseUsageMetadata) uint32 {
+	if um == nil {
+		return 0
+	}
+	return tokenCount(um.CandidatesTokenCount) + tokenCount(um.ThoughtsTokenCount)
 }
 
 var _ insights.RealtimeSession = (*liveSession)(nil)

@@ -71,6 +71,8 @@ type TranscriptionEvent struct {
 	Type   EventType                              `json:"type"`
 	Error  string                                 `json:"error,omitempty"`
 	Result *plugnmeet.InsightsTranscriptionResult `json:"result,omitempty"`
+	// Usage is the token usage of the translation of a final result. It is internal bookkeeping: it is never sent to a client.
+	Usage *TextTranslationUsage `json:"-"`
 }
 
 // ErrTranscriptionUnrecoverable signals that the task gave up; the caller must
@@ -168,6 +170,35 @@ type TranslationTaskOptions struct {
 	Text        string   `json:"text"`
 	SourceLang  string   `json:"source_lang"`
 	TargetLangs []string `json:"target_langs"`
+}
+
+// TextTranslationUsage is the usage of one translation request, reported by the providers that bill tokens instead of characters.
+type TextTranslationUsage struct {
+	// Model is the model the request ran on, which prices the usage.
+	Model             string
+	InputTokens       uint32
+	CachedInputTokens uint32
+	// OutputTokens counts every generated token, the thinking tokens included.
+	OutputTokens uint32
+}
+
+// Total reports the tokens the request spent altogether.
+func (u TextTranslationUsage) Total() uint64 {
+	return uint64(u.InputTokens) + uint64(u.OutputTokens)
+}
+
+// TranslationUsageReporter is implemented by the providers that can report the usage of a translation request.
+// Providers that cannot must not implement it; the caller then keeps the character-based accounting.
+type TranslationUsageReporter interface {
+	// TranslateTextWithUsage translates text and reports the usage of the request, nil when it made none.
+	TranslateTextWithUsage(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, *TextTranslationUsage, error)
+}
+
+// TextTranslationResult is what a translation task returns: the proto result plus the usage its provider reported,
+// nil for a provider without a usage report.
+type TextTranslationResult struct {
+	Result *plugnmeet.InsightsTextTranslationResult
+	Usage  *TextTranslationUsage
 }
 
 // SynthesisTaskOptions defines the structure for options passed to the speech synthesis service.

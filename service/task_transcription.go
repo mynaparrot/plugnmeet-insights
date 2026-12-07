@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 
 	"github.com/livekit/media-sdk"
@@ -125,6 +126,34 @@ func (t *TranscriptionTask) handleTranscriptionEvent(event *insights.Transcripti
 					log.WithError(err).Errorln("error adding transcription chunk")
 				}
 			}
+			// The usage belongs to the event, so it is booked once, here.
+			if event.Usage != nil {
+				t.bookInlineTranslationUsage(roomId, event.Usage, log)
+			}
+		}
+	}
+}
+
+// bookInlineTranslationUsage books the token usage of the inline translation of one final transcript:
+// its usage record and its live cost, next to the seconds the transcription booked.
+// A token-billed translation is never charged per character, so no character cost is added.
+func (t *TranscriptionTask) bookInlineTranslationUsage(roomId string, usage *insights.TextTranslationUsage, log *logrus.Entry) {
+	promptCost, completionCost := textTranslationCost(t.appConf.Insights, insights.ServiceTypeTranscription, usage, log)
+	promptCost, completionCost = roundCost(promptCost), roundCost(completionCost)
+
+	if err := t.store.AddTranscriptionTranslationTokenUsage(context.Background(), roomId, insightsstore.TranscriptionTranslationTokenUsage{
+		InputTokens:       int64(usage.InputTokens),
+		CachedInputTokens: int64(usage.CachedInputTokens),
+		OutputTokens:      int64(usage.OutputTokens),
+		PromptCost:        promptCost,
+		CompletionCost:    completionCost,
+	}); err != nil {
+		log.WithError(err).Errorln("failed to update the transcription translation token usage")
+	}
+
+	if total := promptCost + completionCost; total > 0 {
+		if err := t.store.IncrInsightsLiveCost(context.Background(), roomId, insightsstore.LiveCostFieldTranscription, total); err != nil {
+			log.WithError(err).Errorln("failed to update live transcription cost")
 		}
 	}
 }
@@ -135,7 +164,8 @@ func (t *TranscriptionTask) addLiveTranscriptionCost(roomId string, seconds int6
 	if seconds <= 0 {
 		return
 	}
-	pricing, err := t.appConf.Insights.GetServiceModelPricing(insights.ServiceTypeTranscription, "default")
+	modelName := EffectiveModel(t.appConf.Insights, insights.ServiceTypeTranscription, transcriptionModelKey)
+	pricing, err := t.appConf.Insights.GetServiceModelPricing(insights.ServiceTypeTranscription, transcriptionModelKey, modelName)
 	if err != nil || pricing.PricePerHour <= 0 {
 		return
 	}

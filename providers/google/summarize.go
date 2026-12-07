@@ -205,7 +205,7 @@ func (p *GoogleProvider) applySummaryResponse(res *insights.BatchJobResponse, re
 	}
 	if resp.UsageMetadata != nil {
 		res.PromptTokens = uint32(resp.UsageMetadata.PromptTokenCount)
-		res.CompletionTokens = uint32(resp.UsageMetadata.CandidatesTokenCount)
+		res.CompletionTokens = completionTokenCount(resp.UsageMetadata)
 		res.TotalTokens = uint32(resp.UsageMetadata.TotalTokenCount)
 	}
 	if len(resp.Candidates) == 0 {

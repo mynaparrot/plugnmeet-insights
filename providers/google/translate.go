@@ -12,13 +12,19 @@ import (
 )
 
 const (
-	// defaultTranslateModel is the cheapest text model that still translates well.
-	defaultTranslateModel = "gemini-3.1-flash-lite"
+	// DefaultTranslateModel is the cheapest text model that still translates well.
+	DefaultTranslateModel = "gemini-3.1-flash-lite"
 	translateSystemPrompt = "You are a helpful translation assistant that only responds with valid JSON."
 )
 
 // translateText translates text into every requested language with one call.
 func translateText(ctx context.Context, client *genai.Client, service *insights.ServiceConfig, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, error) {
+	result, _, err := translateTextWithUsage(ctx, client, service, text, sourceLang, targetLangs)
+	return result, err
+}
+
+// translateTextWithUsage translates text into every requested language with one call and reports the tokens it spent.
+func translateTextWithUsage(ctx context.Context, client *genai.Client, service *insights.ServiceConfig, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, *insights.TextTranslationUsage, error) {
 	text = strings.TrimSpace(text)
 	sourceLang = strings.TrimSpace(sourceLang)
 	targets := cleanTargetLangs(targetLangs)
@@ -28,13 +34,15 @@ func translateText(ctx context.Context, client *genai.Client, service *insights.
 		SourceLang:   sourceLang,
 		Translations: make(map[string]string),
 	}
-	// Nothing to translate: skip the request, which keeps the caller cheap.
+	// Nothing to translate: skip the request, which keeps the caller cheap and
+	// leaves the request unbilled.
 	if text == "" || len(targets) == 0 {
-		return result, nil
+		return result, nil, nil
 	}
 
+	model := ResolveTranslateModel(service)
 	response, err := client.Models.GenerateContent(ctx,
-		resolveTranslateModel(service),
+		model,
 		[]*genai.Content{genai.NewContentFromText(buildTranslatePrompt(text, sourceLang, targets), genai.RoleUser)},
 		&genai.GenerateContentConfig{
 			SystemInstruction: &genai.Content{Parts: []*genai.Part{genai.NewPartFromText(translateSystemPrompt)}},
@@ -42,34 +50,50 @@ func translateText(ctx context.Context, client *genai.Client, service *insights.
 		},
 	)
 	if err != nil {
-		return nil, fmt.Errorf("failed to execute translation request: %w", err)
+		return nil, nil, fmt.Errorf("failed to execute translation request: %w", err)
 	}
 
 	raw := responseText(response)
 	if raw == "" {
-		return nil, fmt.Errorf("empty translation content in response")
+		return nil, nil, fmt.Errorf("empty translation content in response")
 	}
 
 	translations, err := parseTranslations(raw, targets)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	result.Translations = translations
 
-	return result, nil
+	return result, translationUsage(model, response), nil
 }
 
-// resolveTranslateModel picks the text model. The transcription and TTS models
+// translationUsage reads the usage of one translation request. Gemini bills the
+// thinking tokens as output, so they are part of the completion count.
+func translationUsage(model string, response *genai.GenerateContentResponse) *insights.TextTranslationUsage {
+	if response == nil || response.UsageMetadata == nil {
+		return nil
+	}
+	um := response.UsageMetadata
+
+	return &insights.TextTranslationUsage{
+		Model:             model,
+		InputTokens:       tokenCount(um.PromptTokenCount),
+		CachedInputTokens: tokenCount(um.CachedContentTokenCount),
+		OutputTokens:      completionTokenCount(um),
+	}
+}
+
+// ResolveTranslateModel picks the text model. The transcription and TTS models
 // cannot answer a GenerateContent call, so a service that names one falls back
 // to the default translation model.
-func resolveTranslateModel(service *insights.ServiceConfig) string {
+func ResolveTranslateModel(service *insights.ServiceConfig) string {
 	if model := insights.ResolveOptionDefault(serviceOptionString(service, "translate_model", ""), ""); model != "" {
 		return model
 	}
 	if model := insights.ResolveOptionDefault(serviceOptionString(service, "model", ""), ""); model != "" && !isSpeechOnlyModel(model) {
 		return model
 	}
-	return defaultTranslateModel
+	return DefaultTranslateModel
 }
 
 // isSpeechOnlyModel reports whether a model name belongs to a speech model.

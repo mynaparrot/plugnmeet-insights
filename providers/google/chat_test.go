@@ -3,6 +3,7 @@ package google
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -138,6 +139,168 @@ func readChatText(t *testing.T, stream <-chan *plugnmeet.InsightsAITextChatStrea
 		case <-deadline:
 			t.Fatal("timed out waiting for the chat stream")
 		}
+	}
+}
+
+// Every chunk of a round repeats the cumulative usage of that round, so a tool
+// turn must book the last report of each round exactly once. The stub answers the
+// first round with a function call and the second one with the final text.
+func TestChatWithToolsCountsEachRoundUsageOnce(t *testing.T) {
+	var requests int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		body, _ := io.ReadAll(r.Body)
+		w.Header().Set("Content-Type", "text/event-stream")
+
+		if requests == 1 {
+			_, _ = w.Write([]byte("data: " + `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"lookup","args":{"topic":"fractions"}}}]}}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":12}}` + "\r\n\r\n"))
+			_, _ = w.Write([]byte("data: " + `{"candidates":[],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":5,"totalTokenCount":15}}` + "\r\n\r\n"))
+			return
+		}
+		if !strings.Contains(string(body), "functionResponse") {
+			t.Errorf("the second round carries no function response: %s", body)
+		}
+		_, _ = w.Write([]byte("data: " + `{"candidates":[{"content":{"role":"model","parts":[{"text":"a part of a whole"}]}}],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":3,"totalTokenCount":23}}` + "\r\n\r\n"))
+		_, _ = w.Write([]byte("data: " + `{"candidates":[],"usageMetadata":{"promptTokenCount":20,"candidatesTokenCount":3,"totalTokenCount":23}}` + "\r\n\r\n"))
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := NewProvider(context.Background(),
+		&insights.ProviderAccount{
+			Credentials: insights.CredentialsConfig{APIKey: "test-key"},
+			Options:     map[string]interface{}{"endpoint": server.URL},
+		},
+		&insights.ServiceConfig{},
+		logrus.New().WithField("test", "google-chat"))
+	if err != nil {
+		t.Fatalf("NewProvider() error = %v", err)
+	}
+
+	tools := &insights.AITextChatToolRunner{
+		Tools: []*insights.MCPToolSpec{{
+			Name:        "lookup",
+			Description: "look something up",
+			InputSchema: map[string]any{"type": "object"},
+		}},
+		Execute: func(_ context.Context, _, _ string, _ string) (string, bool) {
+			return `{"result":"3/4"}`, false
+		},
+	}
+	history := []*plugnmeet.InsightsAITextChatContent{{
+		Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER,
+		Text: "what is a fraction?",
+	}}
+
+	stream, err := provider.(*GoogleProvider).AITextChatStreamWithTools(context.Background(), "", history, tools)
+	if err != nil {
+		t.Fatalf("AITextChatStreamWithTools() error = %v", err)
+	}
+
+	var text strings.Builder
+	var last *plugnmeet.InsightsAITextChatStreamResult
+	for result := range stream {
+		text.WriteString(result.GetText())
+		if result.GetIsLastChunk() {
+			last = result
+		}
+	}
+	if got := text.String(); got != "a part of a whole" {
+		t.Errorf("stream text = %q, want the model answer", got)
+	}
+	if last == nil {
+		t.Fatal("the stream carries no last chunk")
+	}
+
+	// The last report of both rounds, added once each: 10+20 prompt, 5+3 completion.
+	if last.GetPromptTokens() != 30 || last.GetCompletionTokens() != 8 || last.GetTotalTokens() != 38 {
+		t.Errorf("tokens = (%d, %d, %d), want (30, 8, 38)", last.GetPromptTokens(), last.GetCompletionTokens(), last.GetTotalTokens())
+	}
+	if requests != 2 {
+		t.Errorf("rounds = %d, want 2", requests)
+	}
+}
+
+// Gemini bills the thinking tokens as output, so a chat turn must report them as
+// completion tokens beside the candidates, in both chat streams.
+func TestChatStreamsCountThinkingTokensAsOutput(t *testing.T) {
+	const usage = `"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":4,"thoughtsTokenCount":6,"totalTokenCount":20}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: " + `{"candidates":[{"content":{"role":"model","parts":[{"text":"a part of a whole"}]}}],` + usage + `}` + "\r\n\r\n"))
+	}))
+	t.Cleanup(server.Close)
+
+	history := []*plugnmeet.InsightsAITextChatContent{{
+		Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER,
+		Text: "what is a fraction?",
+	}}
+
+	streams := map[string]func(*GoogleProvider) (<-chan *plugnmeet.InsightsAITextChatStreamResult, error){
+		"chat": func(p *GoogleProvider) (<-chan *plugnmeet.InsightsAITextChatStreamResult, error) {
+			return p.AITextChatStream(context.Background(), "", history)
+		},
+		"chat with tools": func(p *GoogleProvider) (<-chan *plugnmeet.InsightsAITextChatStreamResult, error) {
+			return p.AITextChatStreamWithTools(context.Background(), "", history, nil)
+		},
+	}
+
+	for name, open := range streams {
+		t.Run(name, func(t *testing.T) {
+			provider, err := NewProvider(context.Background(), testProviderAccount("test-key", map[string]interface{}{"endpoint": server.URL}),
+				&insights.ServiceConfig{}, logrus.New().WithField("test", "google-chat"))
+			if err != nil {
+				t.Fatalf("NewProvider() error = %v", err)
+			}
+
+			stream, err := open(provider.(*GoogleProvider))
+			if err != nil {
+				t.Fatalf("stream error = %v", err)
+			}
+
+			var last *plugnmeet.InsightsAITextChatStreamResult
+			for result := range stream {
+				if result.GetIsLastChunk() {
+					last = result
+				}
+			}
+			if last == nil {
+				t.Fatal("the stream carries no last chunk")
+			}
+			if last.GetPromptTokens() != 10 || last.GetCompletionTokens() != 10 || last.GetTotalTokens() != 20 {
+				t.Errorf("tokens = (%d, %d, %d), want (10, 10, 20)", last.GetPromptTokens(), last.GetCompletionTokens(), last.GetTotalTokens())
+			}
+		})
+	}
+}
+
+// The conversation summarize is not streamed, so it adds the thinking tokens to
+// the candidates on its own.
+func TestSummarizeCountsThinkingTokensAsOutput(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"role":"model","parts":[{"text":"the lesson covered fractions"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":8,"thoughtsTokenCount":12,"totalTokenCount":50}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	provider, err := NewProvider(context.Background(), testProviderAccount("test-key", map[string]interface{}{"endpoint": server.URL}),
+		&insights.ServiceConfig{}, logrus.New().WithField("test", "google-chat"))
+	if err != nil {
+		t.Fatalf("NewProvider() error = %v", err)
+	}
+
+	history := []*plugnmeet.InsightsAITextChatContent{{
+		Role: plugnmeet.InsightsAITextChatRole_INSIGHTS_AI_TEXT_CHAT_ROLE_USER,
+		Text: "what is a fraction?",
+	}}
+	text, promptTokens, completionTokens, err := provider.AIChatTextSummarize(context.Background(), "", history)
+	if err != nil {
+		t.Fatalf("AIChatTextSummarize() error = %v", err)
+	}
+	if text != "the lesson covered fractions" {
+		t.Errorf("summary = %q, want the model answer", text)
+	}
+	if promptTokens != 30 || completionTokens != 20 {
+		t.Errorf("tokens = (%d, %d), want the reported (30, 20)", promptTokens, completionTokens)
 	}
 }
 

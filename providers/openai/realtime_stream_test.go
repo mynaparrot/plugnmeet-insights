@@ -142,6 +142,32 @@ func newTestRealtimeStream(t *testing.T, serverURL string, options map[string]in
 	return stream, rc
 }
 
+// newTranslatingTestStream wires a realtime stream whose final transcripts are
+// translated by the provider.
+func newTranslatingTestStream(t *testing.T, serverURL string, provider *OpenAIProvider, transLangs []string) insights.TranscriptionStream {
+	t.Helper()
+
+	rc, err := newRealtimeClient(
+		&insights.ProviderAccount{Options: map[string]interface{}{"endpoint": serverURL}},
+		&insights.ServiceConfig{},
+		testLog(),
+		provider,
+	)
+	if err != nil {
+		t.Fatalf("newRealtimeClient: %v", err)
+	}
+
+	stream, err := rc.CreateTranscription(context.Background(), "room-1", "user-1", &insights.TranscriptionOptions{
+		SpokenLang: "en",
+		TransLangs: transLangs,
+	})
+	if err != nil {
+		t.Fatalf("CreateTranscription: %v", err)
+	}
+
+	return stream
+}
+
 func waitEvent(t *testing.T, stream insights.TranscriptionStream, want insights.EventType, within time.Duration) *insights.TranscriptionEvent {
 	t.Helper()
 
@@ -271,10 +297,10 @@ func TestRealtimeTranscriptionModelSelection(t *testing.T) {
 		model     string
 		wantModel string
 	}{
-		{name: "unset uses the built-in model", wantModel: defaultRealtimeTranscriptionModel},
-		{name: "blank uses the built-in model", model: "   ", wantModel: defaultRealtimeTranscriptionModel},
-		{name: "the default keyword uses the built-in model", model: "default", wantModel: defaultRealtimeTranscriptionModel},
-		{name: "a mixed case default keyword uses the built-in model", model: " DeFaUlT ", wantModel: defaultRealtimeTranscriptionModel},
+		{name: "unset uses the built-in model", wantModel: DefaultRealtimeTranscriptionModel},
+		{name: "blank uses the built-in model", model: "   ", wantModel: DefaultRealtimeTranscriptionModel},
+		{name: "the default keyword uses the built-in model", model: "default", wantModel: DefaultRealtimeTranscriptionModel},
+		{name: "a mixed case default keyword uses the built-in model", model: " DeFaUlT ", wantModel: DefaultRealtimeTranscriptionModel},
 		{name: "keeps an explicit model and trims it", model: " gpt-4o-transcribe ", wantModel: "gpt-4o-transcribe"},
 	}
 
@@ -299,8 +325,8 @@ func TestRealtimeTranscriptionModelSelection(t *testing.T) {
 		})
 	}
 
-	if defaultRealtimeTranscriptionModel != "gpt-realtime-whisper" {
-		t.Fatalf("default transcription model = %q, want gpt-realtime-whisper", defaultRealtimeTranscriptionModel)
+	if DefaultRealtimeTranscriptionModel != "gpt-realtime-whisper" {
+		t.Fatalf("default transcription model = %q, want gpt-realtime-whisper", DefaultRealtimeTranscriptionModel)
 	}
 }
 
@@ -330,6 +356,65 @@ func TestRealtimeTranscriptionCloseWithFullResultsQueue(t *testing.T) {
 	// the read loop is blocked inside an event send.
 	time.Sleep(300 * time.Millisecond)
 	closeWithin(t, stream, 3*time.Second)
+}
+
+// The final transcript carries the translation and, beside it, the usage the
+// task books; a stream without target languages translates nothing.
+func TestFinalTranscriptCarriesTheTranslationUsage(t *testing.T) {
+	const finalUsage = `{"prompt_tokens":120,"completion_tokens":30,"total_tokens":150,"prompt_tokens_details":{"cached_tokens":40}}`
+
+	tests := []struct {
+		name       string
+		transLangs []string
+		wantText   string
+		wantUsage  *insights.TextTranslationUsage
+	}{
+		{
+			name:       "translates the final transcript and reports the usage",
+			transLangs: []string{"es"},
+			wantText:   "hola",
+			wantUsage: &insights.TextTranslationUsage{
+				Model:             "gpt-5.4-mini",
+				InputTokens:       120,
+				CachedInputTokens: 40,
+				OutputTokens:      30,
+			},
+		},
+		{name: "a stream without target languages translates nothing"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := newRealtimeTestServer(t)
+			srv.setOnClient(func(conn *websocket.Conn, msg map[string]any) {
+				if msg["type"] != "session.update" {
+					return
+				}
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"transcription_session.updated"}`))
+				_ = conn.WriteMessage(websocket.TextMessage, []byte(`{"type":"conversation.item.input_audio_transcription.completed","transcript":"good morning"}`))
+			})
+
+			var requests []string
+			provider := newTranslateTestProvider(t, map[string]interface{}{"translate_model": "gpt-5.4-mini"}, &requests, finalUsage)
+
+			stream := newTranslatingTestStream(t, srv.srv.URL, provider, tt.transLangs)
+			defer closeWithin(t, stream, 3*time.Second)
+
+			final := waitEvent(t, stream, insights.EventTypeFinalResult, 2*time.Second)
+			if got := final.Result.GetTranslations()["es"]; got != tt.wantText {
+				t.Errorf("translation = %q, want %q", got, tt.wantText)
+			}
+			if tt.wantUsage == nil {
+				if final.Usage != nil || len(requests) != 0 {
+					t.Fatalf("usage = %+v after %d translation requests, want none", final.Usage, len(requests))
+				}
+				return
+			}
+			if final.Usage == nil || *final.Usage != *tt.wantUsage {
+				t.Fatalf("usage = %+v, want %+v", final.Usage, tt.wantUsage)
+			}
+		})
+	}
 }
 
 // Pings keep an idle session alive; a remote close still ends the stream.

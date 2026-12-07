@@ -13,6 +13,7 @@ import (
 	"github.com/livekit/media-sdk"
 	"github.com/mynaparrot/plugnmeet-insights"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
+	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
 )
 
@@ -1097,6 +1098,227 @@ func TestRecordSynthesisUsageChargesCharactersOfALegacyRoom(t *testing.T) {
 	}
 }
 
+// The accrued seconds are priced at the model that transcribes, so a config that
+// prices only that model still bills the room.
+func TestAddLiveTranscriptionCostPricesTheEffectiveModel(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider insights.ProviderType
+		options  map[string]interface{}
+		pricing  map[string]insights.ModelPricing
+		want     float64
+	}{
+		{
+			name:     "the default keyword prices the built-in model",
+			provider: insights.ProviderGoogle,
+			options:  map[string]interface{}{"model": "default"},
+			pricing:  map[string]insights.ModelPricing{"gemini-3.5-transcribe-live": {PricePerHour: 3.6}},
+			want:     3.6,
+		},
+		{
+			name:     "the role key wins over the model and the default",
+			provider: insights.ProviderGoogle,
+			options:  map[string]interface{}{"model": "gemini-3.5-transcribe-live"},
+			pricing: map[string]insights.ModelPricing{
+				"model":                      {PricePerHour: 7.2},
+				"gemini-3.5-transcribe-live": {PricePerHour: 3.6},
+				"default":                    {PricePerHour: 1.8},
+			},
+			want: 7.2,
+		},
+		{
+			name:     "an unpriced model keeps the default rate",
+			provider: insights.ProviderGoogle,
+			options:  map[string]interface{}{"model": "gemini-custom-transcribe"},
+			pricing:  map[string]insights.ModelPricing{"default": {PricePerHour: 1.8}},
+			want:     1.8,
+		},
+		{
+			name:     "the openai built-in transcription model is priced by name",
+			provider: insights.ProviderOpenAI,
+			pricing:  map[string]insights.ModelPricing{"gpt-realtime-whisper": {PricePerHour: 5.4}},
+			want:     5.4,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newLiveCostStore(t)
+			ctx := context.Background()
+			cfg := newProviderServicePricingConfig(tt.provider, insights.ServiceTypeTranscription, tt.options, tt.pricing)
+			task := &TranscriptionTask{
+				appConf: &AppConfig{Insights: cfg},
+				store:   store,
+				logger:  testLogger(),
+			}
+
+			task.addLiveTranscriptionCost("room-1", 3600, testLogger())
+
+			liveCosts, err := store.GetInsightsLiveCost(ctx, "room-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := liveCosts[insightsstore.LiveCostFieldTranscription]; !floatEquals(got, tt.want) {
+				t.Errorf("live transcription cost = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// The characters of a character-priced room are booked at the model that
+// synthesizes them.
+func TestRecordSynthesisUsagePricesTheEffectiveModel(t *testing.T) {
+	tests := []struct {
+		name    string
+		options map[string]interface{}
+		pricing map[string]insights.ModelPricing
+	}{
+		{
+			name:    "the default keyword prices the built-in tts model",
+			options: map[string]interface{}{"model": "default"},
+			pricing: map[string]insights.ModelPricing{"gemini-3.8-flash-tts": {PricePerMillionCharacters: 15}},
+		},
+		{
+			name:    "an unset option prices the built-in tts model",
+			pricing: map[string]insights.ModelPricing{"gemini-3.8-flash-tts": {PricePerMillionCharacters: 15}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := newLiveCostStore(t)
+			ctx := context.Background()
+			cfg := newProviderServicePricingConfig(insights.ProviderGoogle, insights.ServiceTypeSpeechSynthesis, tt.options, tt.pricing)
+			task := &TranscriptionSynthesisTask{
+				ctx:    ctx,
+				appCnf: &AppConfig{Insights: cfg},
+				store:  store,
+				roomId: "room-1",
+				logger: testLogger(),
+			}
+
+			text := "a part of a whole"
+			task.recordSynthesisUsage("user-1", "en", text)
+
+			liveCosts, err := store.GetInsightsLiveCost(ctx, "room-1")
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := float64(utf8.RuneCountInString(text)) / 1000000 * 15
+			if got := liveCosts[insightsstore.LiveCostFieldTTS]; !floatEquals(got, want) {
+				t.Errorf("live tts cost = %v, want the built-in model price %v", got, want)
+			}
+		})
+	}
+}
+
+// inlineTranslationTask builds a transcription task of a room whose inline
+// translation is priced by token.
+func inlineTranslationTask(store *insightsstore.Store, pricing map[string]insights.ModelPricing) *TranscriptionTask {
+	return &TranscriptionTask{
+		appConf: &AppConfig{Insights: newProviderServicePricingConfig(insights.ProviderGoogle, insights.ServiceTypeTranscription, nil, pricing)},
+		store:   store,
+		logger:  testLogger(),
+	}
+}
+
+// inlineTranslationPricing prices the translation role of a transcript per
+// token, and the transcribed hour as before.
+func inlineTranslationPricing() map[string]insights.ModelPricing {
+	return map[string]insights.ModelPricing{
+		"default": {PricePerHour: 0.6},
+		translateModelKey: {
+			InputPricePerMillionTokens:       0.10,
+			CachedInputPricePerMillionTokens: 0.025,
+			OutputPricePerMillionTokens:      0.40,
+		},
+	}
+}
+
+// The inline translation of a final transcript is booked once, by its tokens,
+// next to the seconds the transcription already booked.
+func TestInlineTranslationUsageBooksTokensOnce(t *testing.T) {
+	store := newLiveCostStore(t)
+	ctx := context.Background()
+	task := inlineTranslationTask(store, inlineTranslationPricing())
+
+	task.addLiveTranscriptionCost("room-1", 3600, testLogger())
+	task.bookInlineTranslationUsage("room-1", &insights.TextTranslationUsage{
+		Model:             "gemini-3.1-flash-lite",
+		InputTokens:       1000000,
+		CachedInputTokens: 250000,
+		OutputTokens:      100000,
+	}, testLogger())
+
+	liveCosts, err := store.GetInsightsLiveCost(ctx, "room-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The transcribed hour stays priced, and the translation adds its own tokens.
+	if got, want := liveCosts[insightsstore.LiveCostFieldTranscription], 0.6+0.12125; !floatEquals(got, want) {
+		t.Errorf("live transcription cost = %v, want %v", got, want)
+	}
+
+	usageMap, err := store.GetTranscriptionRoomUsage(ctx, "room-1", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The seconds are booked by the session lifecycle, so the stored record is
+	// completed here with the hour the live cost was priced for.
+	usageMap[insightsstore.TotalUsageField] = 3600
+	usageMap["user-1"] = 3600
+	if usageMap[insightsstore.TranscriptionUsageTranslationRequests] != 1 {
+		t.Errorf("translation requests = %d, want 1", usageMap[insightsstore.TranscriptionUsageTranslationRequests])
+	}
+	if usageMap[insightsstore.TranscriptionUsageTranslationInputTokens] != 1000000 ||
+		usageMap[insightsstore.TranscriptionUsageTranslationCachedInputTokens] != 250000 ||
+		usageMap[insightsstore.TranscriptionUsageTranslationOutputTokens] != 100000 {
+		t.Errorf("translation tokens = %v, want the reported tokens", usageMap)
+	}
+
+	// The artifact keeps the duration shape and sums the duration and the stored
+	// translation price, so it matches the live cost without a second charge.
+	metadata, totalSec := BuildSpeechTranscriptionUsageMetadata(task.appConf.Insights, usageMap, nil, testLogger())
+	if totalSec != 3600 {
+		t.Errorf("totalSec = %d, want 3600", totalSec)
+	}
+	durationUsage := metadata.GetDurationUsage()
+	if durationUsage == nil {
+		t.Fatalf("metadata carries no duration usage: %v", metadata)
+	}
+	if durationUsage.GetDurationSec() != 3600 {
+		t.Errorf("duration seconds = %d, want 3600", durationUsage.GetDurationSec())
+	}
+	if got := durationUsage.GetDurationSecEstimatedCost(); !floatEquals(got, liveCosts[insightsstore.LiveCostFieldTranscription]) {
+		t.Errorf("artifact cost = %v, want the live cost %v", got, liveCosts[insightsstore.LiveCostFieldTranscription])
+	}
+	if got := durationUsage.GetBreakdown()[insightsstore.TranscriptionUsageTranslationPromptCostMicros]; got != 81250 {
+		t.Errorf("breakdown prompt cost micros = %d, want 81250", got)
+	}
+}
+
+// A room that translated no transcript keeps its duration-only artifact: the
+// stored character fields of an old record never add a translation charge.
+func TestInlineTranslationUsageKeepsOldTranscriptionRecords(t *testing.T) {
+	cfg := newProviderServicePricingConfig(insights.ProviderGoogle, insights.ServiceTypeTranscription, nil, inlineTranslationPricing())
+	usageMap := map[string]int64{insightsstore.TotalUsageField: 3600, "user-1": 3600}
+
+	metadata, totalSec := BuildSpeechTranscriptionUsageMetadata(cfg, usageMap, nil, testLogger())
+	if totalSec != 3600 {
+		t.Errorf("totalSec = %d, want 3600", totalSec)
+	}
+	durationUsage := metadata.GetDurationUsage()
+	if durationUsage == nil {
+		t.Fatalf("metadata carries no duration usage: %v", metadata)
+	}
+	if got := durationUsage.GetDurationSecEstimatedCost(); !floatEquals(got, 0.6) {
+		t.Errorf("duration cost = %v, want the transcribed hour only 0.6", got)
+	}
+	if got := durationUsage.GetBreakdown()["user-1"]; got != 3600 {
+		t.Errorf("breakdown keeps the per-user seconds, got %d", got)
+	}
+}
+
 // The provider choice decides whether the synthesis bills per token.
 func TestPricesSynthesisByToken(t *testing.T) {
 	tests := []struct {
@@ -1175,5 +1397,96 @@ func TestBuildSynthesizedSpeechUsageMetadataKeepsARealtimeRoomWithoutUsage(t *te
 	}
 	if cost, ok := liveCosts[insightsstore.LiveCostFieldTTS]; ok {
 		t.Errorf("live tts cost = %v, want none", cost)
+	}
+}
+
+// legacyTranslationProvider reports no usage, like the character-priced providers.
+type legacyTranslationProvider struct {
+	insights.Provider
+	err error
+}
+
+func (p legacyTranslationProvider) TranslateText(_ context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, error) {
+	if p.err != nil {
+		return nil, p.err
+	}
+	return &plugnmeet.InsightsTextTranslationResult{
+		SourceText:   text,
+		SourceLang:   sourceLang,
+		Translations: map[string]string{targetLangs[0]: "hola"},
+	}, nil
+}
+
+// usageReportingProvider reports the usage beside the translations.
+type usageReportingProvider struct {
+	legacyTranslationProvider
+	usage *insights.TextTranslationUsage
+}
+
+func (p usageReportingProvider) TranslateTextWithUsage(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, *insights.TextTranslationUsage, error) {
+	result, err := p.TranslateText(ctx, text, sourceLang, targetLangs)
+	return result, p.usage, err
+}
+
+// testTranslationTask is one chat translation request.
+var testTranslationTask = insights.TranslationTaskOptions{Text: "good morning", SourceLang: "en", TargetLangs: []string{"es"}}
+
+// The task always returns the wrapper: the proto result plus the usage its
+// provider reported, nil for a provider without a usage report.
+func TestTranslateTextTaskResultWrapsTheUsage(t *testing.T) {
+	t.Run("a provider without a usage report", func(t *testing.T) {
+		wrapped, err := translateTextTaskResult(context.Background(), legacyTranslationProvider{}, testTranslationTask)
+		if err != nil {
+			t.Fatalf("translateTextTaskResult() error = %v", err)
+		}
+		if wrapped == nil || wrapped.Result == nil {
+			t.Fatalf("result = %+v, want the translated proto result", wrapped)
+		}
+		if wrapped.Usage != nil {
+			t.Errorf("usage = %+v, want none", wrapped.Usage)
+		}
+		if got := wrapped.Result.GetTranslations()["es"]; got != "hola" {
+			t.Errorf("translation = %q, want hola", got)
+		}
+	})
+
+	t.Run("a provider with a usage report", func(t *testing.T) {
+		usage := testTranslationUsage()
+		wrapped, err := translateTextTaskResult(context.Background(), usageReportingProvider{usage: usage}, testTranslationTask)
+		if err != nil {
+			t.Fatalf("translateTextTaskResult() error = %v", err)
+		}
+		if wrapped.Usage != usage {
+			t.Errorf("usage = %+v, want the reported usage", wrapped.Usage)
+		}
+	})
+
+	t.Run("a provider error", func(t *testing.T) {
+		_, err := translateTextTaskResult(context.Background(), legacyTranslationProvider{err: errors.New("translation is down")}, testTranslationTask)
+		if err == nil {
+			t.Fatal("translateTextTaskResult() returned no error")
+		}
+	})
+}
+
+// The host unwraps the task result: the wrapper, or a bare proto result of a
+// task that kept the old contract.
+func TestChatTranslationTaskResultUnwraps(t *testing.T) {
+	proto := &plugnmeet.InsightsTextTranslationResult{SourceText: "good morning"}
+	usage := testTranslationUsage()
+
+	result, got := ChatTranslationTaskResult(&insights.TextTranslationResult{Result: proto, Usage: usage})
+	if result != proto || got != usage {
+		t.Errorf("wrapper unwrapped to (%p, %p), want (%p, %p)", result, got, proto, usage)
+	}
+
+	result, got = ChatTranslationTaskResult(proto)
+	if result != proto || got != nil {
+		t.Errorf("bare result unwrapped to (%p, %p), want (%p, nil)", result, got, proto)
+	}
+
+	result, got = ChatTranslationTaskResult((*insights.TextTranslationResult)(nil))
+	if result != nil || got != nil {
+		t.Errorf("nil wrapper unwrapped to (%p, %p), want (nil, nil)", result, got)
 	}
 }

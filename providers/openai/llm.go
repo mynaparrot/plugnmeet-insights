@@ -21,7 +21,7 @@ func chatStream(ctx context.Context, client sdk.Client, service *insights.Servic
 	resultChan := make(chan *plugnmeet.InsightsAITextChatStreamResult, 50)
 	streamId := uuid.NewString()
 
-	model = resolveTextModel(service, model, "chat_model", string(sdk.ChatModelGPT5_4))
+	model = resolveTextModel(service, model, "chat_model", DefaultChatModel)
 
 	messages := toOpenAIMessageParams(history)
 
@@ -94,7 +94,7 @@ func chatStreamWithTools(ctx context.Context, client sdk.Client, service *insigh
 	resultChan := make(chan *plugnmeet.InsightsAITextChatStreamResult, 50)
 	streamId := uuid.NewString()
 
-	model = resolveTextModel(service, model, "chat_model", string(sdk.ChatModelGPT5_4))
+	model = resolveTextModel(service, model, "chat_model", DefaultChatModel)
 
 	params := sdk.ChatCompletionNewParams{
 		Model:         sdk.ChatModel(model),
@@ -238,6 +238,9 @@ func assistantToolCallMessage(content string, calls []*streamedToolCall) sdk.Cha
 	}
 	return sdk.ChatCompletionMessageParamUnion{OfAssistant: &assistant}
 }
+
+// DefaultChatModel is the text model the chat uses when none is configured.
+const DefaultChatModel = string(sdk.ChatModelGPT5_4)
 
 // DefaultSummarizeModel is the text model the text/audio summarization uses when
 // none is configured. It is also the model the meeting-summary usage is priced

@@ -13,7 +13,57 @@ import (
 const (
 	TranscriptionSessionsKey = Prefix + "insights:transcription_sessions:%s"
 	TranscriptionUsageKey    = Prefix + "insights:transcription_usage:%s"
+
+	// Token-usage fields of the transcription hash: the inline translation of the
+	// final results. A room that translates no transcript carries none, so the
+	// duration records of an old room stay valid.
+
+	TranscriptionUsageTranslationRequests             = "translation:requests"
+	TranscriptionUsageTranslationInputTokens          = "translation:input_tokens"
+	TranscriptionUsageTranslationCachedInputTokens    = "translation:cached_input_tokens"
+	TranscriptionUsageTranslationOutputTokens         = "translation:output_tokens"
+	TranscriptionUsageTranslationPromptCostMicros     = "translation:prompt_cost_micros"
+	TranscriptionUsageTranslationCompletionCostMicros = "translation:completion_cost_micros"
+	// TranscriptionUsageTranslationTokenPriced marks a room whose inline
+	// translation bills per token instead of per character.
+	TranscriptionUsageTranslationTokenPriced = "translation:token_priced"
 )
+
+// TranscriptionTranslationTokenUsage is the usage and the booked price of one
+// token-billed inline translation of a final transcript.
+type TranscriptionTranslationTokenUsage struct {
+	InputTokens       int64
+	CachedInputTokens int64
+	OutputTokens      int64
+	PromptCost        float64
+	CompletionCost    float64
+}
+
+// AddTranscriptionTranslationTokenUsage books the token usage of one inline
+// translation next to the transcribed seconds of the room.
+func (s *Store) AddTranscriptionTranslationTokenUsage(ctx context.Context, roomId string, usage TranscriptionTranslationTokenUsage) error {
+	key := fmt.Sprintf(TranscriptionUsageKey, roomId)
+	pipe := s.rc.TxPipeline()
+	pipe.HIncrBy(ctx, key, TranscriptionUsageTranslationRequests, 1)
+	for _, field := range []struct {
+		key   string
+		value int64
+	}{
+		{TranscriptionUsageTranslationInputTokens, usage.InputTokens},
+		{TranscriptionUsageTranslationCachedInputTokens, usage.CachedInputTokens},
+		{TranscriptionUsageTranslationOutputTokens, usage.OutputTokens},
+		{TranscriptionUsageTranslationPromptCostMicros, costMicros(usage.PromptCost)},
+		{TranscriptionUsageTranslationCompletionCostMicros, costMicros(usage.CompletionCost)},
+	} {
+		if field.value != 0 {
+			pipe.HIncrBy(ctx, key, field.key, field.value)
+		}
+	}
+	pipe.HSet(ctx, key, TranscriptionUsageTranslationTokenPriced, 1)
+	pipe.Expire(ctx, key, s.defaultTTL)
+	_, err := pipe.Exec(ctx)
+	return err
+}
 
 // HandleTranscriptionUsage manages the lifecycle of a user's transcription session.
 func (s *Store) HandleTranscriptionUsage(roomId, userId string, isStarted bool) (int64, error) {

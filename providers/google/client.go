@@ -29,20 +29,21 @@ type GoogleProvider struct {
 	translate      translationRunner
 }
 
-// translationRunner translates one final transcript into the requested languages.
-type translationRunner func(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, error)
+// translationRunner translates one final transcript into the requested languages and reports the tokens it spent.
+type translationRunner func(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, *insights.TextTranslationUsage, error)
 
 // runTranslation uses the injected runner when a test provided one.
-func (p *GoogleProvider) runTranslation(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, error) {
+func (p *GoogleProvider) runTranslation(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, *insights.TextTranslationUsage, error) {
 	if p.translate != nil {
 		return p.translate(ctx, text, sourceLang, targetLangs)
 	}
-	return p.TranslateText(ctx, text, sourceLang, targetLangs)
+	return p.TranslateTextWithUsage(ctx, text, sourceLang, targetLangs)
 }
 
 var (
-	_ insights.Provider             = (*GoogleProvider)(nil)
-	_ insights.ToolTextChatProvider = (*GoogleProvider)(nil)
+	_ insights.Provider                 = (*GoogleProvider)(nil)
+	_ insights.ToolTextChatProvider     = (*GoogleProvider)(nil)
+	_ insights.TranslationUsageReporter = (*GoogleProvider)(nil)
 )
 
 // NewProvider creates a new Google AI provider; redis is only used by the standard summarize mode.
@@ -159,6 +160,11 @@ func (p *GoogleProvider) AIChatTextSummarize(ctx context.Context, summarizeModel
 // TranslateText performs stateless translation with a Gemini text model.
 func (p *GoogleProvider) TranslateText(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, error) {
 	return translateText(ctx, p.client, p.service, text, sourceLang, targetLangs)
+}
+
+// TranslateTextWithUsage performs stateless translation and reports the tokens it spent.
+func (p *GoogleProvider) TranslateTextWithUsage(ctx context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, *insights.TextTranslationUsage, error) {
+	return translateTextWithUsage(ctx, p.client, p.service, text, sourceLang, targetLangs)
 }
 
 // SynthesizeText performs stateless text-to-speech synthesis.

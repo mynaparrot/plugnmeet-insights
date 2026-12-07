@@ -164,22 +164,22 @@ func TestCreateTranscriptionModelSelection(t *testing.T) {
 	}{
 		{
 			name:      "falls back without a configured service",
-			wantModel: defaultTranscribeLiveModel,
+			wantModel: DefaultTranscribeLiveModel,
 		},
 		{
 			name:           "falls back on a blank model",
 			serviceOptions: map[string]interface{}{"model": "   "},
-			wantModel:      defaultTranscribeLiveModel,
+			wantModel:      DefaultTranscribeLiveModel,
 		},
 		{
 			name:           "falls back on the default keyword",
 			serviceOptions: map[string]interface{}{"model": "default"},
-			wantModel:      defaultTranscribeLiveModel,
+			wantModel:      DefaultTranscribeLiveModel,
 		},
 		{
 			name:           "falls back on a mixed case default keyword",
 			serviceOptions: map[string]interface{}{"model": " DeFaUlT "},
-			wantModel:      defaultTranscribeLiveModel,
+			wantModel:      DefaultTranscribeLiveModel,
 		},
 		{
 			name:           "keeps an explicitly configured model",
@@ -213,8 +213,8 @@ func TestCreateTranscriptionModelSelection(t *testing.T) {
 		})
 	}
 
-	if defaultTranscribeLiveModel != "gemini-3.5-transcribe-live" {
-		t.Fatalf("default model = %q, want gemini-3.5-transcribe-live", defaultTranscribeLiveModel)
+	if DefaultTranscribeLiveModel != "gemini-3.5-transcribe-live" {
+		t.Fatalf("default model = %q, want gemini-3.5-transcribe-live", DefaultTranscribeLiveModel)
 	}
 }
 
@@ -352,13 +352,14 @@ func TestFinalTranscriptTranslatesIntoEveryTargetLanguage(t *testing.T) {
 	provider := newTestProvider()
 	var gotText, gotSource string
 	var gotTargets []string
-	provider.translate = func(_ context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, error) {
+	usage := &insights.TextTranslationUsage{Model: "gemini-3.1-flash-lite", InputTokens: 12, CachedInputTokens: 4, OutputTokens: 6}
+	provider.translate = func(_ context.Context, text, sourceLang string, targetLangs []string) (*plugnmeet.InsightsTextTranslationResult, *insights.TextTranslationUsage, error) {
 		gotText, gotSource, gotTargets = text, sourceLang, targetLangs
 		return &plugnmeet.InsightsTextTranslationResult{
 			SourceText:   text,
 			SourceLang:   sourceLang,
 			Translations: map[string]string{"es-419": "buenos días", "fr-FR": "bonjour"},
-		}, nil
+		}, usage, nil
 	}
 
 	opts := &insights.TranscriptionOptions{
@@ -384,6 +385,10 @@ func TestFinalTranscriptTranslatesIntoEveryTargetLanguage(t *testing.T) {
 	if len(final.Result.Translations) != 2 || final.Result.Translations["fr-FR"] != "bonjour" {
 		t.Fatalf("translations = %v, want the fan-out result", final.Result.Translations)
 	}
+	// The usage travels with the event, so the task books the translation once.
+	if final.Usage == nil || *final.Usage != *usage {
+		t.Fatalf("usage = %+v, want the translation usage %+v", final.Usage, usage)
+	}
 }
 
 func TestFinalTranscriptSurvivesTranslationFailure(t *testing.T) {
@@ -397,8 +402,8 @@ func TestFinalTranscriptSurvivesTranslationFailure(t *testing.T) {
 	}
 
 	provider := newTestProvider()
-	provider.translate = func(context.Context, string, string, []string) (*plugnmeet.InsightsTextTranslationResult, error) {
-		return nil, errors.New("translation is down")
+	provider.translate = func(context.Context, string, string, []string) (*plugnmeet.InsightsTextTranslationResult, *insights.TextTranslationUsage, error) {
+		return nil, nil, errors.New("translation is down")
 	}
 
 	opts := &insights.TranscriptionOptions{UserName: "user-1", SpokenLang: "en", TransLangs: []string{"es-419"}}
