@@ -79,8 +79,7 @@ func (a *AIAgent) requestSummary(pending int) {
 }
 
 // summarizeConversation folds the unsummarized turns into the running summary.
-// The reported tokens are recorded even when the model fails, so the usage stays
-// exact.
+// The reported tokens are recorded even when the model fails, so the usage stays exact.
 func (a *AIAgent) summarizeConversation() {
 	a.stateMu.Lock()
 	prevSummary := strings.TrimSpace(a.state.rollingSummary)

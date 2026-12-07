@@ -48,7 +48,7 @@ const (
 	// eight turns are four question-answer exchanges.
 	defaultAISummarizeWindow = 8
 	// aiAgentSummarizeTimeout bounds one background summary, so a slow model can never hold the session.
-	aiAgentSummarizeTimeout = 5 * time.Second
+	aiAgentSummarizeTimeout = 20 * time.Second
 
 	transcriptRoleParticipant = "participant"
 	transcriptRoleAgent       = "agent"
