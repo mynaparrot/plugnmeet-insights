@@ -218,6 +218,15 @@ const whiteboardAnchorPropDesc = "Target element id for anchored layouts: the ta
 const whiteboardGroupResultDesc = " Each call creates one visual group and returns groupId, anchorElementId, " +
 	"elementIds, bbox and pageBounds."
 
+const whiteboardWriteXYPropDesc = "Optional best-effort scene coordinate; omit for automatic placement. " +
+	"The client may relocate it for collisions or bounds."
+
+const whiteboardVertexLabelsPropDesc = "Vertex labels for this one shape, exactly four strings; \"\" skips a " +
+	"slot. Rectangle order is [top-left, top-right, bottom-right, bottom-left], diamond order is " +
+	"[top, right, bottom, left]. Rectangle or diamond ABCD is that shape with [\"A\",\"B\",\"C\",\"D\"]; " +
+	"never name vertices with a comparison_table/write_content, with extra marker shapes, or with " +
+	"anchored/relative labels."
+
 func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 	prepare := whiteboardPrepare(deps)
 
@@ -227,15 +236,17 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 			Name: ToolWhiteboardWriteContent,
 			Description: "Write text headings/notes, vocabulary cards, sticky notes, or a bordered table " +
 				"(style=\"comparison_table\" with blocks=[{columns:[\"Col 1\",\"Col 2\"]}]; use \"\" for blank cells). " +
-				"Placed automatically; write math in Unicode (∫, π, √, ², ≠, ≤, ≥), never LaTeX." + whiteboardGroupResultDesc +
-				" All blocks in one call form a single group, so related headings/notes/cards that belong together " +
-				"(e.g. a title card plus numbered explanation cards beside a diagram) go in one call, with " +
-				"layout=\"right_of_element\" and anchor_element_id set to the diagram's anchorElementId or groupId.",
+				"Placed automatically; optional x/y are best-effort scene coordinates that may be relocated " +
+				"for collisions or bounds. Write math in Unicode (∫, π, √, ², ≠, ≤, ≥), never LaTeX." + whiteboardGroupResultDesc +
+				" All ordinary blocks in one call stack vertically as one group, so related headings/notes/cards " +
+				"that belong together (e.g. a title card plus numbered explanation cards beside a diagram) go in " +
+				"one call, with layout=\"right_of_element\" and anchor_element_id set to the diagram's " +
+				"anchorElementId or groupId.",
 			InputSchema: objectSchema(map[string]any{
 				"layout":            enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
 				"anchor_element_id": stringProp(whiteboardAnchorPropDesc, 120),
-				"x":                 map[string]any{"type": "number"},
-				"y":                 map[string]any{"type": "number"},
+				"x":                 map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
+				"y":                 map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
 				"style":             enumProp("Visual style.", "heading", "body", "vocabulary_card", "sticky_note", "comparison_table"),
 				"blocks": arrayProp("Content blocks or table rows.", objectSchema(map[string]any{
 					"text":     stringProp("Block text (optional when columns is set).", 400),
@@ -256,12 +267,18 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 			Name: ToolWhiteboardDrawShapes,
 			Description: "The ONLY tool for geometric shapes (rectangle, ellipse, diamond, arrow, line), " +
 				"marking/underlining/circling an element via target_element_id (plus target_text for a specific word), " +
-				"or connecting elements via start_element_id/end_element_id. Omit x/y for automatic placement." +
+				"or connecting elements via start_element_id/end_element_id. label is text centred inside a shape; " +
+				"vertex_labels names the vertices of that same shape, in its own order: rectangle TL/TR/BR/BL " +
+				"(top-left, top-right, bottom-right, bottom-left), diamond top/right/bottom/left, with \"\" to skip " +
+				"a vertex. Rectangle ABCD or diamond ABCD is one shape with vertex_labels=[\"A\",\"B\",\"C\",\"D\"], " +
+				"never circles, ellipses, extra shapes or separate anchored labels for the corners. " +
+				"Omit x/y for automatic placement." +
 				whiteboardGroupResultDesc,
 			InputSchema: objectSchema(map[string]any{
 				"shapes": arrayProp("The shapes to draw.", objectSchema(map[string]any{
 					"type":              enumProp("Shape type.", "rectangle", "ellipse", "diamond", "arrow", "line"),
-					"label":             stringProp("Label bound to the shape.", 120),
+					"label":             stringProp("Text centred inside the shape.", 120),
+					"vertex_labels":     arrayProp(whiteboardVertexLabelsPropDesc, stringProp("One vertex label; \"\" skips it.", 24), 4, 4),
 					"x":                 map[string]any{"type": "number"},
 					"y":                 map[string]any{"type": "number"},
 					"width":             map[string]any{"type": "number", "minimum": 20, "maximum": 2000},

@@ -829,6 +829,14 @@ func TestBuildLockedSystemInstructionExplainsInteractiveSurfaces(t *testing.T) {
 		"gantt charts, quadrant charts, timelines, mind maps",
 		"whiteboard_draw_shapes is the ONLY tool for geometric shapes",
 		`leave render_as at its default "image"`,
+		"Labelling shapes:",
+		"label is text centred inside a shape",
+		"vertex_labels names the vertices of that same shape",
+		"[top-left, top-right, bottom-right, bottom-left] order",
+		"diamond in [top, right, bottom, left] order",
+		`rectangle or diamond ABCD => vertex_labels=["A","B","C","D"]`,
+		"never name vertices with a comparison_table, whiteboard_write_content, marker shapes, or separate labels",
+		"The shape itself may still use anchored/relative layouts",
 		"Never guess pixel x/y coordinates",
 		"Placing relative to an existing element",
 		`anchor_element_id="<id>"`,
@@ -856,6 +864,19 @@ func TestBuildLockedSystemInstructionExplainsInteractiveSurfaces(t *testing.T) {
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("surface guidance is missing %q\n---\n%s", want, got)
+		}
+	}
+
+	// The old corner-label advice sent the model to marker shapes and relative
+	// labels of vertices; it must be gone, not layered over.
+	for _, gone := range []string{
+		"Geometry labels:",
+		"independent vertex/corner labels",
+		"small labelled markers",
+		"Separate exact-positioned writes are a fallback",
+	} {
+		if strings.Contains(got, gone) {
+			t.Errorf("surface guidance still carries the old corner-label advice %q", gone)
 		}
 	}
 }

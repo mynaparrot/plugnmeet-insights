@@ -1432,6 +1432,17 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 	if !strings.Contains(content.Spec.Description, "comparison_table") {
 		t.Errorf("whiteboard_write_content must describe the comparison table: %s", content.Spec.Description)
 	}
+	for _, want := range []string{"stack vertically", "best-effort scene coordinates", "for collisions or bounds"} {
+		if !strings.Contains(content.Spec.Description, want) {
+			t.Errorf("whiteboard_write_content must explain block stacking and x/y relocation, %q missing: %s", want, content.Spec.Description)
+		}
+	}
+	for _, key := range []string{"x", "y"} {
+		prop, _ := props[key].(map[string]any)
+		if got, _ := prop["description"].(string); !strings.Contains(got, "best-effort scene coordinate") {
+			t.Errorf("%s must describe best-effort scene coordinates: %v", key, prop)
+		}
+	}
 
 	for _, want := range []string{"gantt", "quadrantChart", "timeline", "as an image"} {
 		if !strings.Contains(diagram.Spec.Description, want) {
@@ -1442,6 +1453,53 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 	shapes, _ := reg.Get(ToolWhiteboardDrawShapes)
 	if !strings.Contains(shapes.Spec.Description, "ONLY tool for geometric shapes") {
 		t.Errorf("whiteboard_draw_shapes must own geometric shapes: %s", shapes.Spec.Description)
+	}
+	shapeProps, _ := shapes.Spec.InputSchema["properties"].(map[string]any)
+	shapeItems, _ := shapeProps["shapes"].(map[string]any)
+	shapeItem, _ := shapeItems["items"].(map[string]any)
+	shapeItemProps, _ := shapeItem["properties"].(map[string]any)
+
+	label, _ := shapeItemProps["label"].(map[string]any)
+	if got, _ := label["description"].(string); !strings.Contains(got, "centred") {
+		t.Errorf("shape label must read as centred text: %v", label)
+	}
+	vertexLabels, _ := shapeItemProps["vertex_labels"].(map[string]any)
+	if got := fmt.Sprint(vertexLabels["minItems"], vertexLabels["maxItems"]); got != "4 4" {
+		t.Errorf("vertex_labels must have exactly four slots: %v", vertexLabels)
+	}
+	vertexItems, _ := vertexLabels["items"].(map[string]any)
+	if vertexItems["type"] != "string" {
+		t.Errorf("vertex_labels slots must be strings: %v", vertexLabels)
+	}
+	for _, want := range []string{
+		"rectangle TL/TR/BR/BL",
+		"top-left, top-right, bottom-right, bottom-left",
+		"diamond top/right/bottom/left",
+		`"" to skip a vertex`,
+		"Rectangle ABCD or diamond ABCD",
+	} {
+		if !strings.Contains(shapes.Spec.Description, want) {
+			t.Errorf("whiteboard_draw_shapes must explain vertex label order %q: %s", want, shapes.Spec.Description)
+		}
+	}
+	gotPrompt, _ := vertexLabels["description"].(string)
+	for _, want := range []string{"exactly four strings", "[top, right, bottom, left]", "comparison_table"} {
+		if !strings.Contains(gotPrompt, want) {
+			t.Errorf("vertex_labels must describe %q: %s", want, gotPrompt)
+		}
+	}
+	if !strings.Contains(shapes.Spec.Description, "never circles, ellipses, extra shapes") {
+		t.Errorf("whiteboard_draw_shapes must forbid marker shapes for vertices: %s", shapes.Spec.Description)
+	}
+	for _, args := range []string{
+		`{"shapes":[{"type":"rectangle","vertex_labels":["A","B","C","D"]}]}`,
+		`{"shapes":[{"type":"diamond","vertex_labels":["A","B","C","D"]}]}`,
+		`{"shapes":[{"type":"diamond","vertex_labels":["A","","C",""]}]}`,
+		`{"shapes":[{"type":"diamond","vertex_labels":["A","B","C","D"],"label":"Rhombus"}]}`,
+	} {
+		if err := validateArgs(shapes.Spec, args); err != nil {
+			t.Errorf("vertex_labels must be accepted: %v (%s)", err, args)
+		}
 	}
 
 	freehand, _ := reg.Get(ToolWhiteboardDrawFreehandSVG)
