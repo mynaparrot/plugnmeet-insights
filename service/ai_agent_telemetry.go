@@ -176,6 +176,7 @@ var transcriptTeachingTools = map[string]struct{}{
 	"whiteboard_draw_diagram":      {},
 	"whiteboard_draw_shapes":       {},
 	"whiteboard_draw_graph":        {},
+	"whiteboard_draw_chart":        {},
 	"whiteboard_draw_freehand_svg": {},
 	"whiteboard_manage_board":      {},
 	"notepad_write":                {},

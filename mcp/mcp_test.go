@@ -337,9 +337,9 @@ func TestBuildRoomToolRegistryFeatureGating(t *testing.T) {
 			ToolPublishChatMessage,
 			ToolGetRoomInfo, ToolRecordLearningProgress, ToolFetchExternalKnowledge,
 			ToolNotepadWrite, ToolNotepadRead, ToolWhiteboardWriteContent, ToolWhiteboardDrawShapes,
-			ToolWhiteboardDrawGraph, ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram,
-			ToolWhiteboardLaserPoint, ToolWhiteboardManageBoard, ToolWhiteboardCaptureSnapshot,
-			ToolSetWorkspaceLock,
+			ToolWhiteboardDrawGraph, ToolWhiteboardDrawChart, ToolWhiteboardDrawFreehandSVG,
+			ToolWhiteboardDrawDiagram, ToolWhiteboardLaserPoint, ToolWhiteboardManageBoard,
+			ToolWhiteboardCaptureSnapshot, ToolSetWorkspaceLock,
 		} {
 			if !hasTool(reg, name) {
 				t.Errorf("%s must be registered", name)
@@ -348,7 +348,7 @@ func TestBuildRoomToolRegistryFeatureGating(t *testing.T) {
 		if hasTool(reg, ToolDraftQuiz) || hasTool(reg, ToolPublishQuiz) {
 			t.Error("the quiz approval flow must stay off without RequireQuizApproval")
 		}
-		if got, want := len(reg.Specs()), 20; got != want {
+		if got, want := len(reg.Specs()), 21; got != want {
 			t.Errorf("specs = %d, want %d", got, want)
 		}
 	})
@@ -1351,8 +1351,8 @@ func TestWhiteboardToolsRevealWhiteboardFirst(t *testing.T) {
 
 	names := []string{
 		ToolWhiteboardWriteContent, ToolWhiteboardDrawShapes, ToolWhiteboardDrawGraph,
-		ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram, ToolWhiteboardLaserPoint,
-		ToolWhiteboardManageBoard, ToolWhiteboardCaptureSnapshot,
+		ToolWhiteboardDrawChart, ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram,
+		ToolWhiteboardLaserPoint, ToolWhiteboardManageBoard, ToolWhiteboardCaptureSnapshot,
 	}
 	for _, name := range names {
 		tool, ok := reg.Get(name)
@@ -1483,6 +1483,89 @@ func TestWhiteboardGraphSchemaTakesMathCoordinates(t *testing.T) {
 	markerItems, _ := markers["items"].(map[string]any)
 	if markerRequired, _ := markerItems["required"].([]string); fmt.Sprint(markerRequired) != "[x y]" {
 		t.Errorf("marker required = %v, want [x y]", markerRequired)
+	}
+}
+
+func TestWhiteboardChartSchemaTakesCategories(t *testing.T) {
+	reg := BuildRoomToolRegistry(fullFeatures(), testDeps())
+
+	chart, ok := reg.Get(ToolWhiteboardDrawChart)
+	if !ok {
+		t.Fatal("whiteboard_draw_chart must be registered")
+	}
+	if chart.Kind != ToolKindClient {
+		t.Fatalf("kind = %q, want %q", chart.Kind, ToolKindClient)
+	}
+	if chart.Prepare == nil {
+		t.Fatal("whiteboard_draw_chart must reveal the whiteboard first")
+	}
+
+	for _, want := range []string{
+		"categorical data chart",
+		"never pixel coordinates",
+		"zero baseline",
+		"pie chart of parts of one whole",
+		"starts at 12 o'clock",
+		"its own fixed category colours (color is ignored)",
+		"show_grid belong to bar and line charts only",
+		"whiteboard_draw_graph for a mathematical coordinate plane",
+		"whiteboard_draw_diagram for Mermaid diagrams",
+	} {
+		if !strings.Contains(chart.Spec.Description, want) {
+			t.Errorf("whiteboard_draw_chart must explain %q: %s", want, chart.Spec.Description)
+		}
+	}
+
+	required, _ := chart.Spec.InputSchema["required"].([]string)
+	if fmt.Sprint(required) != "[chart_type data]" {
+		t.Errorf("required = %v, want [chart_type data]", required)
+	}
+
+	props, _ := chart.Spec.InputSchema["properties"].(map[string]any)
+	chartType, _ := props["chart_type"].(map[string]any)
+	if got := fmt.Sprint(chartType["enum"]); got != "[bar line pie]" {
+		t.Errorf("chart_type enum = %v, want [bar line pie]", got)
+	}
+
+	data, _ := props["data"].(map[string]any)
+	if got := fmt.Sprint(data["minItems"], data["maxItems"]); got != "2 12" {
+		t.Errorf("data bounds = %v, want 2 12", data)
+	}
+	dataItems, _ := data["items"].(map[string]any)
+	if itemRequired, _ := dataItems["required"].([]string); fmt.Sprint(itemRequired) != "[label value]" {
+		t.Errorf("entry required = %v, want [label value]", itemRequired)
+	}
+	itemProps, _ := dataItems["properties"].(map[string]any)
+	if value, _ := itemProps["value"].(map[string]any); value["type"] != "number" {
+		t.Errorf("value must be a number: %v", value)
+	}
+
+	// Plotting stays the client's job: no coordinate, step or tick knobs.
+	for _, key := range []string{"x_min", "x_max", "y_min", "y_max", "y_tick_step", "points", "bars"} {
+		if _, ok := props[key]; ok {
+			t.Errorf("chart must not accept a %q prop", key)
+		}
+	}
+	for _, key := range []string{"title", "x_axis_label", "y_axis_label", "show_values", "show_percentages", "show_grid", "color"} {
+		if _, ok := props[key].(map[string]any); !ok {
+			t.Errorf("chart must accept %q", key)
+		}
+	}
+
+	for _, args := range []string{
+		`{"chart_type":"bar","data":[{"label":"Cats","value":10},{"label":"Dogs","value":-4}]}`,
+		`{"chart_type":"line","data":[{"label":"Jan","value":3},{"label":"Feb","value":7}],"title":"Rain","show_values":true,"show_grid":false,"color":"blue"}`,
+		`{"chart_type":"pie","data":[{"label":"A","value":1},{"label":"B","value":2}],"show_percentages":false}`,
+	} {
+		if err := validateArgs(chart.Spec, args); err != nil {
+			t.Errorf("chart arguments must be accepted: %v (%s)", err, args)
+		}
+	}
+	if err := validateArgs(chart.Spec, `{"chart_type":"scatter","data":[{"label":"A","value":1},{"label":"B","value":2}]}`); err == nil {
+		t.Error("an unsupported chart type must be refused")
+	}
+	if err := validateArgs(chart.Spec, `{"chart_type":"bar","data":[{"label":"A","value":1}]}`); err == nil {
+		t.Error("a single category must be refused")
 	}
 }
 
@@ -1789,7 +1872,7 @@ func requireEnumProp(t *testing.T, props map[string]any, name string) {
 func TestWhiteboardSchemasExposeAnchoredLayouts(t *testing.T) {
 	reg := BuildRoomToolRegistry(fullFeatures(), testDeps())
 
-	for _, name := range []string{ToolWhiteboardWriteContent, ToolWhiteboardDrawGraph, ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram} {
+	for _, name := range []string{ToolWhiteboardWriteContent, ToolWhiteboardDrawGraph, ToolWhiteboardDrawChart, ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram} {
 		tool, ok := reg.Get(name)
 		if !ok {
 			t.Fatalf("%s must be registered", name)

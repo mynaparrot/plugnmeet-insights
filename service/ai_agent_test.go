@@ -3040,7 +3040,8 @@ func TestAIAgentTranscriptLedgerStopsAtTheCap(t *testing.T) {
 // TestIsTeachingTool locks in which tool calls belong in the transcript.
 func TestIsTeachingTool(t *testing.T) {
 	for _, name := range []string{
-		"whiteboard_write_content", "notepad_write", "create_quiz", "evaluate_speech",
+		"whiteboard_write_content", "whiteboard_draw_chart", "notepad_write", "create_quiz",
+		"evaluate_speech",
 		"fetch_external_knowledge", "report_off_topic_attempt", "ext_anything",
 	} {
 		if !isTeachingTool(name) {

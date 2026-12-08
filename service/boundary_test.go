@@ -830,6 +830,10 @@ func TestBuildLockedSystemInstructionExplainsInteractiveSurfaces(t *testing.T) {
 		"whiteboard_draw_shapes is the ONLY tool for geometric shapes",
 		"whiteboard_draw_graph is the ONLY tool for a coordinate plane",
 		"Never assemble a plane or a curve from whiteboard_draw_shapes lines",
+		"whiteboard_draw_chart",
+		"never estimate bar heights, coordinates or slice angles yourself",
+		"a pie chart of parts of one whole",
+		"a pie ignores color and the axis-only options",
 		"never turn graph values into guessed pixels",
 		`leave render_as at its default "image"`,
 		"Labelling shapes:",
@@ -1557,6 +1561,7 @@ func TestBoundaryGuardRecordCompletedTool(t *testing.T) {
 		mcp.ToolWhiteboardDrawDiagram,
 		mcp.ToolWhiteboardDrawShapes,
 		mcp.ToolWhiteboardDrawGraph,
+		mcp.ToolWhiteboardDrawChart,
 		mcp.ToolWhiteboardDrawFreehandSVG,
 		mcp.ToolWhiteboardWriteContent,
 	} {
@@ -1574,7 +1579,7 @@ func TestBoundaryGuardRecordCompletedTool(t *testing.T) {
 	// a malformed payload never counts
 	g.RecordCompletedTool(mcp.ToolSetWorkspaceLock, "not-json")
 
-	want := ActivityProgress{WhiteboardDrawings: 5, Quizzes: 2, NotepadEntries: 1, ParticipantExercises: 2}
+	want := ActivityProgress{WhiteboardDrawings: 6, Quizzes: 2, NotepadEntries: 1, ParticipantExercises: 2}
 	if got := g.ActivityProgress(); got != want {
 		t.Fatalf("ActivityProgress = %+v, want %+v", got, want)
 	}

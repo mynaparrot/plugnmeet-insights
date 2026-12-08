@@ -19,6 +19,7 @@ const (
 	ToolWhiteboardWriteContent    = "whiteboard_write_content"
 	ToolWhiteboardDrawShapes      = "whiteboard_draw_shapes"
 	ToolWhiteboardDrawGraph       = "whiteboard_draw_graph"
+	ToolWhiteboardDrawChart       = "whiteboard_draw_chart"
 	ToolWhiteboardDrawFreehandSVG = "whiteboard_draw_freehand_svg"
 	ToolWhiteboardDrawDiagram     = "whiteboard_draw_diagram"
 	ToolWhiteboardLaserPoint      = "whiteboard_laser_point"
@@ -339,9 +340,9 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"x_min/x_max/y_min/y_max define the domain, series carry [x, y] point pairs, and markers carry " +
 				"single points with an optional label. Sample every function yourself — no expression is " +
 				"evaluated for you — and keep every point inside the declared domain. Axes alone are valid " +
-				"(no series or markers). Not for network/flow diagrams (whiteboard_draw_diagram), bar or pie " +
-				"charts, or pictures; never assemble axes or curves out of whiteboard_draw_shapes lines, " +
-				"whiteboard_draw_freehand_svg or whiteboard_write_content." +
+				"(no series or markers). Not for network/flow diagrams (whiteboard_draw_diagram), categorical " +
+				"bar/line/pie charts (whiteboard_draw_chart), or pictures; never assemble axes or curves out " +
+				"of whiteboard_draw_shapes lines, whiteboard_draw_freehand_svg or whiteboard_write_content." +
 				whiteboardGroupResultDesc,
 			InputSchema: objectSchema(map[string]any{
 				"x_min":        map[string]any{"type": "number", "description": "Left end of the x domain (must be less than x_max)."},
@@ -373,6 +374,48 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"anchor_element_id":          stringProp(whiteboardAnchorPropDesc, 120),
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "x_min", "x_max", "y_min", "y_max"),
+		},
+		Prepare: prepare,
+	})
+
+	reg.Register(&Tool{
+		Kind: ToolKindClient,
+		Spec: &insights.MCPToolSpec{
+			Name: ToolWhiteboardDrawChart,
+			Description: "The ONLY tool for a categorical data chart of one data series: a vertical bar chart, " +
+				"a categorical line chart, or a pie chart of parts of one whole. Pass chart_type (\"bar\", " +
+				"\"line\" or \"pie\") and data = 2-12 { label, value } entries in display order — never pixel " +
+				"coordinates, axes, tick values, bar sizes or slice angles, because the client owns the axes, " +
+				"the readable ticks, the proportions and the placement. Bars stand on a zero baseline and may " +
+				"be negative; a line chart connects the category centres in order and scales to the data. A pie " +
+				"takes values of zero or more that do not all vanish: it starts at 12 o'clock, runs clockwise in " +
+				"input order, uses its own fixed category colours (color is ignored) and prints every category in " +
+				"a legend with its value and share, so never label the slices yourself. x_axis_label, " +
+				"y_axis_label and show_grid belong to bar and line charts only. Use whiteboard_draw_graph for a " +
+				"mathematical coordinate plane or a function, whiteboard_draw_diagram for Mermaid diagrams such " +
+				"as flowcharts, mind maps and timelines, and whiteboard_draw_shapes for geometry." +
+				whiteboardGroupResultDesc,
+			InputSchema: objectSchema(map[string]any{
+				"chart_type": enumProp(`Chart type: "bar" for vertical bars on a zero baseline, "line" for a categorical line, "pie" for parts of one whole.`, "bar", "line", "pie"),
+				"data": arrayProp("Categories in display order (2-12).", objectSchema(map[string]any{
+					"label": stringProp("Short category name: under the axis, or in the pie legend.", 40),
+					"value": map[string]any{"type": "number", "description": "Value of the category; negative values are allowed for bars and lines, a pie needs zero or more."},
+				}, "label", "value"), 2, 12),
+				"title":                      stringProp("Title above the chart.", 80),
+				"x_axis_label":               stringProp("Bar and line charts: name under the category axis (for example the unit).", 40),
+				"y_axis_label":               stringProp("Bar and line charts: name above the value axis.", 40),
+				"show_values":                boolProp("Print each value: beside its bar or point, or in the pie legend. Defaults to true for bars and pies, false for lines."),
+				"show_percentages":           boolProp("Pie only: print each category's share of the whole in the legend, to one decimal and adding up to 100.0%. Defaults to true."),
+				"show_grid":                  boolProp("Bar and line charts: draw the horizontal grid behind the marks. Defaults to true."),
+				"color":                      enumProp("Colour of the bars or the line; a pie uses its own fixed category colours, so this is ignored.", "black", "blue", "red", "green", "orange", "violet"),
+				"width":                      map[string]any{"type": "number", "minimum": 200, "maximum": 1600, "description": "Chart width in pixels; the client scales it down to the printable page."},
+				"height":                     map[string]any{"type": "number", "minimum": 160, "maximum": 1600, "description": "Chart height in pixels; the client scales it down to the printable page."},
+				"x":                          map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
+				"y":                          map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
+				"layout":                     enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+				"anchor_element_id":          stringProp(whiteboardAnchorPropDesc, 120),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
+			}, "chart_type", "data"),
 		},
 		Prepare: prepare,
 	})
