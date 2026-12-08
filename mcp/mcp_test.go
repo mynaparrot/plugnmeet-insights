@@ -337,8 +337,9 @@ func TestBuildRoomToolRegistryFeatureGating(t *testing.T) {
 			ToolPublishChatMessage,
 			ToolGetRoomInfo, ToolRecordLearningProgress, ToolFetchExternalKnowledge,
 			ToolNotepadWrite, ToolNotepadRead, ToolWhiteboardWriteContent, ToolWhiteboardDrawShapes,
-			ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram, ToolWhiteboardLaserPoint,
-			ToolWhiteboardManageBoard, ToolWhiteboardCaptureSnapshot, ToolSetWorkspaceLock,
+			ToolWhiteboardDrawGraph, ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram,
+			ToolWhiteboardLaserPoint, ToolWhiteboardManageBoard, ToolWhiteboardCaptureSnapshot,
+			ToolSetWorkspaceLock,
 		} {
 			if !hasTool(reg, name) {
 				t.Errorf("%s must be registered", name)
@@ -347,7 +348,7 @@ func TestBuildRoomToolRegistryFeatureGating(t *testing.T) {
 		if hasTool(reg, ToolDraftQuiz) || hasTool(reg, ToolPublishQuiz) {
 			t.Error("the quiz approval flow must stay off without RequireQuizApproval")
 		}
-		if got, want := len(reg.Specs()), 19; got != want {
+		if got, want := len(reg.Specs()), 20; got != want {
 			t.Errorf("specs = %d, want %d", got, want)
 		}
 	})
@@ -1349,9 +1350,9 @@ func TestWhiteboardToolsRevealWhiteboardFirst(t *testing.T) {
 	reg := BuildRoomToolRegistry(fullFeatures(), deps)
 
 	names := []string{
-		ToolWhiteboardWriteContent, ToolWhiteboardDrawShapes, ToolWhiteboardDrawFreehandSVG,
-		ToolWhiteboardDrawDiagram, ToolWhiteboardLaserPoint, ToolWhiteboardManageBoard,
-		ToolWhiteboardCaptureSnapshot,
+		ToolWhiteboardWriteContent, ToolWhiteboardDrawShapes, ToolWhiteboardDrawGraph,
+		ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram, ToolWhiteboardLaserPoint,
+		ToolWhiteboardManageBoard, ToolWhiteboardCaptureSnapshot,
 	}
 	for _, name := range names {
 		tool, ok := reg.Get(name)
@@ -1412,6 +1413,79 @@ func TestWhiteboardToolStopsWhenRevealFails(t *testing.T) {
 	}
 }
 
+func TestWhiteboardGraphSchemaTakesMathCoordinates(t *testing.T) {
+	reg := BuildRoomToolRegistry(fullFeatures(), testDeps())
+
+	graph, ok := reg.Get(ToolWhiteboardDrawGraph)
+	if !ok {
+		t.Fatal("whiteboard_draw_graph must be registered")
+	}
+	if graph.Kind != ToolKindClient {
+		t.Fatalf("kind = %q, want %q", graph.Kind, ToolKindClient)
+	}
+
+	for _, want := range []string{
+		"ONLY tool for a coordinate plane",
+		"mathematical coordinates, never pixels",
+		"Sample every function yourself",
+		"Axes alone are valid",
+		"out of whiteboard_draw_shapes lines",
+		"whiteboard_draw_freehand_svg",
+	} {
+		if !strings.Contains(graph.Spec.Description, want) {
+			t.Errorf("whiteboard_draw_graph must explain %q: %s", want, graph.Spec.Description)
+		}
+	}
+
+	required, _ := graph.Spec.InputSchema["required"].([]string)
+	if fmt.Sprint(required) != "[x_min x_max y_min y_max]" {
+		t.Errorf("required = %v, want the full domain", required)
+	}
+
+	for _, args := range []string{
+		`{"x_min":0,"x_max":10,"y_min":-5,"y_max":5}`,
+		`{"x_min":0,"x_max":10,"y_min":-5,"y_max":5,"series":[{"points":[[0,0],[5,5]]}],"markers":[{"x":2,"y":3,"label":"A(2,3)"}]}`,
+		`{"x_min":0,"x_max":10,"y_min":-5,"y_max":5,"x_tick_step":0.5,"y_tick_step":1,"show_grid":false,"x_axis_label":"time"}`,
+	} {
+		if err := validateArgs(graph.Spec, args); err != nil {
+			t.Errorf("graph arguments must be accepted: %v (%s)", err, args)
+		}
+	}
+	if err := validateArgs(graph.Spec, `{"x_min":0,"x_max":10,"y_min":-5}`); err == nil {
+		t.Error("an incomplete domain must be refused")
+	}
+
+	props, _ := graph.Spec.InputSchema["properties"].(map[string]any)
+	for _, key := range []string{"x_min", "x_max", "y_min", "y_max", "x_tick_step", "y_tick_step"} {
+		if prop, _ := props[key].(map[string]any); prop["type"] != "number" {
+			t.Errorf("%s must be a number: %v", key, prop)
+		}
+	}
+
+	series, _ := props["series"].(map[string]any)
+	if got := fmt.Sprint(series["maxItems"]); got != "4" {
+		t.Errorf("series maxItems = %v, want 4", series["maxItems"])
+	}
+	seriesItems, _ := series["items"].(map[string]any)
+	seriesProps, _ := seriesItems["properties"].(map[string]any)
+	points, _ := seriesProps["points"].(map[string]any)
+	if got := fmt.Sprint(points["minItems"], points["maxItems"]); got != "1 200" {
+		t.Errorf("series points bounds = %v, want 1 200", points)
+	}
+	if _, ok := seriesProps["show_points"]; !ok {
+		t.Error("a series must offer show_points")
+	}
+
+	markers, _ := props["markers"].(map[string]any)
+	if got := fmt.Sprint(markers["maxItems"]); got != "12" {
+		t.Errorf("markers maxItems = %v, want 12", markers["maxItems"])
+	}
+	markerItems, _ := markers["items"].(map[string]any)
+	if markerRequired, _ := markerItems["required"].([]string); fmt.Sprint(markerRequired) != "[x y]" {
+		t.Errorf("marker required = %v, want [x y]", markerRequired)
+	}
+}
+
 func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 	reg := BuildRoomToolRegistry(fullFeatures(), testDeps())
 
@@ -1464,8 +1538,22 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 		t.Errorf("shape label must read as centred text: %v", label)
 	}
 	vertexLabels, _ := shapeItemProps["vertex_labels"].(map[string]any)
-	if got := fmt.Sprint(vertexLabels["minItems"], vertexLabels["maxItems"]); got != "4 4" {
-		t.Errorf("vertex_labels must have exactly four slots: %v", vertexLabels)
+	// Three for a triangle up to eight for an octagon: the per-shape and per-sides
+	// count is enforced by the client, the schema only bounds the slots.
+	if got := fmt.Sprint(vertexLabels["minItems"], vertexLabels["maxItems"]); got != "3 8" {
+		t.Errorf("vertex_labels must hold three to eight slots: %v", vertexLabels)
+	}
+	// sides only applies to regular_polygon, so the schema documents its range and
+	// the client refuses a missing or out-of-range value.
+	sides, _ := shapeItemProps["sides"].(map[string]any)
+	if sides["type"] != "integer" {
+		t.Errorf("sides must be an integer: %v", sides)
+	}
+	if got := fmt.Sprint(sides["minimum"], sides["maximum"]); got != "3 8" {
+		t.Errorf("sides must be bounded to 3..8: %v", sides)
+	}
+	if got, _ := sides["description"].(string); !strings.Contains(got, "regular_polygon") {
+		t.Errorf("sides must name its shape: %v", sides)
 	}
 	vertexItems, _ := vertexLabels["items"].(map[string]any)
 	if vertexItems["type"] != "string" {
@@ -1475,33 +1563,112 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 		"rectangle TL/TR/BR/BL",
 		"top-left, top-right, bottom-right, bottom-left",
 		"diamond top/right/bottom/left",
+		"triangle top/bottom-right/bottom-left",
 		`"" to skip a vertex`,
 		"Rectangle ABCD or diamond ABCD",
+		"a triangle with A at the apex, B bottom-right and C bottom-left",
+		"right_triangle top-left/bottom-right/bottom-left",
+		"scalene_triangle apex/bottom-right/bottom-left",
+		"parallelogram and trapezium top-left/top-right/bottom-right/bottom-left",
+		"regular_polygon clockwise from the top",
+		"angle exactly three in [A, B, C] order where B is the vertex both sides share",
 	} {
 		if !strings.Contains(shapes.Spec.Description, want) {
 			t.Errorf("whiteboard_draw_shapes must explain vertex label order %q: %s", want, shapes.Spec.Description)
 		}
 	}
 	gotPrompt, _ := vertexLabels["description"].(string)
-	for _, want := range []string{"exactly four strings", "[top, right, bottom, left]", "comparison_table"} {
+	for _, want := range []string{"triangle exactly three in [top, bottom-right, bottom-left] order", "[top, right, bottom, left]", "comparison_table"} {
 		if !strings.Contains(gotPrompt, want) {
 			t.Errorf("vertex_labels must describe %q: %s", want, gotPrompt)
 		}
 	}
-	if !strings.Contains(shapes.Spec.Description, "never circles, ellipses, extra shapes") {
+	if !strings.Contains(shapes.Spec.Description, "never marker circles, ellipses, extra shapes") {
 		t.Errorf("whiteboard_draw_shapes must forbid marker shapes for vertices: %s", shapes.Spec.Description)
 	}
+	for _, want := range []string{
+		"circle is an ellipse with one diameter",
+		"signed width/height deltas",
+		"0 draws a true horizontal or vertical stroke",
+	} {
+		if !strings.Contains(shapes.Spec.Description, want) {
+			t.Errorf("whiteboard_draw_shapes must explain %q: %s", want, shapes.Spec.Description)
+		}
+	}
+
+	// A circle is a shape of its own, and a line's width/height are signed
+	// deltas: the shared schema cannot be conditional, so both must pass and the
+	// client does the per-type validation.
+	shapeTypes, _ := shapeItemProps["type"].(map[string]any)
+	if types, _ := shapeTypes["enum"].([]string); !containsString(types, "circle") {
+		t.Errorf("shape type enum must offer circle: %v", shapeTypes["enum"])
+	}
+	for _, want := range []string{
+		"right_triangle", "scalene_triangle", "parallelogram", "trapezium", "regular_polygon", "angle",
+	} {
+		if types, _ := shapeTypes["enum"].([]string); !containsString(types, want) {
+			t.Errorf("shape type enum must offer %s: %v", want, shapeTypes["enum"])
+		}
+	}
+	// An angle is one diameter square too, so its two degrees properties are
+	// documented here and the client refuses a missing or out-of-range angle.
+	angleDegrees, _ := shapeItemProps["angle_degrees"].(map[string]any)
+	if angleDegrees["type"] != "number" {
+		t.Errorf("angle_degrees must be a number: %v", angleDegrees)
+	}
+	if got := fmt.Sprint(angleDegrees["minimum"], angleDegrees["maximum"]); got != "1 180" {
+		t.Errorf("angle_degrees must be bounded to 1..180: %v", angleDegrees)
+	}
+	if got, _ := angleDegrees["description"].(string); !strings.Contains(got, "angle") {
+		t.Errorf("angle_degrees must name its shape: %v", got)
+	}
+	orientation, _ := shapeItemProps["orientation_degrees"].(map[string]any)
+	if orientation["type"] != "number" {
+		t.Errorf("orientation_degrees must be a number: %v", orientation)
+	}
+	if got, _ := orientation["description"].(string); !strings.Contains(got, "counter-clockwise") {
+		t.Errorf("orientation_degrees must explain its direction: %v", got)
+	}
+	if !strings.Contains(shapes.Spec.Description, "small square marker a right angle gets instead of an arc") {
+		t.Errorf("whiteboard_draw_shapes must explain the right-angle marker: %s", shapes.Spec.Description)
+	}
+	for _, prop := range []string{"width", "height"} {
+		size, _ := shapeItemProps[prop].(map[string]any)
+		// Zero and negative deltas stay valid, but a runaway negative is refused.
+		if got := fmt.Sprint(size["minimum"]); got != "-2000" {
+			t.Errorf("%s minimum = %v, want -2000", prop, size["minimum"])
+		}
+		if got := fmt.Sprint(size["maximum"]); got != "2000" {
+			t.Errorf("%s maximum = %v, want 2000", prop, size["maximum"])
+		}
+		if got, _ := size["description"].(string); !strings.Contains(got, "signed") {
+			t.Errorf("%s must explain signed deltas: %v", prop, size)
+		}
+	}
+
 	for _, args := range []string{
 		`{"shapes":[{"type":"rectangle","vertex_labels":["A","B","C","D"]}]}`,
 		`{"shapes":[{"type":"diamond","vertex_labels":["A","B","C","D"]}]}`,
 		`{"shapes":[{"type":"diamond","vertex_labels":["A","","C",""]}]}`,
 		`{"shapes":[{"type":"diamond","vertex_labels":["A","B","C","D"],"label":"Rhombus"}]}`,
+		`{"shapes":[{"type":"triangle","vertex_labels":["A","B","C"]}]}`,
+		`{"shapes":[{"type":"triangle","vertex_labels":["A","","C"],"label":"Triangle"}]}`,
+		`{"shapes":[{"type":"circle","width":160}]}`,
+		`{"shapes":[{"type":"right_triangle","vertex_labels":["A","B","C"]}]}`,
+		`{"shapes":[{"type":"scalene_triangle","vertex_labels":["A","B","C"]}]}`,
+		`{"shapes":[{"type":"parallelogram","vertex_labels":["A","B","C","D"]}]}`,
+		`{"shapes":[{"type":"trapezium","vertex_labels":["A","","C","D"]}]}`,
+		`{"shapes":[{"type":"regular_polygon","sides":6,"vertex_labels":["A","B","C","D","E","F"]}]}`,
+		`{"shapes":[{"type":"regular_polygon","sides":3}]}`,
+		`{"shapes":[{"type":"angle","angle_degrees":60}]}`,
+		`{"shapes":[{"type":"angle","angle_degrees":90,"orientation_degrees":30,"label":"θ","vertex_labels":["A","B","C"]}]}`,
+		`{"shapes":[{"type":"line","width":-300,"height":0}]}`,
+		`{"shapes":[{"type":"arrow","width":0,"height":-200}]}`,
 	} {
 		if err := validateArgs(shapes.Spec, args); err != nil {
 			t.Errorf("vertex_labels must be accepted: %v (%s)", err, args)
 		}
 	}
-
 	freehand, _ := reg.Get(ToolWhiteboardDrawFreehandSVG)
 	if err := validateArgs(freehand.Spec, `{"svg":"<path d=\"M0 0 L1 1\"/>"}`); err != nil {
 		t.Errorf("svg alone must satisfy whiteboard_draw_freehand_svg: %v", err)
@@ -1622,7 +1789,7 @@ func requireEnumProp(t *testing.T, props map[string]any, name string) {
 func TestWhiteboardSchemasExposeAnchoredLayouts(t *testing.T) {
 	reg := BuildRoomToolRegistry(fullFeatures(), testDeps())
 
-	for _, name := range []string{ToolWhiteboardWriteContent, ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram} {
+	for _, name := range []string{ToolWhiteboardWriteContent, ToolWhiteboardDrawGraph, ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram} {
 		tool, ok := reg.Get(name)
 		if !ok {
 			t.Fatalf("%s must be registered", name)

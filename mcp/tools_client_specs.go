@@ -18,6 +18,7 @@ const (
 
 	ToolWhiteboardWriteContent    = "whiteboard_write_content"
 	ToolWhiteboardDrawShapes      = "whiteboard_draw_shapes"
+	ToolWhiteboardDrawGraph       = "whiteboard_draw_graph"
 	ToolWhiteboardDrawFreehandSVG = "whiteboard_draw_freehand_svg"
 	ToolWhiteboardDrawDiagram     = "whiteboard_draw_diagram"
 	ToolWhiteboardLaserPoint      = "whiteboard_laser_point"
@@ -221,11 +222,21 @@ const whiteboardGroupResultDesc = " Each call creates one visual group and retur
 const whiteboardWriteXYPropDesc = "Optional best-effort scene coordinate; omit for automatic placement. " +
 	"The client may relocate it for collisions or bounds."
 
-const whiteboardVertexLabelsPropDesc = "Vertex labels for this one shape, exactly four strings; \"\" skips a " +
-	"slot. Rectangle order is [top-left, top-right, bottom-right, bottom-left], diamond order is " +
-	"[top, right, bottom, left]. Rectangle or diamond ABCD is that shape with [\"A\",\"B\",\"C\",\"D\"]; " +
-	"never name vertices with a comparison_table/write_content, with extra marker shapes, or with " +
-	"anchored/relative labels."
+const whiteboardVertexLabelsPropDesc = "Vertex labels for this one shape; \"\" skips a slot. Rectangle takes " +
+	"four in [top-left, top-right, bottom-right, bottom-left] order, diamond four in " +
+	"[top, right, bottom, left] order, triangle exactly three in [top, bottom-right, bottom-left] " +
+	"order (rectangle or diamond ABCD is that shape with [\"A\",\"B\",\"C\",\"D\"], triangle ABC with " +
+	"[\"A\",\"B\",\"C\"]). right_triangle and scalene_triangle take exactly three, parallelogram and " +
+	"trapezium exactly four, regular_polygon exactly as many as its sides (3-8), and angle exactly three " +
+	"in [A, B, C] order where B is the vertex both sides share, A sits on the first side and C on the " +
+	"second, always in the shape's own vertex order with regular_polygon starting at the top and going " +
+	"clockwise; never name vertices with a comparison_table/write_content, with extra marker shapes, or " +
+	"with anchored/relative labels."
+
+const whiteboardShapeSizePropDesc = "Positive size of a closed shape. For line and arrow it is a signed " +
+	"delta instead, starting at x/y: width 0 or height 0 draws a true horizontal or vertical stroke, and " +
+	"a negative value draws it the other way. Geometry bigger than the printable page is scaled down on " +
+	"the client."
 
 func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 	prepare := whiteboardPrepare(deps)
@@ -265,38 +276,103 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 		Kind: ToolKindClient,
 		Spec: &insights.MCPToolSpec{
 			Name: ToolWhiteboardDrawShapes,
-			Description: "The ONLY tool for geometric shapes (rectangle, ellipse, diamond, arrow, line), " +
-				"marking/underlining/circling an element via target_element_id (plus target_text for a specific word), " +
-				"or connecting elements via start_element_id/end_element_id. label is text centred inside a shape; " +
-				"vertex_labels names the vertices of that same shape, in its own order: rectangle TL/TR/BR/BL " +
-				"(top-left, top-right, bottom-right, bottom-left), diamond top/right/bottom/left, with \"\" to skip " +
-				"a vertex. Rectangle ABCD or diamond ABCD is one shape with vertex_labels=[\"A\",\"B\",\"C\",\"D\"], " +
-				"never circles, ellipses, extra shapes or separate anchored labels for the corners. " +
+			Description: "The ONLY tool for geometric shapes (rectangle, ellipse, circle, diamond, triangle, " +
+				"arrow, line, right_triangle, scalene_triangle, parallelogram, trapezium, regular_polygon, " +
+				"angle), marking/underlining/circling an element via target_element_id (plus target_text " +
+				"for a specific word), or connecting elements via start_element_id/end_element_id. circle is an " +
+				"ellipse with one diameter (its width, else its height); regular_polygon needs sides 3-8 and is " +
+				"equal-sided too, so it takes one diameter. angle needs angle_degrees (1-180) between its two " +
+				"sides and takes one diameter too; orientation_degrees says which way the first side points " +
+				"(0 = right, 90 = up, growing counter-clockwise) and its label is the angle text such as θ " +
+				"placed by the arc, or by the small square marker a right angle gets instead of an arc. " +
+				"line and arrow take signed width/height " +
+				"deltas: 0 draws a true horizontal or vertical stroke and a negative value draws it the other " +
+				"way, while every other shape needs positive width and height. label is text centred inside a " +
+				"shape; vertex_labels names the vertices of that same shape, in its own order: rectangle TL/TR/BR/BL " +
+				"(top-left, top-right, bottom-right, bottom-left), diamond top/right/bottom/left, triangle " +
+				"top/bottom-right/bottom-left, right_triangle top-left/bottom-right/bottom-left (right angle " +
+				"at the bottom-left), scalene_triangle apex/bottom-right/bottom-left, parallelogram and " +
+				"trapezium top-left/top-right/bottom-right/bottom-left, regular_polygon clockwise from the top, " +
+				"angle exactly three in [A, B, C] order where B is the vertex both sides share, A sits on the " +
+				"first side and C on the second, with \"\" to skip a vertex. Rectangle ABCD or diamond ABCD is one " +
+				"shape with vertex_labels=[\"A\",\"B\",\"C\",\"D\"], a triangle with A at the apex, B bottom-right " +
+				"and C bottom-left with [\"A\",\"B\",\"C\"], " +
+				"never marker circles, ellipses, extra shapes or separate anchored labels for the corners. " +
 				"Omit x/y for automatic placement." +
 				whiteboardGroupResultDesc,
 			InputSchema: objectSchema(map[string]any{
 				"shapes": arrayProp("The shapes to draw.", objectSchema(map[string]any{
-					"type":              enumProp("Shape type.", "rectangle", "ellipse", "diamond", "arrow", "line"),
-					"label":             stringProp("Text centred inside the shape.", 120),
-					"vertex_labels":     arrayProp(whiteboardVertexLabelsPropDesc, stringProp("One vertex label; \"\" skips it.", 24), 4, 4),
-					"x":                 map[string]any{"type": "number"},
-					"y":                 map[string]any{"type": "number"},
-					"width":             map[string]any{"type": "number", "minimum": 20, "maximum": 2000},
-					"height":            map[string]any{"type": "number", "minimum": 20, "maximum": 2000},
-					"stroke_color":      enumProp("Stroke colour (black for teaching; red for correction marks).", "black", "blue", "red", "green", "orange", "violet"),
-					"background_color":  enumProp("Fill colour.", "transparent", "white", "yellow", "green", "blue", "red"),
-					"fill_style":        enumProp("Fill style.", "hachure", "cross-hatch", "solid"),
-					"stroke_width":      intProp("Stroke width.", 1, 4),
-					"target_element_id": stringProp("Element to wrap or mark instead of x/y/width/height.", 120),
-					"target_text":       stringProp("Word or phrase inside target_element_id to underline, circle or box.", 120),
-					"padding":           map[string]any{"type": "number", "minimum": 4, "maximum": 64},
-					"start_element_id":  stringProp("For arrows and lines: bind the start to this element.", 120),
-					"end_element_id":    stringProp("For arrows and lines: bind the end to this element.", 120),
-					"layout":            enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
-					"anchor_element_id": stringProp(whiteboardAnchorPropDesc, 120),
+					"type":                enumProp("Shape type.", "rectangle", "ellipse", "circle", "diamond", "triangle", "arrow", "line", "right_triangle", "scalene_triangle", "parallelogram", "trapezium", "regular_polygon", "angle"),
+					"label":               stringProp("Text centred inside the shape; for an angle it is the angle text (θ) placed by the arc.", 120),
+					"sides":               intProp("Vertex count of a regular_polygon (required for it, ignored otherwise); equal sides clockwise from the top.", 3, 8),
+					"angle_degrees":       map[string]any{"type": "number", "minimum": 1, "maximum": 180, "description": "Angle between the two sides of an angle shape in degrees (required for it, ignored otherwise)."},
+					"orientation_degrees": map[string]any{"type": "number", "description": "Direction the first side of an angle points to, in degrees: 0 = right, 90 = up, growing counter-clockwise. Defaults to 0."},
+					"vertex_labels":       arrayProp(whiteboardVertexLabelsPropDesc, stringProp("One vertex label; \"\" skips it.", 24), 3, 8),
+					"x":                   map[string]any{"type": "number"},
+					"y":                   map[string]any{"type": "number"},
+					"width":               map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePropDesc},
+					"height":              map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePropDesc},
+					"stroke_color":        enumProp("Stroke colour (black for teaching; red for correction marks).", "black", "blue", "red", "green", "orange", "violet"),
+					"background_color":    enumProp("Fill colour.", "transparent", "white", "yellow", "green", "blue", "red"),
+					"fill_style":          enumProp("Fill style.", "hachure", "cross-hatch", "solid"),
+					"stroke_width":        intProp("Stroke width.", 1, 4),
+					"target_element_id":   stringProp("Element to wrap or mark instead of x/y/width/height.", 120),
+					"target_text":         stringProp("Word or phrase inside target_element_id to underline, circle or box.", 120),
+					"padding":             map[string]any{"type": "number", "minimum": 4, "maximum": 64},
+					"start_element_id":    stringProp("For arrows and lines: bind the start to this element.", 120),
+					"end_element_id":      stringProp("For arrows and lines: bind the end to this element.", 120),
+					"layout":              enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+					"anchor_element_id":   stringProp(whiteboardAnchorPropDesc, 120),
 				}, "type"), 1, 8),
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "shapes"),
+		},
+		Prepare: prepare,
+	})
+
+	reg.Register(&Tool{
+		Kind: ToolKindClient,
+		Spec: &insights.MCPToolSpec{
+			Name: ToolWhiteboardDrawGraph,
+			Description: "The ONLY tool for a coordinate plane: x/y axes, grid, ticks, plotted functions/" +
+				"polylines, and labelled points such as A(2,3). Pass mathematical coordinates, never pixels: " +
+				"x_min/x_max/y_min/y_max define the domain, series carry [x, y] point pairs, and markers carry " +
+				"single points with an optional label. Sample every function yourself — no expression is " +
+				"evaluated for you — and keep every point inside the declared domain. Axes alone are valid " +
+				"(no series or markers). Not for network/flow diagrams (whiteboard_draw_diagram), bar or pie " +
+				"charts, or pictures; never assemble axes or curves out of whiteboard_draw_shapes lines, " +
+				"whiteboard_draw_freehand_svg or whiteboard_write_content." +
+				whiteboardGroupResultDesc,
+			InputSchema: objectSchema(map[string]any{
+				"x_min":        map[string]any{"type": "number", "description": "Left end of the x domain (must be less than x_max)."},
+				"x_max":        map[string]any{"type": "number", "description": "Right end of the x domain."},
+				"y_min":        map[string]any{"type": "number", "description": "Bottom end of the y domain (must be less than y_max)."},
+				"y_max":        map[string]any{"type": "number", "description": "Top end of the y domain."},
+				"x_tick_step":  map[string]any{"type": "number", "exclusiveMinimum": 0, "description": "Optional spacing between x ticks; the client raises a step that would crowd the axis and picks a readable 1/2/5 step when omitted."},
+				"y_tick_step":  map[string]any{"type": "number", "exclusiveMinimum": 0, "description": "Optional spacing between y ticks; the client raises a step that would crowd the axis and picks a readable 1/2/5 step when omitted."},
+				"show_grid":    boolProp("Draw the grid behind the axes. Defaults to true."),
+				"x_axis_label": stringProp(`Name written at the end of the x axis; defaults to "x".`, 24),
+				"y_axis_label": stringProp(`Name written at the top of the y axis; defaults to "y".`, 24),
+				"series": arrayProp("Plotted functions/polylines in drawing order (1-4).", objectSchema(map[string]any{
+					"points":       arrayProp("Ordinate pairs [x, y] in drawing order (max 200).", map[string]any{"type": "array", "items": map[string]any{"type": "number"}, "minItems": 2, "maxItems": 2}, 1, 200),
+					"label":        stringProp("Legend text for this line.", 40),
+					"stroke_color": enumProp("Line colour.", "black", "blue", "red", "green", "orange", "violet"),
+					"show_points":  boolProp("Also draw a small dot on each sample. Defaults to false."),
+				}, "points"), 1, 4),
+				"markers": arrayProp("Standalone labelled points such as A(2,3) (1-12).", objectSchema(map[string]any{
+					"x":            map[string]any{"type": "number", "description": "Mathematical x of the point."},
+					"y":            map[string]any{"type": "number", "description": "Mathematical y of the point."},
+					"label":        stringProp(`Text beside the point, e.g. "A(2,3)".`, 24),
+					"stroke_color": enumProp("Marker colour.", "black", "blue", "red", "green", "orange", "violet"),
+				}, "x", "y"), 1, 12),
+				"width":                      map[string]any{"type": "number", "minimum": 200, "maximum": 1600, "description": "Plane width in pixels; the client scales it down to the printable page."},
+				"height":                     map[string]any{"type": "number", "minimum": 160, "maximum": 1600, "description": "Plane height in pixels; the client scales it down to the printable page."},
+				"x":                          map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
+				"y":                          map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
+				"layout":                     enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+				"anchor_element_id":          stringProp(whiteboardAnchorPropDesc, 120),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
+			}, "x_min", "x_max", "y_min", "y_max"),
 		},
 		Prepare: prepare,
 	})

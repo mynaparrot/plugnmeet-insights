@@ -98,7 +98,7 @@ func (g *BoundaryGuard) RecordCompletedTool(toolName, argsJSON string) {
 	defer g.mu.Unlock()
 
 	switch toolName {
-	case mcp.ToolWhiteboardDrawDiagram, mcp.ToolWhiteboardDrawShapes, mcp.ToolWhiteboardDrawFreehandSVG, mcp.ToolWhiteboardWriteContent:
+	case mcp.ToolWhiteboardDrawDiagram, mcp.ToolWhiteboardDrawShapes, mcp.ToolWhiteboardDrawGraph, mcp.ToolWhiteboardDrawFreehandSVG, mcp.ToolWhiteboardWriteContent:
 		g.activityProgress.WhiteboardDrawings++
 	case mcp.ToolCreateQuiz, mcp.ToolCreatePoll:
 		g.activityProgress.Quizzes++

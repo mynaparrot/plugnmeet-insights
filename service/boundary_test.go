@@ -828,13 +828,25 @@ func TestBuildLockedSystemInstructionExplainsInteractiveSurfaces(t *testing.T) {
 		"whiteboard_draw_diagram (Mermaid) is the default choice for most visuals",
 		"gantt charts, quadrant charts, timelines, mind maps",
 		"whiteboard_draw_shapes is the ONLY tool for geometric shapes",
+		"whiteboard_draw_graph is the ONLY tool for a coordinate plane",
+		"Never assemble a plane or a curve from whiteboard_draw_shapes lines",
+		"never turn graph values into guessed pixels",
 		`leave render_as at its default "image"`,
 		"Labelling shapes:",
 		"label is text centred inside a shape",
 		"vertex_labels names the vertices of that same shape",
 		"[top-left, top-right, bottom-right, bottom-left] order",
-		"diamond in [top, right, bottom, left] order",
+		"diamond four in [top, right, bottom, left] order",
 		`rectangle or diamond ABCD => vertex_labels=["A","B","C","D"]`,
+		"triangle exactly three in [top, bottom-right, bottom-left] order",
+		`triangle ABC with A at the apex => vertex_labels=["A","B","C"]`,
+		"right_triangle and scalene_triangle exactly three in [top-left, bottom-right, bottom-left]",
+		"parallelogram and trapezium exactly four",
+		"regular_polygon exactly as many as its sides",
+		"regular_polygon with sides 3-8",
+		"angle exactly three in [A, B, C] order where B is the vertex both sides share",
+		"angle with angle_degrees 1-180",
+		"small square marker instead of the arc",
 		"never name vertices with a comparison_table, whiteboard_write_content, marker shapes, or separate labels",
 		"The shape itself may still use anchored/relative layouts",
 		"Never guess pixel x/y coordinates",
@@ -1544,6 +1556,7 @@ func TestBoundaryGuardRecordCompletedTool(t *testing.T) {
 	for _, tool := range []string{
 		mcp.ToolWhiteboardDrawDiagram,
 		mcp.ToolWhiteboardDrawShapes,
+		mcp.ToolWhiteboardDrawGraph,
 		mcp.ToolWhiteboardDrawFreehandSVG,
 		mcp.ToolWhiteboardWriteContent,
 	} {
@@ -1561,7 +1574,7 @@ func TestBoundaryGuardRecordCompletedTool(t *testing.T) {
 	// a malformed payload never counts
 	g.RecordCompletedTool(mcp.ToolSetWorkspaceLock, "not-json")
 
-	want := ActivityProgress{WhiteboardDrawings: 4, Quizzes: 2, NotepadEntries: 1, ParticipantExercises: 2}
+	want := ActivityProgress{WhiteboardDrawings: 5, Quizzes: 2, NotepadEntries: 1, ParticipantExercises: 2}
 	if got := g.ActivityProgress(); got != want {
 		t.Fatalf("ActivityProgress = %+v, want %+v", got, want)
 	}
