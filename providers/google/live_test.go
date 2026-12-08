@@ -112,6 +112,55 @@ func TestCreateRealtimeSessionSendsTheModel(t *testing.T) {
 	}
 }
 
+func TestCreateRealtimeSessionSendsContextWindowCompression(t *testing.T) {
+	setup := make(chan map[string]any, 1)
+	server := newLiveStub(t, setup)
+
+	provider, err := NewProvider(context.Background(),
+		&insights.ProviderAccount{
+			Credentials: insights.CredentialsConfig{APIKey: "test-key"},
+			Options: map[string]interface{}{
+				"endpoint":    "ws" + strings.TrimPrefix(server.URL, "http"),
+				"api_version": "v1beta",
+			},
+		},
+		&insights.ServiceConfig{},
+		logrus.New().WithField("test", "google-live"))
+	if err != nil {
+		t.Fatalf("NewProvider() error = %v", err)
+	}
+
+	session, err := provider.CreateRealtimeSession(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("CreateRealtimeSession() error = %v", err)
+	}
+	defer func() { _ = session.Close() }()
+
+	select {
+	case message := <-setup:
+		setupMessage, ok := message["setup"].(map[string]any)
+		if !ok {
+			t.Fatalf("setup message = %v, want a setup object", message)
+		}
+		compression, ok := setupMessage["contextWindowCompression"].(map[string]any)
+		if !ok {
+			t.Fatalf("setup compression = %v, want an object", setupMessage["contextWindowCompression"])
+		}
+		if got := compression["triggerTokens"]; got != "28000" {
+			t.Errorf("setup trigger tokens = %v, want %q", got, "28000")
+		}
+		sliding, ok := compression["slidingWindow"].(map[string]any)
+		if !ok {
+			t.Fatalf("setup sliding window = %v, want an object", compression["slidingWindow"])
+		}
+		if got := sliding["targetTokens"]; got != "20000" {
+			t.Errorf("setup target tokens = %v, want %q", got, "20000")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no Live setup message was sent")
+	}
+}
+
 // newTestLiveSession builds a session with a valid logger, matching the entry
 // the runtime injects.
 func newTestLiveSession(conn liveConn) *liveSession {
@@ -223,6 +272,7 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if cfg.InputAudioTranscription == nil || cfg.OutputAudioTranscription == nil {
 		t.Fatal("transcriptions must be enabled")
 	}
+	assertLiveCompression(t, cfg, 28000, 20000)
 	if cfg.RealtimeInputConfig == nil || cfg.RealtimeInputConfig.AutomaticActivityDetection == nil {
 		t.Fatalf("automatic activity detection not configured: %+v", cfg.RealtimeInputConfig)
 	}
@@ -283,11 +333,26 @@ func TestBuildLiveConnectConfigMinimal(t *testing.T) {
 	if len(cfg.Tools) != 0 {
 		t.Fatal("empty options must not declare tools")
 	}
+	assertLiveCompression(t, cfg, 28000, 20000)
 
 	// A spoken language without a voice still has no Live API counterpart.
 	spoken := buildLiveConnectConfig(&insights.RealtimeSessionOptions{SpokenLang: "es-MX"})
 	if spoken.SpeechConfig != nil {
 		t.Fatalf("a spoken language alone must not set a speech config: %+v", spoken.SpeechConfig)
+	}
+}
+
+func assertLiveCompression(t *testing.T, cfg *genai.LiveConnectConfig, wantTrigger, wantTarget int64) {
+	t.Helper()
+	compression := cfg.ContextWindowCompression
+	if compression == nil || compression.TriggerTokens == nil || compression.SlidingWindow == nil || compression.SlidingWindow.TargetTokens == nil {
+		t.Fatalf("context window compression not configured: %+v", compression)
+	}
+	if got := *compression.TriggerTokens; got != wantTrigger {
+		t.Errorf("trigger tokens = %d, want %d", got, wantTrigger)
+	}
+	if got := *compression.SlidingWindow.TargetTokens; got != wantTarget {
+		t.Errorf("target tokens = %d, want %d", got, wantTarget)
 	}
 }
 

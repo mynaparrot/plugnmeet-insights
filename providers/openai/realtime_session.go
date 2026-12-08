@@ -25,6 +25,8 @@ const (
 	defaultRealtimeInputTranscriptionModel = string(realtime.AudioTranscriptionModelGPTTranscribe)
 	realtimeEventBuffer                    = 256
 
+	defaultRealtimeTruncationRetentionRatio = 0.8
+
 	minRealtimeSpeakingRate = 0.25
 	maxRealtimeSpeakingRate = 1.5
 
@@ -80,6 +82,10 @@ func (p *OpenAIProvider) createRealtimeAgentSession(ctx context.Context, model s
 
 // buildRealtimeSessionConfig maps provider-agnostic options onto a session.update.
 func buildRealtimeSessionConfig(model string, opts *insights.RealtimeSessionOptions, turnDetectionMode, transcriptionModel, voice string) realtime.RealtimeSessionCreateRequestParam {
+	if opts == nil {
+		opts = &insights.RealtimeSessionOptions{}
+	}
+
 	cfg := realtime.RealtimeSessionCreateRequestParam{
 		Model:            realtime.RealtimeSessionCreateRequestModel(model),
 		OutputModalities: []string{"audio"},
@@ -98,6 +104,9 @@ func buildRealtimeSessionConfig(model string, opts *insights.RealtimeSessionOpti
 				Speed:  realtimeSpeakingRate(opts.SpeakingRate),
 			},
 		},
+		// Retention-ratio truncation drops a 20% slice at once when the model token limit is reached,
+		// avoiding a cache-busting truncation on every turn.
+		Truncation: realtime.RealtimeTruncationParamOfRetentionRatioTruncation(defaultRealtimeTruncationRetentionRatio),
 	}
 
 	if opts.SystemInstruction != "" {

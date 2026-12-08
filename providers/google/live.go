@@ -20,6 +20,12 @@ const (
 	// liveAudioMIMEType is Gemini's native realtime input format: 16 kHz PCM16 mono.
 	liveAudioMIMEType = "audio/pcm;rate=16000"
 	liveEventBuffer   = 256
+
+	// TriggerTokens and TargetTokens cover the full Live context, including the
+	// ~10k–13k static system instruction and tool declarations, so TargetTokens
+	// must stay well above that static baseline to retain recent turns.
+	defaultLiveContextCompressionTriggerTokens int64 = 28000
+	defaultLiveContextCompressionTargetTokens  int64 = 20000
 )
 
 var errLiveSessionClosed = errors.New("google: live session is closed")
@@ -70,6 +76,9 @@ func ResolveLiveModel(service *insights.ServiceConfig) string {
 // SpokenLang in particular must never reach SpeechConfig, because it describes
 // the explanation flow, not the pronunciation of the words being taught.
 func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveConnectConfig {
+	if opts == nil {
+		opts = &insights.RealtimeSessionOptions{}
+	}
 	cfg := &genai.LiveConnectConfig{
 		ResponseModalities:       []genai.Modality{genai.ModalityAudio},
 		InputAudioTranscription:  &genai.AudioTranscriptionConfig{},
@@ -88,6 +97,12 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 			},
 			// Keep non-activity frames (room hum, background media) out of the user's turn input.
 			TurnCoverage: genai.TurnCoverageTurnIncludesOnlyActivity,
+		},
+		ContextWindowCompression: &genai.ContextWindowCompressionConfig{
+			TriggerTokens: genai.Ptr(defaultLiveContextCompressionTriggerTokens),
+			SlidingWindow: &genai.SlidingWindow{
+				TargetTokens: genai.Ptr(defaultLiveContextCompressionTargetTokens),
+			},
 		},
 	}
 

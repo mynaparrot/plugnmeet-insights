@@ -216,6 +216,16 @@ func TestBuildRealtimeSessionConfigDefaults(t *testing.T) {
 	if len(cfg.Tools) != 0 {
 		t.Fatalf("empty options must not declare tools: %v", cfg.Tools)
 	}
+	truncation := cfg.Truncation.OfRetentionRatioTruncation
+	if truncation == nil || truncation.RetentionRatio != defaultRealtimeTruncationRetentionRatio {
+		t.Fatalf("default retention ratio truncation not configured: %+v", cfg.Truncation)
+	}
+	if truncation.TokenLimits.PostInstructions.Valid() {
+		t.Fatalf("default token limit must stay omitted: %v", truncation.TokenLimits.PostInstructions)
+	}
+	if cfg.Truncation.OfRealtimeTruncationStrategy.Valid() {
+		t.Fatal("default must not use a strategy string")
+	}
 }
 
 func TestBuildRealtimeSessionConfigOptions(t *testing.T) {
