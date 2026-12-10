@@ -22,7 +22,12 @@ const (
 	// rollingSummarySegments is how many segment notes the running summary and
 	// the reconnect handoff keep.
 	rollingSummarySegments = 3
+	// aiAgentRollingSummaryMaxAttempts bounds the model calls of one window.
+	aiAgentRollingSummaryMaxAttempts = 3
 )
+
+// aiAgentRollingSummaryRetryBaseDelay doubles per retry; tests lower it to stay fast.
+var aiAgentRollingSummaryRetryBaseDelay = 2 * time.Second
 
 // segmentNoteInstruction is the explicit summarization instruction of the
 // rolling summary, so no provider appends its own generic one.
@@ -264,7 +269,7 @@ func (a *AIAgent) summarizeConversation() {
 
 	sumCtx, cancel := context.WithTimeout(a.ctx, aiAgentSummarizeTimeout)
 	defer cancel()
-	summary, promptTokens, completionTokens, err := a.summarize(sumCtx, history)
+	summary, promptTokens, completionTokens, err := a.summarizeWithRetry(sumCtx, history)
 
 	a.stateMu.Lock()
 	a.state.summaryInputTokens += uint64(promptTokens)
@@ -287,9 +292,40 @@ func (a *AIAgent) summarizeConversation() {
 		return
 	}
 	if updated {
-		// A crash must not lose the summary the session already paid for.
-		a.persistTelemetry("")
+		// A crash must not lose the summary the session already paid for, but the final record of a session
+		// that is stopping stays untouched.
+		if !a.stopping.Load() {
+			a.persistTelemetry("")
+		}
 	}
+}
+
+// summarizeWithRetry runs the same prompt at most aiAgentRollingSummaryMaxAttempts times under ctx,
+// billing the tokens of every attempt.
+func (a *AIAgent) summarizeWithRetry(ctx context.Context, history []*plugnmeet.InsightsAITextChatContent) (summary string, promptTokens, completionTokens uint32, err error) {
+	for attempt := 0; attempt < aiAgentRollingSummaryMaxAttempts; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-time.After(aiAgentRollingSummaryRetryBaseDelay * time.Duration(1<<(attempt-1))):
+			case <-ctx.Done():
+				return summary, promptTokens, completionTokens, err
+			}
+		}
+
+		text, pTokens, cTokens, callErr := a.summarize(ctx, history)
+		promptTokens += pTokens
+		completionTokens += cTokens
+		if callErr == nil {
+			return text, promptTokens, completionTokens, nil
+		}
+		err = callErr
+		// The session stopped or the summary budget is spent.
+		if ctx.Err() != nil {
+			return summary, promptTokens, completionTokens, err
+		}
+	}
+
+	return summary, promptTokens, completionTokens, err
 }
 
 // recordSummaryTokens books the tokens the knowledge digest calls spent, so

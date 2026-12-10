@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -496,8 +497,7 @@ var (
 	reDocumentBlanks  = regexp.MustCompile(`\n[ \t]*\n[ \t\n]*`)
 )
 
-// normalizeDocumentPage keeps the line structure and collapses runs of spaces
-// and blank lines.
+// normalizeDocumentPage keeps the line structure and collapses runs of spaces and blank lines.
 func normalizeDocumentPage(page string) string {
 	page = strings.ReplaceAll(page, "\r\n", "\n")
 	page = strings.ReplaceAll(page, "\u00a0", " ")
@@ -507,13 +507,37 @@ func normalizeDocumentPage(page string) string {
 	return strings.TrimSpace(page)
 }
 
+// newCommandContext runs the command in its own process group and kills the whole group on cancellation,
+// including spawned helpers; the bounded wait delay keeps an inherited pipe from blocking the conversion.
+func newCommandContext(ctx context.Context, name string, arg ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, name, arg...)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			// Nothing was started yet, so there is nothing to signal.
+			return os.ErrProcessDone
+		}
+		// The negative pid signals every member of the group the child leads.
+		if err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL); err != nil {
+			if errors.Is(err, syscall.ESRCH) {
+				// The group is already gone.
+				return os.ErrProcessDone
+			}
+			return err
+		}
+		return nil
+	}
+	cmd.WaitDelay = 5 * time.Second
+	return cmd
+}
+
 // runDocumentCommand runs one converter with a hard timeout and a capped output.
 func runDocumentCommand(ctx context.Context, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, documentCommandTimeout)
 	defer cancel()
 
 	out := &cappedBuffer{limit: maxDocumentTextChars * 4}
-	cmd := exec.CommandContext(ctx, name, args...)
+	cmd := newCommandContext(ctx, name, args...)
 	cmd.Stdout = out
 	if err := cmd.Run(); err != nil {
 		return "", errDocumentExtraction
