@@ -248,6 +248,11 @@ func (s *Store) SetAIKnowledgeDocument(ctx context.Context, roomId, rawURL, valu
 	return s.rc.Set(ctx, AiAgentKnowledgeCacheKey(roomId, rawURL), value, s.resolveTTL(ttl)).Err()
 }
 
+// DeleteAIKnowledgeDocument drops one cached document and its guide together.
+func (s *Store) DeleteAIKnowledgeDocument(ctx context.Context, roomId, rawURL string) error {
+	return s.rc.Del(ctx, AiAgentKnowledgeCacheKey(roomId, rawURL), AiAgentKnowledgeMetadataCacheKey(roomId, rawURL)).Err()
+}
+
 // GetAIKnowledgeMetadata returns the cached navigation guide of rawURL, if any.
 func (s *Store) GetAIKnowledgeMetadata(ctx context.Context, roomId, rawURL string) (string, bool, error) {
 	value, err := s.rc.Get(ctx, AiAgentKnowledgeMetadataCacheKey(roomId, rawURL)).Result()

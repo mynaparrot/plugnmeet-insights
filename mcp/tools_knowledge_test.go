@@ -335,7 +335,7 @@ func TestFetchKnowledgeDocumentUsesHookTargetURL(t *testing.T) {
 		return &hooks.ExternalUrlHookData{Action: hooks.ExternalUrlHookActionAllowFetch, TargetUrl: proxyURL}, nil
 	}
 
-	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, &fakeCache{}, hook, "room-1", "room-1", pageURL, time.Hour, nil)
+	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, &fakeCache{}, hook, "room-1", "room-1", pageURL, time.Hour, nil, false)
 	if err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}
@@ -425,7 +425,7 @@ func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 		hook := func(context.Context, *hooks.ExternalUrlHookData) (*hooks.ExternalUrlHookData, error) {
 			return nil, errors.New("not on the approved list")
 		}
-		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, hook, "room-1", "room-1", pageURL, time.Hour, nil); !errors.Is(err, errKnowledgeURLBlocked) {
+		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, hook, "room-1", "room-1", pageURL, time.Hour, nil, false); !errors.Is(err, errKnowledgeURLBlocked) {
 			t.Fatalf("err = %v, want errKnowledgeURLBlocked", err)
 		}
 	})
@@ -440,7 +440,7 @@ func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}
-		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil); !errors.Is(err, errKnowledgeFetchFailed) {
+		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil, false); !errors.Is(err, errKnowledgeFetchFailed) {
 			t.Fatalf("err = %v, want errKnowledgeFetchFailed", err)
 		}
 	})
@@ -455,7 +455,7 @@ func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}
-		doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil)
+		doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil, false)
 		if err != nil {
 			t.Fatalf("text bytes must be served as text: %v", err)
 		}
@@ -484,7 +484,7 @@ func TestFetchKnowledgeDocumentRejectsOversizedDocument(t *testing.T) {
 	})}
 
 	const pageURL = "https://docs.example.com/kb/huge.pdf"
-	_, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil)
+	_, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil, false)
 	if !errors.Is(err, errKnowledgeDocumentTooLarge) {
 		t.Fatalf("err = %v, want errKnowledgeDocumentTooLarge", err)
 	}
@@ -796,5 +796,49 @@ func TestFetchExternalKnowledgeImageWithoutVision(t *testing.T) {
 	}
 	if !strings.Contains(res.OutputJSON, errKnowledgeImageNoVision.Error()) {
 		t.Errorf("result = %s, want the no-vision error", res.OutputJSON)
+	}
+}
+
+func TestKnowledgeRevalidationDropsThePairWhenTheGuardRejectsTheSource(t *testing.T) {
+	ctx := context.Background()
+	cache := &fakeCache{}
+	insecure := "http://docs.example.com/kb/stable"
+	cacheKnowledgeDocument(ctx, cache, "parent-1", insecure, &cachedDocument{
+		URL:       insecure,
+		Text:      "old text",
+		SHA256:    knowledgeContentHash([]byte("old text")),
+		FetchedAt: time.Now().UTC(),
+	}, time.Hour)
+	cacheKnowledgeGuide(ctx, cache, "parent-1", insecure, &knowledgeGuide{Summary: "stale guide"}, time.Hour)
+
+	_, err := fetchKnowledgeDocument(ctx, urlGuard{}, &http.Client{}, nil, cache, nil, "parent-1", "parent-1", insecure, time.Hour, nil, true)
+	if !errors.Is(err, errKnowledgeURLInsecure) {
+		t.Fatalf("err = %v, want errKnowledgeURLInsecure", err)
+	}
+	if doc := cachedKnowledgeDocument(ctx, cache, "parent-1", insecure); doc != nil {
+		t.Errorf("document = %+v, want a rejected source to drop the cached one", doc)
+	}
+	if guide := cachedKnowledgeGuide(ctx, cache, "parent-1", insecure); guide != nil {
+		t.Errorf("guide = %+v, want a rejected source to drop the cached one", guide)
+	}
+}
+
+func TestKnowledgeCacheTTL(t *testing.T) {
+	cases := []struct {
+		name    string
+		seconds uint32
+		want    time.Duration
+	}{
+		{"unset uses the default", 0, 24 * time.Hour},
+		{"below the minimum uses the default", 30, 24 * time.Hour},
+		{"the configured value is used", 600, 10 * time.Minute},
+		{"longer than a day is honored", 604800, 168 * time.Hour},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := knowledgeCacheTTL(c.seconds); got != c.want {
+				t.Errorf("knowledgeCacheTTL(%d) = %s, want %s", c.seconds, got, c.want)
+			}
+		})
 	}
 }

@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +32,7 @@ const (
 	maxKnowledgeRedirects  = 3
 	maxKnowledgeQueryChars = 300
 
-	defaultKnowledgeCacheTTL = time.Hour
+	defaultKnowledgeCacheTTL = 24 * time.Hour
 	knowledgeRequestUA       = "plugNmeet-AIAgent/1.0"
 	knowledgeAcceptHeader    = "text/html,application/xhtml+xml,text/plain,text/markdown;q=0.9," +
 		"application/json;q=0.9,text/csv;q=0.9," +
@@ -52,6 +54,8 @@ type cachedDocument struct {
 	PagesIngested int       `json:"pages_ingested,omitempty"`
 	OCRPages      int       `json:"ocr_pages,omitempty"` // pages the vision model transcribed
 	FetchedAt     time.Time `json:"fetched_at"`
+	// SHA256 is the hash of the downloaded bytes; entries cached without one are rebuilt once.
+	SHA256 string `json:"sha256,omitempty"`
 }
 
 func registerKnowledgeTools(reg *Registry, features *plugnmeet.InsightsAIAgentFeatures, deps ToolDependencies) {
@@ -191,10 +195,21 @@ func addKnowledgePageMetadata(out map[string]any, doc *cachedDocument) {
 
 // fetchKnowledgeDocument returns the document of rawURL. The cache lives in
 // cacheRoomID, which a child session shares with its parent room, while roomID
-// stays the room the URL hook and the allowed prefixes are scoped to.
-func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Client, allowed []string, cache CacheStore, hook ExternalURLHookRunner, cacheRoomID, roomID, rawURL string, ttl time.Duration, transcribe ImageTranscriber) (*cachedDocument, error) {
-	if doc := cachedKnowledgeDocument(ctx, cache, cacheRoomID, rawURL); doc != nil {
-		return doc, nil
+// stays the room the URL hook and the allowed prefixes are scoped to. A read is
+// cache-first: only a revalidation compares the content hash.
+func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Client, allowed []string, cache CacheStore, hook ExternalURLHookRunner, cacheRoomID, roomID, rawURL string, ttl time.Duration, transcribe ImageTranscriber, revalidate bool) (*cachedDocument, error) {
+	cached := cachedKnowledgeDocument(ctx, cache, cacheRoomID, rawURL)
+	if cached != nil && !revalidate {
+		return cached, nil
+	}
+
+	// A rejected source drops the cached pair: a stored document must not outlive
+	// its authorization. Ordinary failures keep it.
+	rejectSource := func(err error) error {
+		if revalidate {
+			clearKnowledgeEntry(ctx, cache, cacheRoomID, rawURL)
+		}
+		return err
 	}
 
 	// The deployment may vet the URL, rewrite it to a proxy, or answer with the
@@ -211,7 +226,7 @@ func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Cl
 			AllowedUrls: allowed,
 		})
 		if err != nil {
-			return nil, errKnowledgeURLBlocked
+			return nil, rejectSource(errKnowledgeURLBlocked)
 		}
 		if res != nil {
 			if res.Action == hooks.ExternalUrlHookActionProvideContent || strings.TrimSpace(res.Content) != "" {
@@ -225,20 +240,27 @@ func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Cl
 	}
 
 	if provideContent {
+		hash := knowledgeContentHash([]byte(content))
+		if revalidate {
+			if doc := reusableKnowledgeDocument(ctx, cache, cacheRoomID, rawURL, cached, hash, ttl); doc != nil {
+				return doc, nil
+			}
+			clearKnowledgeEntry(ctx, cache, cacheRoomID, rawURL)
+		}
 		text, truncated := knowledgeText(content, mimeType)
-		doc := &cachedDocument{URL: rawURL, Text: text, Truncated: truncated, FetchedAt: time.Now().UTC()}
+		doc := &cachedDocument{URL: rawURL, Text: text, Truncated: truncated, SHA256: hash, FetchedAt: time.Now().UTC()}
 		cacheKnowledgeDocument(ctx, cache, cacheRoomID, rawURL, doc, ttl)
 		return doc, nil
 	}
 
 	target, err := guard.validate(ctx, fetchURL)
 	if err != nil {
-		return nil, err
+		return nil, rejectSource(err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
-		return nil, errKnowledgeURLBlocked
+		return nil, rejectSource(errKnowledgeURLBlocked)
 	}
 	req.Header.Set("User-Agent", knowledgeRequestUA)
 	req.Header.Set("Accept", knowledgeAcceptHeader)
@@ -253,7 +275,7 @@ func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Cl
 	resp, err := fetchClient.Do(req)
 	if err != nil {
 		if errors.Is(err, errKnowledgeURLBlocked) || errors.Is(err, errKnowledgeURLInsecure) {
-			return nil, err
+			return nil, rejectSource(err)
 		}
 		return nil, errKnowledgeFetchFailed
 	}
@@ -273,6 +295,15 @@ func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Cl
 		return nil, errKnowledgeFetchFailed
 	}
 
+	hash := knowledgeContentHash(body)
+	if revalidate {
+		if doc := reusableKnowledgeDocument(ctx, cache, cacheRoomID, rawURL, cached, hash, ttl); doc != nil {
+			return doc, nil
+		}
+		// The bytes changed: the old text and its guide go before extraction.
+		clearKnowledgeEntry(ctx, cache, cacheRoomID, rawURL)
+	}
+
 	doc, err := buildKnowledgeDocument(ctx, body, contentType, kind, truncated, transcribe)
 	if err != nil {
 		return nil, err
@@ -280,9 +311,33 @@ func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Cl
 	// The requested URL stays the source of the document, even when the hook
 	// fetched it through a proxy, so the cache and the citation match.
 	doc.URL = rawURL
+	doc.SHA256 = hash
 	doc.FetchedAt = time.Now().UTC()
 	cacheKnowledgeDocument(ctx, cache, cacheRoomID, rawURL, doc, ttl)
 	return doc, nil
+}
+
+func knowledgeContentHash(body []byte) string {
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:])
+}
+
+// reusableKnowledgeDocument returns the cached document with a refreshed TTL when
+// the hash still matches, so an unchanged source skips extraction.
+func reusableKnowledgeDocument(ctx context.Context, cache CacheStore, roomID, rawURL string, cached *cachedDocument, hash string, ttl time.Duration) *cachedDocument {
+	if cached == nil || cached.SHA256 != hash {
+		return nil
+	}
+	cacheKnowledgeDocument(ctx, cache, roomID, rawURL, cached, ttl)
+	return cached
+}
+
+// clearKnowledgeEntry drops a document and its guide together.
+func clearKnowledgeEntry(ctx context.Context, cache CacheStore, roomID, rawURL string) {
+	if cache == nil {
+		return
+	}
+	_ = cache.DeleteAIKnowledgeDocument(ctx, roomID, rawURL)
 }
 
 // readKnowledgeBody reads a response body up to the budget of its kind: text
@@ -343,12 +398,10 @@ func cacheKnowledgeDocument(ctx context.Context, cache CacheStore, roomID, rawUR
 	}
 }
 
+// knowledgeCacheTTL applies only the minimum: a longer configured value is honored.
 func knowledgeCacheTTL(seconds uint32) time.Duration {
 	if seconds < 60 {
 		return defaultKnowledgeCacheTTL
-	}
-	if seconds > 86400 {
-		return 24 * time.Hour
 	}
 	return time.Duration(seconds) * time.Second
 }

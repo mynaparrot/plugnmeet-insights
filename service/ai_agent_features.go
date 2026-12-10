@@ -25,7 +25,7 @@ const (
 	aiAgentDefaultVisionDebounceMs  = 1200
 	aiAgentDefaultVisionMaxEdgePx   = 1024
 	aiAgentDefaultAnchorTurns       = 6
-	aiAgentDefaultKnowledgeCacheTtl = 3600
+	aiAgentDefaultKnowledgeCacheTtl = 86400
 	aiAgentDefaultSpeakingRate      = 1.0
 
 	aiAgentMinVisionDebounceMs  = 500
@@ -35,7 +35,6 @@ const (
 	aiAgentMinAnchorTurns       = 3
 	aiAgentMaxAnchorTurns       = 12
 	aiAgentMinKnowledgeCacheTtl = 60
-	aiAgentMaxKnowledgeCacheTtl = 86400
 	aiAgentMaxSessionSecondsCap = 7200
 
 	// AIAgentMaxAllowedParticipantIds caps the pre-authorized participant list.
@@ -154,7 +153,10 @@ func NormalizeAIAgentFeatures(f *plugnmeet.InsightsAIAgentFeatures) *plugnmeet.I
 	if out.GetKnowledgeCacheTtlSeconds() == 0 {
 		out.KnowledgeCacheTtlSeconds = aiAgentDefaultKnowledgeCacheTtl
 	}
-	out.KnowledgeCacheTtlSeconds = clampUint32Range(out.KnowledgeCacheTtlSeconds, aiAgentMinKnowledgeCacheTtl, aiAgentMaxKnowledgeCacheTtl)
+	// Only the minimum applies: a host may keep the cache longer than the default.
+	if out.KnowledgeCacheTtlSeconds < aiAgentMinKnowledgeCacheTtl {
+		out.KnowledgeCacheTtlSeconds = aiAgentMinKnowledgeCacheTtl
+	}
 
 	if out.GetSpeakingRate() == 0 {
 		rate := float32(aiAgentDefaultSpeakingRate)

@@ -156,15 +156,11 @@ func TestCleanupRoomExternalMCP(t *testing.T) {
 
 	knowledgeKey := fmt.Sprintf("%s:room-clean:kb:doc", AiAgentRedisKey)
 	guideKey := fmt.Sprintf("%s:room-clean:kbmeta:guide", AiAgentRedisKey)
-	roomKeys := []string{
+	for _, key := range []string{
 		aiAgentMCPConfigKey("room-clean"),
 		aiAgentMCPToolsKey("room-clean"),
-		aiAgentMCPCacheKey("room-clean"),
-		knowledgeKey,
-		guideKey,
 		AiAgentKnowledgeJobKey("room-clean"),
-	}
-	for _, key := range roomKeys[:2] {
+	} {
 		if err := rc.Set(ctx, key, "{}", ttl).Err(); err != nil {
 			t.Fatal(err)
 		}
@@ -178,9 +174,6 @@ func TestCleanupRoomExternalMCP(t *testing.T) {
 	if err := rc.Set(ctx, guideKey, "guide", ttl).Err(); err != nil {
 		t.Fatal(err)
 	}
-	if err := rc.Set(ctx, AiAgentKnowledgeJobKey("room-clean"), "owner", ttl).Err(); err != nil {
-		t.Fatal(err)
-	}
 	otherRoomKey := aiAgentMCPConfigKey("room-keep")
 	if err := rc.Set(ctx, otherRoomKey, "{}", ttl).Err(); err != nil {
 		t.Fatal(err)
@@ -188,12 +181,25 @@ func TestCleanupRoomExternalMCP(t *testing.T) {
 
 	s.CleanupRoomExternalMCP(ctx, "room-clean")
 
-	for _, key := range roomKeys {
-		if n, err := rc.Exists(ctx, key).Result(); err != nil || n != 0 {
-			t.Errorf("%s still exists (err %v)", key, err)
+	// The runtime keys go, while the derived content lives out its TTL.
+	for _, key := range []string{
+		aiAgentMCPConfigKey("room-clean"),
+		aiAgentMCPToolsKey("room-clean"),
+		aiAgentMCPCacheKey("room-clean"),
+		AiAgentKnowledgeJobKey("room-clean"),
+		otherRoomKey,
+	} {
+		want := int64(0)
+		if key == otherRoomKey {
+			want = 1
+		}
+		if n, err := rc.Exists(ctx, key).Result(); err != nil || n != want {
+			t.Errorf("%s exists = %d (err %v), want %d", key, n, err, want)
 		}
 	}
-	if n, err := rc.Exists(ctx, otherRoomKey).Result(); err != nil || n != 1 {
-		t.Errorf("another room's key was removed (err %v)", err)
+	for _, key := range []string{knowledgeKey, guideKey} {
+		if n, err := rc.Exists(ctx, key).Result(); err != nil || n != 1 {
+			t.Errorf("the retained knowledge entry %s was removed (err %v)", key, err)
+		}
 	}
 }

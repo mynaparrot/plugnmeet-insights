@@ -359,7 +359,7 @@ func TestFetchKnowledgeDocumentServesPDF(t *testing.T) {
 		}, nil
 	})}
 
-	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{"https://docs.example.com/kb"}, &fakeCache{}, nil, "room-1", "room-1", pageURL, time.Hour, nil)
+	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{"https://docs.example.com/kb"}, &fakeCache{}, nil, "room-1", "room-1", pageURL, time.Hour, nil, false)
 	if err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}

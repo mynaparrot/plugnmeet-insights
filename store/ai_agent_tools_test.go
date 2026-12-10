@@ -41,6 +41,39 @@ func TestAIKnowledgeDocumentRoundTrip(t *testing.T) {
 	}
 }
 
+func TestDeleteAIKnowledgeDocumentDropsThePair(t *testing.T) {
+	s, _ := newMCPTestService(t)
+	ctx := context.Background()
+	url, other := "https://docs.example.com/plans", "https://docs.example.com/pricing"
+	ttl := 5 * time.Minute
+
+	for _, rawURL := range []string{url, other} {
+		if err := s.SetAIKnowledgeDocument(ctx, "room-kb", rawURL, `{"text":"hello"}`, ttl); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.SetAIKnowledgeMetadata(ctx, "room-kb", rawURL, `{"summary":"Plans"}`, ttl); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := s.DeleteAIKnowledgeDocument(ctx, "room-kb", url); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, found, _ := s.GetAIKnowledgeDocument(ctx, "room-kb", url); found {
+		t.Error("the document must be deleted")
+	}
+	if _, found, _ := s.GetAIKnowledgeMetadata(ctx, "room-kb", url); found {
+		t.Error("the guide of the deleted document must be deleted too")
+	}
+	if _, found, _ := s.GetAIKnowledgeDocument(ctx, "room-kb", other); !found {
+		t.Error("another url's document must stay")
+	}
+	if _, found, _ := s.GetAIKnowledgeMetadata(ctx, "room-kb", other); !found {
+		t.Error("another url's guide must stay")
+	}
+}
+
 func TestAIKnowledgeMetadataRoundTrip(t *testing.T) {
 	s, rc := newMCPTestService(t)
 	ctx := context.Background()

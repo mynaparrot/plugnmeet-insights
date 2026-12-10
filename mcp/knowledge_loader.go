@@ -155,7 +155,7 @@ func (l *knowledgeLoader) document(ctx context.Context, roomID, rawURL string) (
 	}
 
 	// The ingestion outlives this call, so a finished turn does not cancel it.
-	job := l.start(context.WithoutCancel(ctx), roomID, rawURL)
+	job := l.start(context.WithoutCancel(ctx), roomID, rawURL, false)
 
 	timer := time.NewTimer(l.wait)
 	defer timer.Stop()
@@ -221,7 +221,8 @@ func (l *knowledgeLoader) configuredDocument(ctx context.Context, cacheRoom, can
 
 // prefetch ingests every configured source once per parent room: the job lock
 // makes one worker the owner, so concurrent prefetches of the same room read
-// the sources only once. Failures are logged only: the tool reports them.
+// the sources only once. A cached source is downloaded again and rebuilt only
+// when its hash changed; failures are logged only, as the tool reports them.
 func (l *knowledgeLoader) prefetch(ctx context.Context, roomID string) {
 	if len(l.allowed) == 0 {
 		return
@@ -250,7 +251,7 @@ func (l *knowledgeLoader) prefetch(ctx context.Context, roomID string) {
 
 	jobs := make([]*knowledgeJob, 0, len(l.allowed))
 	for _, rawURL := range l.allowed {
-		jobs = append(jobs, l.start(ctx, roomID, rawURL))
+		jobs = append(jobs, l.start(ctx, roomID, rawURL, true))
 	}
 
 	for i, job := range jobs {
@@ -367,7 +368,7 @@ func (l *knowledgeLoader) logPrefetchedSource(roomID, rawURL string, job *knowle
 
 // start returns the running job of roomID and rawURL, or starts it. ctx decides
 // the lifetime of the job, so the caller owns its cancellation.
-func (l *knowledgeLoader) start(ctx context.Context, roomID, rawURL string) *knowledgeJob {
+func (l *knowledgeLoader) start(ctx context.Context, roomID, rawURL string, revalidate bool) *knowledgeJob {
 	key := roomID + "\x00" + rawURL
 
 	l.mu.Lock()
@@ -382,7 +383,7 @@ func (l *knowledgeLoader) start(ctx context.Context, roomID, rawURL string) *kno
 	go func() {
 		jobCtx, cancel := context.WithTimeout(ctx, l.jobTimeout)
 		defer cancel()
-		job.doc, job.err = l.ingest(jobCtx, roomID, rawURL)
+		job.doc, job.err = l.ingest(jobCtx, roomID, rawURL, revalidate)
 
 		// The delete and the close share the lock, so a duplicate job cannot be
 		// started while the waiters of this one are still waking up.
@@ -407,8 +408,9 @@ func (l *knowledgeLoader) cachedGuides(ctx context.Context, roomID string) strin
 }
 
 // ingest runs inside a job: it takes a semaphore slot, then fetches the document
-// and builds its navigation guide.
-func (l *knowledgeLoader) ingest(ctx context.Context, roomID, rawURL string) (*cachedDocument, error) {
+// and builds its navigation guide. Only a prefetch revalidates; every other
+// ingestion is cache-first.
+func (l *knowledgeLoader) ingest(ctx context.Context, roomID, rawURL string, revalidate bool) (*cachedDocument, error) {
 	select {
 	case l.sem <- struct{}{}:
 		defer func() { <-l.sem }()
@@ -416,13 +418,13 @@ func (l *knowledgeLoader) ingest(ctx context.Context, roomID, rawURL string) (*c
 		return nil, ctx.Err()
 	}
 
-	doc, err := fetchKnowledgeDocument(ctx, l.guard, l.client, l.allowed, l.cache, l.hook, l.cacheRoomID(roomID), roomID, rawURL, l.ttl, l.transcribe)
+	doc, err := fetchKnowledgeDocument(ctx, l.guard, l.client, l.allowed, l.cache, l.hook, l.cacheRoomID(roomID), roomID, rawURL, l.ttl, l.transcribe, revalidate)
 	if err != nil {
 		return nil, err
 	}
 	// The guide comes first: the start's warmup delivers it, so ready must not
 	// fire on a document whose guide is still missing.
-	l.ensureGuide(ctx, roomID, rawURL, doc)
+	l.ensureGuide(ctx, roomID, rawURL, doc, revalidate)
 	l.markReady()
 	return doc, nil
 }
@@ -430,11 +432,15 @@ func (l *knowledgeLoader) ingest(ctx context.Context, roomID, rawURL string) (*c
 // ensureGuide generates the navigation guide of an ingested source once per
 // cache TTL. A failing or unusable answer is logged only: the document stays
 // available either way.
-func (l *knowledgeLoader) ensureGuide(ctx context.Context, roomID, rawURL string, doc *cachedDocument) {
+func (l *knowledgeLoader) ensureGuide(ctx context.Context, roomID, rawURL string, doc *cachedDocument, revalidate bool) {
 	if l.digest == nil || l.cache == nil || doc == nil {
 		return
 	}
-	if cachedKnowledgeGuide(ctx, l.cache, l.cacheRoomID(roomID), rawURL) != nil {
+	if guide := cachedKnowledgeGuide(ctx, l.cache, l.cacheRoomID(roomID), rawURL); guide != nil {
+		if revalidate {
+			// Unchanged document: reuse the guide and only refresh its TTL.
+			cacheKnowledgeGuide(ctx, l.cache, l.cacheRoomID(roomID), rawURL, guide, l.ttl)
+		}
 		return
 	}
 

@@ -162,16 +162,20 @@ func (f *fakeProgress) RecordAILearningProgress(_ context.Context, _ string, ent
 type fakeCache struct {
 	mu     sync.Mutex
 	values map[string]string
+	ttls   map[string]time.Duration
 	jobs   map[string]string
 }
 
-func (f *fakeCache) SetAIKnowledgeDocument(_ context.Context, roomID, rawURL, value string, _ time.Duration) error {
+func (f *fakeCache) SetAIKnowledgeDocument(_ context.Context, roomID, rawURL, value string, ttl time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.values == nil {
 		f.values = map[string]string{}
+		f.ttls = map[string]time.Duration{}
 	}
-	f.values[insightsstore.AiAgentKnowledgeCacheKey(roomID, rawURL)] = value
+	key := insightsstore.AiAgentKnowledgeCacheKey(roomID, rawURL)
+	f.values[key] = value
+	f.ttls[key] = ttl
 	return nil
 }
 
@@ -182,13 +186,24 @@ func (f *fakeCache) GetAIKnowledgeDocument(_ context.Context, roomID, rawURL str
 	return value, ok, nil
 }
 
-func (f *fakeCache) SetAIKnowledgeMetadata(_ context.Context, roomID, rawURL, value string, _ time.Duration) error {
+func (f *fakeCache) DeleteAIKnowledgeDocument(_ context.Context, roomID, rawURL string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	delete(f.values, insightsstore.AiAgentKnowledgeCacheKey(roomID, rawURL))
+	delete(f.values, insightsstore.AiAgentKnowledgeMetadataCacheKey(roomID, rawURL))
+	return nil
+}
+
+func (f *fakeCache) SetAIKnowledgeMetadata(_ context.Context, roomID, rawURL, value string, ttl time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.values == nil {
 		f.values = map[string]string{}
+		f.ttls = map[string]time.Duration{}
 	}
-	f.values[insightsstore.AiAgentKnowledgeMetadataCacheKey(roomID, rawURL)] = value
+	key := insightsstore.AiAgentKnowledgeMetadataCacheKey(roomID, rawURL)
+	f.values[key] = value
+	f.ttls[key] = ttl
 	return nil
 }
 
@@ -197,6 +212,13 @@ func (f *fakeCache) GetAIKnowledgeMetadata(_ context.Context, roomID, rawURL str
 	defer f.mu.Unlock()
 	value, ok := f.values[insightsstore.AiAgentKnowledgeMetadataCacheKey(roomID, rawURL)]
 	return value, ok, nil
+}
+
+// documentTTL returns the TTL stored with a cached document.
+func (f *fakeCache) documentTTL(roomID, rawURL string) time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.ttls[insightsstore.AiAgentKnowledgeCacheKey(roomID, rawURL)]
 }
 
 func (f *fakeCache) AcquireAIKnowledgeJobLock(_ context.Context, roomID, ownerToken string, _ time.Duration) (bool, error) {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
+	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
 	logtest "github.com/sirupsen/logrus/hooks/test"
 )
@@ -874,6 +875,358 @@ func TestPrefetchKnowledgeSourcesWarmsWithoutARegistry(t *testing.T) {
 	PrefetchKnowledgeSources(context.Background(), bare, deps)
 	if got := dialed.Load(); got != 1 {
 		t.Errorf("dialled %d times, want a room without sources to read nothing", got)
+	}
+}
+
+const revalidateSourceURL = "https://docs.example.com/kb/stable"
+
+func revalidateDeps(t *testing.T, cache CacheStore, digester TextDigester, transport http.RoundTripper) ToolDependencies {
+	t.Helper()
+	stubResolvedHosts(t, []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil)
+
+	deps := testDeps()
+	deps.Cache = cache
+	deps.TextDigester = digester
+	deps.RoomID = "parent-1"
+	deps.KnowledgeCacheRoomID = "parent-1"
+	deps.HTTPClient = &http.Client{Transport: transport}
+	return deps
+}
+
+func revalidateFeatures() *plugnmeet.InsightsAIAgentFeatures {
+	features := fullFeatures()
+	features.AllowedKnowledgeUrls = []string{revalidateSourceURL}
+	return features
+}
+
+func TestKnowledgeRevalidationSkipsUnchangedContent(t *testing.T) {
+	ctx := context.Background()
+	var dialed atomic.Int32
+	cache := &fakeCache{}
+	digester := &digestCounter{answer: digestTestAnswer}
+	deps := revalidateDeps(t, cache, digester.digest, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		dialed.Add(1)
+		return knowledgeTextResponse(req, "Fractions show parts of a whole."), nil
+	}))
+	features := revalidateFeatures()
+
+	PrefetchKnowledgeSources(ctx, features, deps)
+	first := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL)
+	if first == nil || first.SHA256 == "" {
+		t.Fatalf("first prefetch cached %+v, want a document with its hash", first)
+	}
+	if digester.callCount() != 1 {
+		t.Fatalf("digest calls = %d, want one", digester.callCount())
+	}
+
+	PrefetchKnowledgeSources(ctx, features, deps)
+	if got := dialed.Load(); got != 2 {
+		t.Errorf("dialled %d times, want the revalidation to download the source again", got)
+	}
+	if got := digester.callCount(); got != 1 {
+		t.Errorf("digest calls = %d, want the cached guide to be reused", got)
+	}
+	second := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL)
+	if second == nil {
+		t.Fatal("the unchanged document must stay cached")
+	}
+	if second.SHA256 != first.SHA256 || second.Text != first.Text || !second.FetchedAt.Equal(first.FetchedAt) {
+		t.Errorf("second prefetch = %+v, want the original text, hash and fetched_at", second)
+	}
+	if guide := cachedKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL); guide == nil {
+		t.Error("the guide of an unchanged document must stay cached")
+	}
+	want := knowledgeCacheTTL(features.GetKnowledgeCacheTtlSeconds())
+	if ttl := cache.documentTTL("parent-1", revalidateSourceURL); ttl != want {
+		t.Errorf("document ttl = %s, want the configured %s", ttl, want)
+	}
+}
+
+func TestKnowledgeRevalidationRebuildsChangedContent(t *testing.T) {
+	ctx := context.Background()
+	var dialed atomic.Int32
+	cache := &fakeCache{}
+	digester := &digestCounter{answer: digestTestAnswer}
+	deps := revalidateDeps(t, cache, digester.digest, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return knowledgeTextResponse(req, fmt.Sprintf("Revision %d of the page.", dialed.Add(1))), nil
+	}))
+	features := revalidateFeatures()
+
+	PrefetchKnowledgeSources(ctx, features, deps)
+	first := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL)
+	if first == nil || !strings.Contains(first.Text, "Revision 1") {
+		t.Fatalf("first prefetch cached %+v, want the first revision", first)
+	}
+
+	digester.setAnswer(`{"summary":"A revised guide.","topics":["revisions"]}`)
+	PrefetchKnowledgeSources(ctx, features, deps)
+
+	second := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL)
+	if second == nil || !strings.Contains(second.Text, "Revision 2") {
+		t.Fatalf("second prefetch cached %+v, want the new revision", second)
+	}
+	if second.SHA256 == first.SHA256 {
+		t.Error("the hash of a changed document must change")
+	}
+	if got := digester.callCount(); got != 2 {
+		t.Fatalf("digest calls = %d, want the changed document to regenerate its guide", got)
+	}
+	if !strings.Contains(digester.inputs[1], "Revision 2") {
+		t.Errorf("the second guide was not built from the new text: %q", digester.inputs[1])
+	}
+	guide := cachedKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL)
+	if guide == nil || guide.Summary != "A revised guide." {
+		t.Errorf("cached guide = %+v, want the guide of the new revision", guide)
+	}
+}
+
+func TestKnowledgeRevalidationRebuildsEntriesWithoutAHash(t *testing.T) {
+	ctx := context.Background()
+	cache := &fakeCache{}
+	legacy := &cachedDocument{
+		URL:       revalidateSourceURL,
+		Text:      "old text",
+		FetchedAt: time.Now().Add(-time.Hour).UTC(),
+	}
+	encoded, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.SetAIKnowledgeDocument(ctx, "parent-1", revalidateSourceURL, string(encoded), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	cacheKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL, &knowledgeGuide{Summary: "stale guide"}, time.Hour)
+
+	digester := &digestCounter{answer: digestTestAnswer}
+	deps := revalidateDeps(t, cache, digester.digest, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return knowledgeTextResponse(req, "Fractions show parts of a whole."), nil
+	}))
+
+	PrefetchKnowledgeSources(ctx, revalidateFeatures(), deps)
+
+	doc := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL)
+	if doc == nil || doc.SHA256 == "" || doc.Text == legacy.Text {
+		t.Fatalf("the entry without a hash was not rebuilt: %+v", doc)
+	}
+	if !doc.FetchedAt.After(legacy.FetchedAt) {
+		t.Errorf("fetched_at = %s, want the rebuild to refresh it", doc.FetchedAt)
+	}
+	if got := digester.callCount(); got != 1 {
+		t.Errorf("digest calls = %d, want the stale guide to be regenerated", got)
+	}
+}
+
+func TestKnowledgeRevalidationKeepsThePairWhenTheDownloadFails(t *testing.T) {
+	ctx := context.Background()
+	var fail atomic.Bool
+	cache := &fakeCache{}
+	digester := &digestCounter{answer: digestTestAnswer}
+	deps := revalidateDeps(t, cache, digester.digest, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if fail.Load() {
+			return nil, errors.New("the server is down")
+		}
+		return knowledgeTextResponse(req, "Fractions show parts of a whole."), nil
+	}))
+	features := revalidateFeatures()
+
+	PrefetchKnowledgeSources(ctx, features, deps)
+	first := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL)
+	if first == nil {
+		t.Fatal("the first prefetch must cache the source")
+	}
+
+	fail.Store(true)
+	PrefetchKnowledgeSources(ctx, features, deps)
+
+	doc := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL)
+	if doc == nil || doc.SHA256 != first.SHA256 || !doc.FetchedAt.Equal(first.FetchedAt) {
+		t.Fatalf("document = %+v, want the untouched cache entry", doc)
+	}
+	if guide := cachedKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL); guide == nil {
+		t.Error("a failed download must keep the cached guide")
+	}
+}
+
+func TestKnowledgeRevalidationDropsThePairWhenExtractionFails(t *testing.T) {
+	ctx := context.Background()
+	cache := &fakeCache{}
+	cached := &cachedDocument{
+		URL:       revalidateSourceURL,
+		Text:      "old text",
+		SHA256:    knowledgeContentHash([]byte("old text")),
+		FetchedAt: time.Now().UTC(),
+	}
+	encoded, err := json.Marshal(cached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.SetAIKnowledgeDocument(ctx, "parent-1", revalidateSourceURL, string(encoded), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	cacheKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL, &knowledgeGuide{Summary: "stale guide"}, time.Hour)
+
+	deps := revalidateDeps(t, cache, nil, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/pdf"}},
+			Body:       io.NopCloser(strings.NewReader("%PDF-1.7\nthis is not a document")),
+			Request:    req,
+		}, nil
+	}))
+
+	PrefetchKnowledgeSources(ctx, revalidateFeatures(), deps)
+
+	if doc := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL); doc != nil {
+		t.Errorf("document = %+v, want the stale one to be dropped", doc)
+	}
+	if guide := cachedKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL); guide != nil {
+		t.Errorf("guide = %+v, want the stale one to be dropped", guide)
+	}
+}
+
+// vetoingHook refuses every knowledge fetch.
+func vetoingHook(t *testing.T, dialed *atomic.Int32) ExternalURLHookRunner {
+	t.Helper()
+	return func(_ context.Context, req *hooks.ExternalUrlHookData) (*hooks.ExternalUrlHookData, error) {
+		if req.Stage != hooks.ExternalUrlHookStageFetch || req.Type != hooks.ExternalUrlHookTypeKnowledge {
+			t.Errorf("hook = %+v, want a knowledge fetch", req)
+		}
+		if got := dialed.Load(); got != 1 {
+			t.Errorf("dialled %d times, want the veto to answer before any download", got)
+		}
+		return nil, errors.New("the deployment vetoed the page")
+	}
+}
+
+func TestKnowledgeRevalidationDropsThePairWhenTheHookVetoes(t *testing.T) {
+	ctx := context.Background()
+	var dialed atomic.Int32
+	cache := &fakeCache{}
+	deps := revalidateDeps(t, cache, (&digestCounter{answer: digestTestAnswer}).digest, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		dialed.Add(1)
+		return knowledgeTextResponse(req, "Fractions show parts of a whole."), nil
+	}))
+	features := revalidateFeatures()
+
+	PrefetchKnowledgeSources(ctx, features, deps)
+	if cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL) == nil {
+		t.Fatal("the first prefetch must cache the source")
+	}
+	if cachedKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL) == nil {
+		t.Fatal("the first prefetch must cache the guide")
+	}
+
+	deps.ExternalURLHook = vetoingHook(t, &dialed)
+	PrefetchKnowledgeSources(ctx, features, deps)
+
+	if doc := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL); doc != nil {
+		t.Errorf("document = %+v, want a vetoed source to drop the cached one", doc)
+	}
+	if guide := cachedKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL); guide != nil {
+		t.Errorf("guide = %+v, want a vetoed source to drop the cached one", guide)
+	}
+}
+
+func TestKnowledgeRevalidationDropsThePairWhenARedirectIsBlocked(t *testing.T) {
+	ctx := context.Background()
+	var blocked atomic.Bool
+	cache := &fakeCache{}
+	deps := revalidateDeps(t, cache, (&digestCounter{answer: digestTestAnswer}).digest, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if blocked.Load() {
+			return &http.Response{
+				StatusCode: http.StatusFound,
+				Header:     http.Header{"Location": []string{"https://elsewhere.example.com/kb/stable"}},
+				Body:       io.NopCloser(strings.NewReader("")),
+				Request:    req,
+			}, nil
+		}
+		return knowledgeTextResponse(req, "Fractions show parts of a whole."), nil
+	}))
+	features := revalidateFeatures()
+
+	PrefetchKnowledgeSources(ctx, features, deps)
+	if cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL) == nil {
+		t.Fatal("the first prefetch must cache the source")
+	}
+
+	blocked.Store(true)
+	PrefetchKnowledgeSources(ctx, features, deps)
+
+	if doc := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL); doc != nil {
+		t.Errorf("document = %+v, want a blocked redirect to drop the cached one", doc)
+	}
+	if guide := cachedKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL); guide != nil {
+		t.Errorf("guide = %+v, want a blocked redirect to drop the cached one", guide)
+	}
+}
+
+func TestKnowledgeAdHocIngestStaysCacheFirst(t *testing.T) {
+	ctx := context.Background()
+	cache := &fakeCache{}
+	cached := &cachedDocument{
+		URL:       revalidateSourceURL,
+		Text:      "cached text",
+		SHA256:    knowledgeContentHash([]byte("cached text")),
+		FetchedAt: time.Now().UTC(),
+	}
+	encoded, err := json.Marshal(cached)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cache.SetAIKnowledgeDocument(ctx, "room-1", revalidateSourceURL, string(encoded), time.Hour); err != nil {
+		t.Fatal(err)
+	}
+
+	var dialed atomic.Int32
+	deps := revalidateDeps(t, cache, nil, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		dialed.Add(1)
+		return knowledgeTextResponse(req, "fresh text"), nil
+	}))
+	deps.RoomID = "room-1"
+	deps.KnowledgeCacheRoomID = "room-1"
+
+	doc, err := BuildRoomToolRegistry(revalidateFeatures(), deps).knowledge.
+		ingest(ctx, "room-1", revalidateSourceURL, false)
+	if err != nil || doc == nil || doc.Text != cached.Text {
+		t.Fatalf("ingest = (%+v, %v), want the cached document", doc, err)
+	}
+	if got := dialed.Load(); got != 0 {
+		t.Errorf("dialled %d times, want an ordinary read to stay cache-first", got)
+	}
+	if !doc.FetchedAt.Equal(cached.FetchedAt) {
+		t.Errorf("fetched_at = %s, want the cached one", doc.FetchedAt)
+	}
+}
+
+func TestKnowledgeAdHocIngestKeepsTheCachedPairWhenTheHookVetoes(t *testing.T) {
+	ctx := context.Background()
+	var dialed atomic.Int32
+	cache := &fakeCache{}
+	cached := &cachedDocument{
+		URL:       revalidateSourceURL,
+		Text:      "cached text",
+		SHA256:    knowledgeContentHash([]byte("cached text")),
+		FetchedAt: time.Now().UTC(),
+	}
+	cacheKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL, cached, time.Hour)
+	cacheKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL, &knowledgeGuide{Summary: "cached guide"}, time.Hour)
+
+	deps := revalidateDeps(t, cache, nil, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		dialed.Add(1)
+		return knowledgeTextResponse(req, "fresh text"), nil
+	}))
+	deps.ExternalURLHook = vetoingHook(t, &dialed)
+
+	doc, err := BuildRoomToolRegistry(revalidateFeatures(), deps).knowledge.
+		ingest(ctx, "parent-1", revalidateSourceURL, false)
+	if err != nil || doc == nil || doc.Text != cached.Text {
+		t.Fatalf("ingest = (%+v, %v), want the cached document", doc, err)
+	}
+	if doc := cachedKnowledgeDocument(ctx, cache, "parent-1", revalidateSourceURL); doc == nil {
+		t.Error("an ordinary read must keep the cached document")
+	}
+	if guide := cachedKnowledgeGuide(ctx, cache, "parent-1", revalidateSourceURL); guide == nil {
+		t.Error("an ordinary read must keep the cached guide")
 	}
 }
 

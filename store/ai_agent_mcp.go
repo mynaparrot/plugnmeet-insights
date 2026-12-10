@@ -30,12 +30,6 @@ func aiAgentMCPCacheKey(roomId string) string {
 	return fmt.Sprintf("%s:%s:mcp_cache", AiAgentRedisKey, roomId)
 }
 
-// aiAgentKnowledgePattern matches the room's fetched knowledge documents and
-// their navigation guides.
-func aiAgentKnowledgePattern(roomId string) string {
-	return fmt.Sprintf("%s:%s:kb*", AiAgentRedisKey, roomId)
-}
-
 // SaveExternalMCPConfig stores the room's external MCP server configuration.
 func (s *Store) SaveExternalMCPConfig(ctx context.Context, roomId string, servers map[string]*plugnmeet.ExternalMCPServerConfig, ttl time.Duration) error {
 	encoded, err := json.Marshal(servers)
@@ -132,31 +126,17 @@ func (s *Store) SaveExternalMCPCachedOutput(ctx context.Context, roomId, field, 
 	_ = s.rc.Expire(ctx, key, s.resolveTTL(ttl)).Err()
 }
 
-// CleanupRoomExternalMCP drops every external MCP key of a room, including the
-// fetched knowledge documents and the knowledge job lock. Quiz answer keys and
-// learning progress are left to their TTL: they belong to the session, not to
-// the MCP servers.
+// CleanupRoomExternalMCP drops the external MCP keys of a room and the knowledge
+// job lock. The fetched documents and their guides stay until their TTL expires,
+// as do the quiz answers and learning progress that belong to the session.
 func (s *Store) CleanupRoomExternalMCP(ctx context.Context, roomId string) {
 	if roomId == "" {
 		return
 	}
-	keys := []string{
+	_ = s.rc.Del(ctx,
 		aiAgentMCPConfigKey(roomId),
 		aiAgentMCPToolsKey(roomId),
 		aiAgentMCPCacheKey(roomId),
 		AiAgentKnowledgeJobKey(roomId),
-	}
-	var cursor uint64
-	for {
-		batch, next, err := s.rc.Scan(ctx, cursor, aiAgentKnowledgePattern(roomId), 100).Result()
-		if err != nil {
-			break
-		}
-		keys = append(keys, batch...)
-		if next == 0 {
-			break
-		}
-		cursor = next
-	}
-	_ = s.rc.Del(ctx, keys...).Err()
+	).Err()
 }

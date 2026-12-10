@@ -163,3 +163,24 @@ func TestIsAllowedAgentCustomProviderEndpointDelegatesToTheSharedGuard(t *testin
 		t.Error("a public gateway on a custom https port must be allowed")
 	}
 }
+
+func TestNormalizeAIAgentFeaturesKnowledgeCacheTTL(t *testing.T) {
+	cases := []struct {
+		name string
+		in   uint32
+		want uint32
+	}{
+		{"unset uses the default", 0, 86400},
+		{"below the minimum is clamped", 10, 60},
+		{"the default survives", 86400, 86400},
+		{"longer than a day survives", 259200, 259200},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			features := NormalizeAIAgentFeatures(&plugnmeet.InsightsAIAgentFeatures{KnowledgeCacheTtlSeconds: c.in})
+			if got := features.GetKnowledgeCacheTtlSeconds(); got != c.want {
+				t.Errorf("knowledge cache ttl = %d, want %d", got, c.want)
+			}
+		})
+	}
+}

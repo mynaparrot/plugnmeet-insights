@@ -51,6 +51,14 @@ func (c *knowledgeGuideCache) GetAIKnowledgeDocument(_ context.Context, roomID, 
 	return value, found, nil
 }
 
+func (c *knowledgeGuideCache) DeleteAIKnowledgeDocument(_ context.Context, roomID, rawURL string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.docs, insightsstore.AiAgentKnowledgeCacheKey(roomID, rawURL))
+	delete(c.meta, insightsstore.AiAgentKnowledgeMetadataCacheKey(roomID, rawURL))
+	return nil
+}
+
 func (c *knowledgeGuideCache) SetAIKnowledgeMetadata(_ context.Context, roomID, rawURL, value string, _ time.Duration) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

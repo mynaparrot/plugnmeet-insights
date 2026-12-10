@@ -39,6 +39,12 @@ func (d *digestCounter) callCount() int {
 	return d.calls
 }
 
+func (d *digestCounter) setAnswer(answer string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.answer = answer
+}
+
 const digestTestAnswer = `{"summary":"A short guide to fractions.","topics":["fractions"],` +
 	`"page_hints":[{"page":1,"hint":"What a fraction is"}]}`
 
@@ -61,7 +67,7 @@ func TestKnowledgeIngestGeneratesAndCachesTheGuideOnce(t *testing.T) {
 	digester := &digestCounter{answer: digestTestAnswer}
 
 	doc, err := BuildRoomToolRegistry(fullFeatures(), digestTextDeps(t, cache, digester.digest)).
-		knowledge.ingest(context.Background(), "room-1", digestPageURL)
+		knowledge.ingest(context.Background(), "room-1", digestPageURL, false)
 	if err != nil || doc == nil {
 		t.Fatalf("ingest = (%v, %v)", doc, err)
 	}
@@ -79,7 +85,7 @@ func TestKnowledgeIngestGeneratesAndCachesTheGuideOnce(t *testing.T) {
 
 	// A later job over the same cache reuses the document and its guide.
 	if _, err := BuildRoomToolRegistry(fullFeatures(), digestTextDeps(t, cache, digester.digest)).
-		knowledge.ingest(context.Background(), "room-1", digestPageURL); err != nil {
+		knowledge.ingest(context.Background(), "room-1", digestPageURL, false); err != nil {
 		t.Fatalf("second ingest failed: %v", err)
 	}
 	if digester.callCount() != 1 {
@@ -105,7 +111,7 @@ func TestKnowledgeIngestGeneratesTheGuideOfACachedDocument(t *testing.T) {
 
 	digester := &digestCounter{answer: digestTestAnswer}
 	ingested, err := BuildRoomToolRegistry(fullFeatures(), digestTextDeps(t, cache, digester.digest)).
-		knowledge.ingest(ctx, "room-1", digestPageURL)
+		knowledge.ingest(ctx, "room-1", digestPageURL, false)
 	if err != nil || ingested == nil || ingested.Text != doc.Text {
 		t.Fatalf("ingest = (%+v, %v), want the cached document", ingested, err)
 	}
@@ -124,7 +130,7 @@ func TestKnowledgeIngestGeneratesTheGuideOfACachedDocument(t *testing.T) {
 func TestKnowledgeIngestSkipsTheGuideWithoutADigester(t *testing.T) {
 	cache := &fakeCache{}
 	doc, err := BuildRoomToolRegistry(fullFeatures(), digestTextDeps(t, cache, nil)).
-		knowledge.ingest(context.Background(), "room-1", digestPageURL)
+		knowledge.ingest(context.Background(), "room-1", digestPageURL, false)
 	if err != nil || doc == nil {
 		t.Fatalf("ingest = (%v, %v), want the document", doc, err)
 	}
@@ -153,7 +159,7 @@ func TestKnowledgeIngestKeepsTheDocumentWhenTheGuideFails(t *testing.T) {
 			deps := digestTextDeps(t, cache, digester.digest)
 			deps.Logger = logrus.NewEntry(logger)
 			doc, err := BuildRoomToolRegistry(fullFeatures(), deps).
-				knowledge.ingest(context.Background(), "room-1", digestPageURL)
+				knowledge.ingest(context.Background(), "room-1", digestPageURL, false)
 			if err != nil || doc == nil || doc.Text == "" {
 				t.Fatalf("ingest = (%+v, %v), want the document anyway", doc, err)
 			}
@@ -185,7 +191,7 @@ func TestKnowledgeIngestCachesTheGuideOutsideTheDocument(t *testing.T) {
 	digester := &digestCounter{answer: digestTestAnswer}
 
 	doc, err := BuildRoomToolRegistry(fullFeatures(), digestTextDeps(t, cache, digester.digest)).
-		knowledge.ingest(context.Background(), "room-1", digestPageURL)
+		knowledge.ingest(context.Background(), "room-1", digestPageURL, false)
 	if err != nil || doc == nil {
 		t.Fatalf("ingest = (%v, %v)", doc, err)
 	}

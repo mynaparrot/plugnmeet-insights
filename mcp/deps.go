@@ -119,10 +119,12 @@ type TextDigester func(ctx context.Context, text string) (string, error)
 type SpeechEvaluator func(ctx context.Context, req insights.SpeechEvalRequest) (string, error)
 
 // CacheStore caches fetched knowledge documents and their small navigation
-// guides.
+// guides. The entries outlive the room until their TTL expires.
 type CacheStore interface {
 	SetAIKnowledgeDocument(ctx context.Context, roomID, rawURL, value string, ttl time.Duration) error
 	GetAIKnowledgeDocument(ctx context.Context, roomID, rawURL string) (value string, found bool, err error)
+	// DeleteAIKnowledgeDocument drops a document with its guide, so a rebuild never inherits a stale guide.
+	DeleteAIKnowledgeDocument(ctx context.Context, roomID, rawURL string) error
 	SetAIKnowledgeMetadata(ctx context.Context, roomID, rawURL, value string, ttl time.Duration) error
 	GetAIKnowledgeMetadata(ctx context.Context, roomID, rawURL string) (value string, found bool, err error)
 	// AcquireAIKnowledgeJobLock claims the room's knowledge job lock for ownerToken;
