@@ -250,10 +250,13 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"(style=\"comparison_table\" with blocks=[{columns:[\"Col 1\",\"Col 2\"]}]; use \"\" for blank cells). " +
 				"Placed automatically; optional x/y are best-effort scene coordinates that may be relocated " +
 				"for collisions or bounds. Write math in Unicode (∫, π, √, ², ≠, ≤, ≥), never LaTeX." + whiteboardGroupResultDesc +
-				" All ordinary blocks in one call stack vertically as one group, so related headings/notes/cards " +
-				"that belong together (e.g. a title card plus numbered explanation cards beside a diagram) go in " +
-				"one call, with layout=\"right_of_element\" and anchor_element_id set to the diagram's " +
-				"anchorElementId or groupId.",
+				" Heading and body prose blocks in one call stack vertically as one group. For sticky_note or " +
+				"vocabulary_card, cards_per_row sets how many cards share a row (1 = one below another, 2/3/4 = " +
+				"short related items, features or vocabulary); choose it from the content, never from the style, " +
+				"and pass it on every card-style call. Wide cards may reduce how many fit on a row, and card_rows in the " +
+				"result reports the rows actually used. Blocks that belong together (e.g. a title plus numbered " +
+				"explanation cards beside a diagram) go in one call, with layout=\"right_of_element\" and " +
+				"anchor_element_id set to the diagram's anchorElementId or groupId.",
 			InputSchema: objectSchema(map[string]any{
 				"layout":            enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
 				"anchor_element_id": stringProp(whiteboardAnchorPropDesc, 120),
@@ -265,6 +268,10 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 					"emphasis": enumProp("Text emphasis.", "none", "bold", "highlight", "underline"),
 					"columns":  arrayProp("Table row cells (2-5 cells; \"\" for blank).", stringProp("", 200), 0, 5),
 				}), 1, 16),
+				"cards_per_row": intProp("Cards per row for sticky_note/vocabulary_card, chosen from the content: "+
+					"1 = one below another for sequential detail, 2/3/4 for short related items, features or "+
+					"vocabulary. Wide cards wrap sooner, and card_rows in the result reports the effective row "+
+					"counts. Ignored by other styles. Default 1.", 1, 16),
 				"font_size":                  intProp("Font size (px).", 12, 48),
 				"color":                      enumProp("Colour (black for teaching; contrasting colour like red for corrections).", "black", "blue", "red", "green", "orange", "violet"),
 				"expected_user_wait_seconds": expectedUserWaitProp(),

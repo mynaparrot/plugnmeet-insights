@@ -1611,10 +1611,14 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 	if !strings.Contains(content.Spec.Description, "comparison_table") {
 		t.Errorf("whiteboard_write_content must describe the comparison table: %s", content.Spec.Description)
 	}
-	for _, want := range []string{"stack vertically", "best-effort scene coordinates", "for collisions or bounds"} {
+	for _, want := range []string{"best-effort scene coordinates", "for collisions or bounds", "prose blocks in one call stack vertically", "cards_per_row", "card_rows in the result reports"} {
 		if !strings.Contains(content.Spec.Description, want) {
-			t.Errorf("whiteboard_write_content must explain block stacking and x/y relocation, %q missing: %s", want, content.Spec.Description)
+			t.Errorf("whiteboard_write_content must explain prose stacking, card rows and x/y relocation, %q missing: %s", want, content.Spec.Description)
 		}
+	}
+	cardRows, _ := props["cards_per_row"].(map[string]any)
+	if got := fmt.Sprint(cardRows["minimum"], cardRows["maximum"]); got != "1 16" {
+		t.Errorf("cards_per_row must allow one to sixteen cards per row: %v", cardRows)
 	}
 	for _, key := range []string{"x", "y"} {
 		prop, _ := props[key].(map[string]any)
