@@ -592,16 +592,22 @@ func TestFunctionResponsePayload(t *testing.T) {
 	}
 	// A finished write must tell the model the action is done, otherwise the
 	// bare acknowledgement makes it call the same tool again.
-	if ok["status"] == "" || ok["status"] == nil {
-		t.Fatal("a successful write must carry the completion status")
+	if ok["status"] != insights.WriteToolHint {
+		t.Fatalf("successful write status = %v, want the write hint", ok["status"])
+	}
+	if _, hasError := ok["error"]; hasError {
+		t.Fatal("successful write must not carry an error")
 	}
 
 	failed := functionResponsePayload("create_poll", `{"reason":"no_delegate"}`, true)
 	if _, isMap := failed["error"].(map[string]any); !isMap {
 		t.Fatalf("error payload was not parsed as JSON: %v", failed["error"])
 	}
-	if _, hasStatus := failed["status"]; hasStatus {
-		t.Fatal("a failure must not claim the action is complete")
+	if failed["status"] != insights.ErrorToolHint {
+		t.Fatalf("error status = %v, want the recovery hint", failed["status"])
+	}
+	if _, hasOutput := failed["output"]; hasOutput {
+		t.Fatal("an error result must not use the output key")
 	}
 
 	// A read tool returns the answer itself, which needs no status hint.
@@ -1223,6 +1229,89 @@ func TestLiveSessionRetryAfterErrorResumes(t *testing.T) {
 	}
 	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingSilent {
 		t.Fatalf("a narrated turn after the retry must stay silent, got %s", got)
+	}
+}
+
+// The retry state belongs to the failed tool, not to the session: an unrelated
+// successful result that settles in between must keep its normal scheduling, and
+// only a settled successful retry of the same tool resumes generation. This is
+// the session-80a86666 sequence: a failed whiteboard_move_elements, then a
+// successful manage_user_wait_clock, then the same-tool retry.
+func TestLiveSessionRetryStateIsScopedToTheFailedTool(t *testing.T) {
+	const moveTool = "whiteboard_move_elements"
+	const clockTool = "manage_user_wait_clock"
+	turnComplete := &genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}}
+
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	// Turn 1: the move fails, so its result resumes generation for the retry.
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(moveTool))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-"+moveTool, moveTool, `{"ok":false}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("the failure must resume generation, got %s", got)
+	}
+
+	// Turn 2: an unrelated, narrated clock call succeeds. It must not consume the
+	// move retry, or a silent-action result would be turned into a follow-up turn.
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(clockTool))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-"+clockTool, clockTool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingSilent {
+		t.Fatalf("an unrelated successful tool must keep its silent scheduling, got %s", got)
+	}
+
+	// Turn 3: the same tool is retried and succeeds, so the recovery still resumes.
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(moveTool))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-"+moveTool, moveTool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("the same-tool retry must continue the lesson, got %s", got)
+	}
+
+	// A newer failure replaces the failed-tool state: the earlier tool no longer
+	// consumes the retry, and only the newest tool does.
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(moveTool))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-"+moveTool, moveTool, `{"ok":false}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent("notepad_write"))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-notepad_write", "notepad_write", `{"ok":false}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(moveTool))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-"+moveTool, moveTool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingSilent {
+		t.Fatalf("a replaced retry must not resume generation, got %s", got)
+	}
+
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent("notepad_write"))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-notepad_write", "notepad_write", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("the newest failed tool's retry must continue the lesson, got %s", got)
 	}
 }
 

@@ -364,6 +364,11 @@ type AIAgent struct {
 
 	paused atomic.Bool
 
+	// submitMu arbitrates the submission of the participant's own text against the prompts the agent speaks on its
+	// own, so a check-in or greeting that was decided while the agent listened can never be sent after the
+	// participant's turn. It never covers realtime audio, and it is never acquired while holding waitClock.mu.
+	submitMu sync.Mutex
+
 	// waitClock paces the lesson while the participant is quiet,
 	// and speaks the opening greeting once the session is in the room.
 	waitClock aiAgentWaitClock
@@ -371,6 +376,12 @@ type AIAgent struct {
 	// toolTurn marks a turn that answered with a tool call instead of speech.
 	// Its turn-complete is silent and must not advance the anchor cadence.
 	toolTurn atomic.Bool
+
+	// participantAudioActive marks participant speech the provider reported but has not closed yet. Speech start
+	// arrives as a barge-in, long before the final transcript, so a background prompt must already give way there.
+	// The frames between the microphone and the provider's own VAD event are unknowable here, so that short window
+	// stays uncovered.
+	participantAudioActive atomic.Bool
 
 	sessionTimer *time.Timer
 	started      atomic.Bool

@@ -40,6 +40,11 @@ var ErrRealtimeNotSupported = errors.New("insights: realtime session not support
 // "nothing happened yet", and the model calls the tool a second time.
 const WriteToolHint = "done: this action is already visible to the participant. Do not call this tool again with the same arguments; tell the participant what you did."
 
+// ErrorToolHint tells the model how to recover from a failed tool call without
+// reopening the conversation: retry the same tool with corrected arguments, or
+// explain the failure and keep going with the current task.
+const ErrorToolHint = "failed: retry this same tool once with corrected arguments, or briefly explain the failure and continue the current task. Do not greet, introduce yourself, restart the session, or change topic."
+
 // readOnlyTools hold the tools that return a payload the model needs in order to answer.
 var readOnlyTools = map[string]struct{}{
 	"notepad_read":                {},

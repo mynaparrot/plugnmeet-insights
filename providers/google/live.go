@@ -188,7 +188,12 @@ func functionResponsePayload(toolName, resultJSON string, isError bool) map[stri
 	}
 
 	payload := map[string]any{key: value}
-	if !isError && !insights.IsReadOnlyTool(toolName) {
+	switch {
+	case isError:
+		// The failure carries its own recovery hint, so the model retries or
+		// explains without reopening the conversation.
+		payload["status"] = insights.ErrorToolHint
+	case !insights.IsReadOnlyTool(toolName):
 		payload["status"] = insights.WriteToolHint
 	}
 	return payload
@@ -581,10 +586,10 @@ type liveSession struct {
 	// soloProgress holds the bookkeeping calls that are still their turn's only
 	// call, so their result is all the model has to act on.
 	soloProgress map[string]struct{}
-	// retryPending reports whether a failed call still waits for the retry the
-	// model announced, so that retry resumes the explanation instead of
-	// stopping at "let's try that again".
-	retryPending bool
+	// retryPendingTool holds the tool whose call failed and still waits for the
+	// retry the model announced. Only a settled successful retry of the SAME
+	// tool consumes it; an unrelated result keeps its normal scheduling.
+	retryPendingTool string
 	// turnActive reports whether the model still owns the turn, so passive
 	// context waits instead of cutting into its own reply.
 	turnActive bool
@@ -654,10 +659,10 @@ func (s *liveSession) trackNarration(events []insights.RealtimeEvent) {
 			// The participant took the turn, so the retry apology is no longer
 			// what the model was about to explain.
 			if ev.Final {
-				s.retryPending = false
+				s.retryPendingTool = ""
 			}
 		case insights.RealtimeEventInterrupted:
-			s.retryPending = false
+			s.retryPendingTool = ""
 			s.turnNarrated = false
 			s.turnAction = false
 			s.turnCalls = make(map[string]struct{})
@@ -709,10 +714,13 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 // when the turn spoke: the model praised the work, then saved progress, and the
 // next exercise lives in that result.
 //
-// A failed call leaves the session retry-pending: the model apologises in a short
-// turn and retries the same tool, so the retry's result has to resume generation.
-// Otherwise the model stops at "let's try that again" and never delivers the
-// explanation or the question it postponed.
+// A failed call marks that tool retry-pending: the model apologises in a short
+// turn and retries the same tool, so that retry's result has to resume
+// generation. Otherwise the model stops at "let's try that again" and never
+// delivers the explanation or the question it postponed. An unrelated call that
+// happens to settle in between keeps its normal scheduling; only a settled
+// successful retry of the SAME tool consumes the retry state, and a newer error
+// replaces it.
 //
 // The scheduling and the turn it implies are decided here, under toolMu, so the
 // result that resumes generation claims the turn in the same critical section
@@ -735,10 +743,11 @@ func (s *liveSession) settleToolCall(callID, toolName string, isError bool) (sch
 	narrated := !unnarrated && !soloProgress
 	switch {
 	case isError:
-		s.retryPending = true
-	case settled && s.retryPending:
+		// The newest failure is the one the model is about to retry.
+		s.retryPendingTool = toolName
+	case settled && s.retryPendingTool == toolName:
 		// The retry worked: resume so the model finishes what it postponed.
-		s.retryPending = false
+		s.retryPendingTool = ""
 		narrated = false
 	}
 

@@ -302,6 +302,28 @@ func TestBuildLockedSystemInstructionKeepsLessonMovingAfterReview(t *testing.T) 
 	}
 }
 
+// Once the session is underway the agent must not reopen it: no greeting or
+// self-introduction during tool results, errors, retries, check-ins or
+// continuations. A genuine resume/restart may still say one brief welcome back.
+func TestBuildLockedSystemInstructionForbidsReopeningTheSession(t *testing.T) {
+	instruction := BuildLockedSystemInstruction(testBoundaryConfig("teacher"))
+	for _, want := range []string{
+		"Session continuity and no reopening:",
+		"A genuinely fresh session may greet or onboard the participant ONCE",
+		"A genuine session resume or restart of an earlier session may open with at most ONE brief \"Welcome back\" clause",
+		"continue the most recent work",
+		"It must never introduce itself again, offer initial product-demo or practice choices, or repeat onboarding",
+		"NEVER use opening or register phrases such as \"Hello\", \"Welcome\", \"Welcome back\", \"I'm your AI Practice Assistant\"",
+		"during tool results, errors, retries, idle check-ins, or any continuation",
+		"Start such turns directly with current-task content",
+		"Apply this to both spoken and written replies",
+	} {
+		if !strings.Contains(instruction, want) {
+			t.Errorf("the locked instruction must contain %q", want)
+		}
+	}
+}
+
 func TestBuildLockedSystemInstructionIgnoresBackgroundChatter(t *testing.T) {
 	instruction := BuildLockedSystemInstruction(testBoundaryConfig("teacher"))
 	for _, want := range []string{
@@ -800,6 +822,64 @@ func TestBuildLockedSystemInstructionExplainsWorkspaceAuthorship(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("role rule must explain workspace authorship, %q missing:\n%s", want, got)
 		}
+	}
+}
+
+// A move is one tool with three destination families. The prompt has to name
+// each one, or the model will guess between "below this element", the bottom of
+// the page and the end of the page.
+func TestBuildLockedSystemInstructionExplainsMovingElements(t *testing.T) {
+	got := BuildLockedSystemInstruction(testBoundaryConfig("teacher"))
+
+	for _, want := range []string{
+		"whiteboard_move_elements",
+		"exactly ONE destination",
+		`direction="up"`,
+		`"below this element" is below_element`,
+		"beside_element picks a safe left or right side",
+		"inside_element is for a container such as the participant's circle",
+		"A4 page section the figure is on",
+		"never the whole three-section board",
+		"ends at that section's own bottom",
+		`"at the bottom of the page" is page_bottom`,
+		"a fresh row there, which is not the section bottom",
+		"Every move stays inside the figure's own A4 section",
+		`"free_space" means the nearest free space`,
+		"never guess or invent an id",
+		"ask which element they mean when it is ambiguous",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("move guidance is missing %q:\n---\n%s", want, got)
+		}
+	}
+}
+
+// The between layout needs two references and a full-canvas read before the
+// model can name either of them, so the prompt has to say so once, plainly.
+func TestBuildLockedSystemInstructionExplainsPlacingBetween(t *testing.T) {
+	got := BuildLockedSystemInstruction(testBoundaryConfig("teacher"))
+
+	for _, want := range []string{
+		"Placing something BETWEEN two existing figures",
+		"resolve BOTH references",
+		`scope="full_canvas"`,
+		"include_image=false",
+		`layout="between_elements"`,
+		"anchor_element_id and second_anchor_element_id",
+		"measured empty gap with equal clearance on both sides",
+		"same A4 page section both anchors occupy",
+		"measured gap and the requested size",
+		"never substitute below/beside/inside/free_space/pixels",
+		"ask the participant which two elements they mean",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("between guidance is missing %q", want)
+		}
+	}
+
+	// One bullet, not one per drawing tool.
+	if count := strings.Count(got, "between_elements"); count != 1 {
+		t.Errorf("the between guidance must stay one bullet, found %d mentions", count)
 	}
 }
 
@@ -1328,6 +1408,8 @@ func TestBuildLockedSystemInstructionAddsTheContinuationRule(t *testing.T) {
 		"Session Continuation Rule:",
 		"Never restart the lesson from the beginning",
 		"immediately continue with the active/unfinished activity, open question, or immediate next action",
+		"At most one brief \"Welcome back\" clause is allowed there",
+		"never introduce yourself again, never offer initial product-demo or practice choices, and never repeat onboarding",
 		"<<<PREVIOUS_SESSION_SUMMARY\n  We covered halves.\n>>>",
 	} {
 		if !strings.Contains(instruction, want) {

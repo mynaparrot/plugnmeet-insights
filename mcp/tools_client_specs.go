@@ -22,6 +22,7 @@ const (
 	ToolWhiteboardDrawChart       = "whiteboard_draw_chart"
 	ToolWhiteboardDrawFreehandSVG = "whiteboard_draw_freehand_svg"
 	ToolWhiteboardDrawDiagram     = "whiteboard_draw_diagram"
+	ToolWhiteboardMoveElements    = "whiteboard_move_elements"
 	ToolWhiteboardLaserPoint      = "whiteboard_laser_point"
 	ToolWhiteboardManageBoard     = "whiteboard_manage_board"
 	ToolWhiteboardCaptureSnapshot = "whiteboard_capture_snapshot"
@@ -165,11 +166,29 @@ func whiteboardPrepare(deps ToolDependencies) func(ctx context.Context, call Too
 	}
 }
 
+// whiteboardWritePrepare locks the board for every participant, then reveals it.
+// The client waits for that lock to be confirmed before reading the live scene
+// and writing; remote updates already in flight are not covered.
+func whiteboardWritePrepare(deps ToolDependencies) func(ctx context.Context, call ToolCall) error {
+	reveal := whiteboardPrepare(deps)
+	return func(ctx context.Context, call ToolCall) error {
+		if deps.Room != nil {
+			if err := deps.Room.SetWorkspaceLock(ctx, call.RoomID, "whiteboard", true, "all"); err != nil {
+				return err
+			}
+		}
+		return reveal(ctx, call)
+	}
+}
+
 // prepareManageBoard reveals the whiteboard first and then applies an explicit
 // unlock_board / lock_board / close_board request exactly like set_workspace_lock
 // does. close_board is the exception: it must hide the board, never reveal it.
+// clear_board and undo_last_agent_action are writes, so they take the same lock
+// as the drawing tools; navigation and zoom only reveal the board.
 func prepareManageBoard(deps ToolDependencies) func(ctx context.Context, call ToolCall) error {
 	reveal := whiteboardPrepare(deps)
+	writePrepare := whiteboardWritePrepare(deps)
 	return func(ctx context.Context, call ToolCall) error {
 		var in struct {
 			Action string `json:"action"`
@@ -184,6 +203,10 @@ func prepareManageBoard(deps ToolDependencies) func(ctx context.Context, call To
 				return err
 			}
 			return deps.Room.SetWorkspaceVisibility(ctx, call.RoomID, "whiteboard", false)
+		}
+
+		if action == "clear_board" || action == "undo_last_agent_action" {
+			return writePrepare(ctx, call)
 		}
 
 		if err := reveal(ctx, call); err != nil {
@@ -212,6 +235,17 @@ const whiteboardLayoutPropDesc = "Placement: \"free_space\" (default) or \"page_
 	"beside a diagram, or two side-by-side examples of the same topic). \"below_element\"/\"above_element\" stacks " +
 	"directly under/above a specific group, \"inside_element\" draws inside a specific shape."
 
+// whiteboardBetweenLayoutPropDesc documents the one layout that needs two
+// anchors. It is only appended to the tools that accept it.
+const whiteboardBetweenLayoutPropDesc = " \"between_elements\" (this tool only) centres ONE figure in the real empty gap " +
+	"between two named groups: pass anchor_element_id AND second_anchor_element_id — both required, both explicit " +
+	"(no \"last\"), never omitted. The client measures the actual gap between those two groups, centres the figure " +
+	"in it with equal clearance on both sides (above/below when they are stacked, left/right when they sit side by " +
+	"side, the midpoint of their centres when they are diagonal), and keeps it inside the same single A4 page " +
+	"section as both anchors. It never resizes the figure and never slides it below, beside, inside or to free " +
+	"space: when the gap is too small, the anchors overlap, the anchors are not wholly in one A4 section, or other " +
+	"content fills the gap, the call fails and reports the measured gap and the requested size."
+
 const whiteboardAnchorPropDesc = "Target element id for anchored layouts: the target group's anchorElementId, its " +
 	"groupId, or any element id inside that group. With right_of_element/left_of_element/below_element/" +
 	"above_element it may be omitted (or passed as \"last\"/\"latest\") to anchor to the group drawn most recently " +
@@ -219,6 +253,31 @@ const whiteboardAnchorPropDesc = "Target element id for anchored layouts: the ta
 
 const whiteboardGroupResultDesc = " Each call creates one visual group and returns groupId, anchorElementId, " +
 	"elementIds, bbox and pageBounds."
+
+// whiteboardMoveResultDesc describes a move result. A move creates no group: it
+// reports the figure's existing group after the translation.
+const whiteboardMoveResultDesc = " Returns the existing groupId, anchorElementId and elementIds with the " +
+	"updated bbox and pageBounds, plus moved=false when the figure already sits at that destination."
+
+// whiteboardMoveLayoutPropDesc documents the destination layouts of a move. It
+// mirrors the layouts `moveElementsTool.ts` accepts: the model picks the intent
+// and the client resolves every coordinate.
+const whiteboardMoveLayoutPropDesc = "Destination instead of dx/dy: \"above_element\"/\"below_element\"/" +
+	"\"left_of_element\"/\"right_of_element\" put the figure on that side of anchor_element_id with the normal " +
+	"placement gap (\"below this element\" is below_element), \"beside_element\" picks a safe left or right side when " +
+	"the side does not matter, \"inside_element\" centres it inside that element and only succeeds when it fits " +
+	"without resizing, \"page_top\"/\"page_bottom\"/\"page_center\"/\"page_left\"/\"page_right\" move it to that part " +
+	"of the A4 page section the figure is on — the single section that currently holds it, never the visible " +
+	"viewport and never the whole three-section board — \"page_end\" puts it after the last content in that same " +
+	"section — a fresh row there, NOT that section's bottom — and \"free_space\" moves it to the nearest free " +
+	"space, while \"between_elements\" centres the figure in the real empty gap between anchor_element_id and " +
+	"second_anchor_element_id (both required and explicit, no \"last\"): the gap is measured, the figure keeps its " +
+	"size and gets equal clearance on both sides (above/below when the anchors are stacked, left/right when they " +
+	"sit side by side, the midpoint of their centres when they are diagonal) inside the A4 section both anchors " +
+	"wholly occupy, and a gap that is too small, overlapping anchors, anchors in another A4 section or other " +
+	"content in the gap fails with the measured gap and the requested size. Every destination stays inside the " +
+	"figure's own A4 section: no move overflows into the next section automatically, so a full section fails " +
+	"instead of continuing below."
 
 const whiteboardWriteXYPropDesc = "Optional best-effort scene coordinate; omit for automatic placement. " +
 	"The client may relocate it for collisions or bounds."
@@ -240,7 +299,10 @@ const whiteboardShapeSizePropDesc = "Positive size of a closed shape. For line a
 	"the client."
 
 func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
+	// Reads and the laser pointer only reveal the board; every mutating tool
+	// first locks it, so a participant cannot edit while the agent writes.
 	prepare := whiteboardPrepare(deps)
+	writePrepare := whiteboardWritePrepare(deps)
 
 	reg.Register(&Tool{
 		Kind: ToolKindClient,
@@ -277,7 +339,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "blocks"),
 		},
-		Prepare: prepare,
+		Prepare: writePrepare,
 	})
 
 	reg.Register(&Tool{
@@ -306,36 +368,42 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"shape with vertex_labels=[\"A\",\"B\",\"C\",\"D\"], a triangle with A at the apex, B bottom-right " +
 				"and C bottom-left with [\"A\",\"B\",\"C\"], " +
 				"never marker circles, ellipses, extra shapes or separate anchored labels for the corners. " +
-				"Omit x/y for automatic placement." +
+				"Omit x/y for automatic placement. To draw something BETWEEN two existing figures (a circle " +
+				"between two boxes, an arrow between two groups), pass layout=\"between_elements\" with " +
+				"anchor_element_id and second_anchor_element_id: one shape per call, centred in the real empty gap " +
+				"between those two groups with equal clearance on both sides and inside their same A4 page section, " +
+				"and the call fails with the measured gap and the requested size instead of resizing the shape or " +
+				"placing it anywhere else when it does not fit." +
 				whiteboardGroupResultDesc,
 			InputSchema: objectSchema(map[string]any{
 				"shapes": arrayProp("The shapes to draw.", objectSchema(map[string]any{
-					"type":                enumProp("Shape type.", "rectangle", "ellipse", "circle", "diamond", "triangle", "arrow", "line", "right_triangle", "scalene_triangle", "parallelogram", "trapezium", "regular_polygon", "angle"),
-					"label":               stringProp("Text centred inside the shape; for an angle it is the angle text (θ) placed by the arc.", 120),
-					"sides":               intProp("Vertex count of a regular_polygon (required for it, ignored otherwise); equal sides clockwise from the top.", 3, 8),
-					"angle_degrees":       map[string]any{"type": "number", "minimum": 1, "maximum": 180, "description": "Angle between the two sides of an angle shape in degrees (required for it, ignored otherwise)."},
-					"orientation_degrees": map[string]any{"type": "number", "description": "Direction the first side of an angle points to, in degrees: 0 = right, 90 = up, growing counter-clockwise. Defaults to 0."},
-					"vertex_labels":       arrayProp(whiteboardVertexLabelsPropDesc, stringProp("One vertex label; \"\" skips it.", 24), 3, 8),
-					"x":                   map[string]any{"type": "number"},
-					"y":                   map[string]any{"type": "number"},
-					"width":               map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePropDesc},
-					"height":              map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePropDesc},
-					"stroke_color":        enumProp("Stroke colour (black for teaching; red for correction marks).", "black", "blue", "red", "green", "orange", "violet"),
-					"background_color":    enumProp("Fill colour.", "transparent", "white", "yellow", "green", "blue", "red"),
-					"fill_style":          enumProp("Fill style.", "hachure", "cross-hatch", "solid"),
-					"stroke_width":        intProp("Stroke width.", 1, 4),
-					"target_element_id":   stringProp("Element to wrap or mark instead of x/y/width/height.", 120),
-					"target_text":         stringProp("Word or phrase inside target_element_id to underline, circle or box.", 120),
-					"padding":             map[string]any{"type": "number", "minimum": 4, "maximum": 64},
-					"start_element_id":    stringProp("For arrows and lines: bind the start to this element.", 120),
-					"end_element_id":      stringProp("For arrows and lines: bind the end to this element.", 120),
-					"layout":              enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
-					"anchor_element_id":   stringProp(whiteboardAnchorPropDesc, 120),
+					"type":                     enumProp("Shape type.", "rectangle", "ellipse", "circle", "diamond", "triangle", "arrow", "line", "right_triangle", "scalene_triangle", "parallelogram", "trapezium", "regular_polygon", "angle"),
+					"label":                    stringProp("Text centred inside the shape; for an angle it is the angle text (θ) placed by the arc.", 120),
+					"sides":                    intProp("Vertex count of a regular_polygon (required for it, ignored otherwise); equal sides clockwise from the top.", 3, 8),
+					"angle_degrees":            map[string]any{"type": "number", "minimum": 1, "maximum": 180, "description": "Angle between the two sides of an angle shape in degrees (required for it, ignored otherwise)."},
+					"orientation_degrees":      map[string]any{"type": "number", "description": "Direction the first side of an angle points to, in degrees: 0 = right, 90 = up, growing counter-clockwise. Defaults to 0."},
+					"vertex_labels":            arrayProp(whiteboardVertexLabelsPropDesc, stringProp("One vertex label; \"\" skips it.", 24), 3, 8),
+					"x":                        map[string]any{"type": "number"},
+					"y":                        map[string]any{"type": "number"},
+					"width":                    map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePropDesc},
+					"height":                   map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePropDesc},
+					"stroke_color":             enumProp("Stroke colour (black for teaching; red for correction marks).", "black", "blue", "red", "green", "orange", "violet"),
+					"background_color":         enumProp("Fill colour.", "transparent", "white", "yellow", "green", "blue", "red"),
+					"fill_style":               enumProp("Fill style.", "hachure", "cross-hatch", "solid"),
+					"stroke_width":             intProp("Stroke width.", 1, 4),
+					"target_element_id":        stringProp("Element to wrap or mark instead of x/y/width/height.", 120),
+					"target_text":              stringProp("Word or phrase inside target_element_id to underline, circle or box.", 120),
+					"padding":                  map[string]any{"type": "number", "minimum": 4, "maximum": 64},
+					"start_element_id":         stringProp("For arrows and lines: bind the start to this element.", 120),
+					"end_element_id":           stringProp("For arrows and lines: bind the end to this element.", 120),
+					"layout":                   enumProp(whiteboardLayoutPropDesc+whiteboardBetweenLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center", "between_elements"),
+					"anchor_element_id":        stringProp(whiteboardAnchorPropDesc, 120),
+					"second_anchor_element_id": stringProp("The second of the two groups a layout=\"between_elements\" shape sits between: the other group's anchorElementId, groupId, or any element id inside it. Required with between_elements; ignored by every other layout.", 120),
 				}, "type"), 1, 8),
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "shapes"),
 		},
-		Prepare: prepare,
+		Prepare: writePrepare,
 	})
 
 	reg.Register(&Tool{
@@ -382,7 +450,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "x_min", "x_max", "y_min", "y_max"),
 		},
-		Prepare: prepare,
+		Prepare: writePrepare,
 	})
 
 	reg.Register(&Tool{
@@ -424,7 +492,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "chart_type", "data"),
 		},
-		Prepare: prepare,
+		Prepare: writePrepare,
 	})
 
 	reg.Register(&Tool{
@@ -452,7 +520,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "svg"),
 		},
-		Prepare: prepare,
+		Prepare: writePrepare,
 	})
 
 	reg.Register(&Tool{
@@ -474,7 +542,38 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "mermaid"),
 		},
-		Prepare: prepare,
+		Prepare: writePrepare,
+	})
+
+	// Repositioning is a move, never a redraw: the client translates the whole
+	// figure (labels, connectors, group members) instead of drawing a duplicate.
+	reg.Register(&Tool{
+		Kind: ToolKindClient,
+		Spec: &insights.MCPToolSpec{
+			Name: ToolWhiteboardMoveElements,
+			Description: "Reposition a figure the agent already drew instead of drawing it again: pass its id " +
+				"(an elementIds entry, anchorElementId or groupId from an earlier drawing call) and exactly ONE " +
+				"destination: dx/dy in pixels for an exact move, direction to move it to the nearest safe place " +
+				"that way (\"move it up where there is space\"), or layout for a part of the A4 page section the figure is " +
+				"on, the end of that section's content, a place against an element in that same section, or the measured " +
+				"gap between two elements. The " +
+				"whole figure moves by one " +
+				"delta — its label, bound connectors and the rest of its group or batch — so nothing has to be " +
+				"redrawn. Fails without changing anything when the destination would cross into another A4 " +
+				"section, leave the page, overlap other content, has no room, or the figure is not entirely the " +
+				"agent's own work." + whiteboardMoveResultDesc,
+			InputSchema: objectSchema(map[string]any{
+				"target_element_id":          stringProp("Element to move: an element id, anchorElementId or groupId of agent-created content.", 120),
+				"dx":                         map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": "Exact horizontal move in pixels; negative moves left. Do not combine with direction or layout."},
+				"dy":                         map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": "Exact vertical move in pixels; negative moves up. Do not combine with direction or layout."},
+				"direction":                  enumProp("Move the figure to the nearest safe place in this direction, keeping its size and internal layout; the client never moves it the other way.", "up", "down", "left", "right"),
+				"layout":                     enumProp(whiteboardMoveLayoutPropDesc, "above_element", "below_element", "left_of_element", "right_of_element", "beside_element", "inside_element", "between_elements", "page_top", "page_bottom", "page_center", "page_left", "page_right", "page_end", "free_space"),
+				"anchor_element_id":          stringProp("Element the figure is placed against for the *_element and between_elements layouts (an element id, groupId or anchorElementId; it may be the participant's own work). Required for those layouts; the page layouts reject it, because they place the figure on the page.", 120),
+				"second_anchor_element_id":   stringProp("The second of the two elements a layout=\"between_elements\" figure sits between (an element id, groupId or anchorElementId of another group). Valid only with between_elements: any other destination rejects it.", 120),
+				"expected_user_wait_seconds": expectedUserWaitProp(),
+			}, "target_element_id"),
+		},
+		Prepare: writePrepare,
 	})
 
 	reg.Register(&Tool{
@@ -527,7 +626,9 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 			Name: ToolWhiteboardCaptureSnapshot,
 			Description: "Read whiteboard element metadata (ids, types, text, coordinates, word spans) and optional " +
 				"image. Use scope=\"viewport\" (default) or \"full_canvas\", and include_image=false by default (true " +
-				"only for freehand sketches; image is never sent alone).",
+				"only for freehand sketches; image is never sent alone). scope=\"viewport\" returns only the content " +
+				"currently visible, so when a request refers to a figure that is absent from the current context, " +
+				"capture scope=\"full_canvas\", include_image=false before choosing where to draw or move.",
 			InputSchema: objectSchema(map[string]any{
 				"scope":         enumProp("Which part of the whiteboard to inspect.", "viewport", "full_canvas"),
 				"include_image": boolProp("Also attach a WebP image next to the metadata. Defaults to false."),

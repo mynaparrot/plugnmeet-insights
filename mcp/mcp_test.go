@@ -360,7 +360,8 @@ func TestBuildRoomToolRegistryFeatureGating(t *testing.T) {
 			ToolGetRoomInfo, ToolRecordLearningProgress, ToolFetchExternalKnowledge,
 			ToolNotepadWrite, ToolNotepadRead, ToolWhiteboardWriteContent, ToolWhiteboardDrawShapes,
 			ToolWhiteboardDrawGraph, ToolWhiteboardDrawChart, ToolWhiteboardDrawFreehandSVG,
-			ToolWhiteboardDrawDiagram, ToolWhiteboardLaserPoint, ToolWhiteboardManageBoard,
+			ToolWhiteboardDrawDiagram, ToolWhiteboardMoveElements, ToolWhiteboardLaserPoint,
+			ToolWhiteboardManageBoard,
 			ToolWhiteboardCaptureSnapshot, ToolSetWorkspaceLock,
 		} {
 			if !hasTool(reg, name) {
@@ -370,7 +371,7 @@ func TestBuildRoomToolRegistryFeatureGating(t *testing.T) {
 		if hasTool(reg, ToolDraftQuiz) || hasTool(reg, ToolPublishQuiz) {
 			t.Error("the quiz approval flow must stay off without RequireQuizApproval")
 		}
-		if got, want := len(reg.Specs()), 21; got != want {
+		if got, want := len(reg.Specs()), 22; got != want {
 			t.Errorf("specs = %d, want %d", got, want)
 		}
 	})
@@ -1374,7 +1375,8 @@ func TestWhiteboardToolsRevealWhiteboardFirst(t *testing.T) {
 	names := []string{
 		ToolWhiteboardWriteContent, ToolWhiteboardDrawShapes, ToolWhiteboardDrawGraph,
 		ToolWhiteboardDrawChart, ToolWhiteboardDrawFreehandSVG, ToolWhiteboardDrawDiagram,
-		ToolWhiteboardLaserPoint, ToolWhiteboardManageBoard, ToolWhiteboardCaptureSnapshot,
+		ToolWhiteboardMoveElements, ToolWhiteboardLaserPoint, ToolWhiteboardManageBoard,
+		ToolWhiteboardCaptureSnapshot,
 	}
 	for _, name := range names {
 		tool, ok := reg.Get(name)
@@ -1881,18 +1883,22 @@ var whiteboardLayouts = []string{
 	"right_of_element", "left_of_element", "page_center",
 }
 
-func requireEnumProp(t *testing.T, props map[string]any, name string) {
+// whiteboardBetweenLayouts is the shared list plus the one layout only a draw or
+// a move may ask for: every other drawing tool keeps the shared enum.
+var whiteboardBetweenLayouts = append(append([]string{}, whiteboardLayouts...), "between_elements")
+
+func requireLayoutEnum(t *testing.T, props map[string]any, name string, want []string) {
 	t.Helper()
 	prop, _ := props[name].(map[string]any)
 	got, _ := prop["enum"].([]string)
-	if len(got) != len(whiteboardLayouts) {
-		t.Fatalf("%s enum = %v, want %v", name, prop["enum"], whiteboardLayouts)
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("%s enum = %v, want %v", name, got, want)
 	}
-	for i := range whiteboardLayouts {
-		if got[i] != whiteboardLayouts[i] {
-			t.Fatalf("%s enum = %v, want %v", name, got, whiteboardLayouts)
-		}
-	}
+}
+
+func requireEnumProp(t *testing.T, props map[string]any, name string) {
+	t.Helper()
+	requireLayoutEnum(t, props, name, whiteboardLayouts)
 }
 
 func TestWhiteboardSchemasExposeAnchoredLayouts(t *testing.T) {
@@ -1915,7 +1921,9 @@ func TestWhiteboardSchemasExposeAnchoredLayouts(t *testing.T) {
 	shapesProp, _ := props["shapes"].(map[string]any)
 	items, _ := shapesProp["items"].(map[string]any)
 	itemProps, _ := items["properties"].(map[string]any)
-	requireEnumProp(t, itemProps, "layout")
+	// A shape may also sit in the gap between two elements, which no other
+	// drawing tool accepts.
+	requireLayoutEnum(t, itemProps, "layout", whiteboardBetweenLayouts)
 	if _, ok := itemProps["anchor_element_id"].(map[string]any); !ok {
 		t.Error("each shape must accept anchor_element_id")
 	}

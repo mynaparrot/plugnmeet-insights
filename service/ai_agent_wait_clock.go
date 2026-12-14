@@ -53,6 +53,13 @@ type aiAgentWaitClock struct {
 	// openingPromptSent opens participant audio, so the model cannot answer the
 	// buffered microphone frames and the injected greeting in the same turn.
 	openingPromptSent bool
+	// conversationStarted records a turn of this session beyond the opening, a participant turn or a tool call,
+	// so a late opening greeting never speaks first. A background context note alone does not set it.
+	conversationStarted bool
+	// greetingWindow stays open from a fresh opening greeting until the participant engages or the first
+	// greeting-response check-in is sent, so only that first post-greeting wait can choose the first-step branch.
+	// A resumed session never opens it.
+	greetingWindow bool
 	// modelWait is the explicit wait duration set by the model via
 	// manage_user_wait_clock or expected_user_wait_seconds on a tool call.
 	modelWait         time.Duration
@@ -60,11 +67,14 @@ type aiAgentWaitClock struct {
 	workspaceUnlocked bool
 	quizOpen          bool
 	participantEdited bool
-	countdownUntil    time.Time
-	armedAt           time.Time
-	armedDuration     time.Duration
-	consecutiveIdle   int
-	hasTurnCompleted  bool
+	// activitySeq counts the participant and conversation activity below that re-paces the clock, so a check-in
+	// drafted before it commits its escalation only over the state it was drafted from.
+	activitySeq      uint64
+	countdownUntil   time.Time
+	armedAt          time.Time
+	armedDuration    time.Duration
+	consecutiveIdle  int
+	hasTurnCompleted bool
 	// The item currently in front of the participant: a check-in must stay on it
 	// instead of writing a new question while it is still unanswered.
 	activeTaskText string
@@ -165,16 +175,29 @@ func clampWaitSeconds(seconds int) int {
 func (a *AIAgent) setModelWait(seconds int, reason string, extend bool) {
 	wc := &a.waitClock
 	wc.mu.Lock()
+	staleGreeting := !wc.greetingWindow && strings.EqualFold(strings.TrimSpace(reason), "greeting_reply")
 	if extend {
 		wc.participantSpokeSinceItem = false
-	} else if wc.participantSpokeSinceItem {
+	} else if wc.participantSpokeSinceItem && !staleGreeting {
 		a.clearActiveItemLocked()
 	}
 	wc.modelWait = time.Duration(clampWaitSeconds(seconds)) * time.Second
-	wc.reason = reason
+	wc.reason = wc.normalizeWaitReason(reason)
 	wc.mu.Unlock()
 
 	a.armWaitClock()
+}
+
+// normalizeWaitReason keeps a stale greeting_reply from steering a later check-in back to the first step.
+// Outside the greeting window it keeps the previous meaningful reason, or falls back to a neutral current-task label.
+func (wc *aiAgentWaitClock) normalizeWaitReason(reason string) string {
+	if !strings.EqualFold(strings.TrimSpace(reason), "greeting_reply") || wc.greetingWindow {
+		return reason
+	}
+	if previous := strings.TrimSpace(wc.reason); previous != "" && !strings.EqualFold(previous, "greeting_reply") {
+		return previous
+	}
+	return "current_task"
 }
 
 // cancelModelWait clears an explicit wait, e.g. once the task is done.
@@ -471,61 +494,140 @@ func (a *AIAgent) onWaitClockFired() {
 		return
 	}
 
+	// The check-in is a submission like the participant's own text, so it is prepared and sent under the same
+	// mutex: a turn that got there first must not end up behind it. The state is checked before the prompt is
+	// prepared, and again right before the send because the state can move in between, so an abandoned check-in
+	// speaks nothing. The escalation itself is committed only once the prompt has really been sent, so an abandoned
+	// or failed check-in also uses up no idle slot.
+	a.submitMu.Lock()
+	defer a.submitMu.Unlock()
+
+	if !a.canSpeakBackgroundPrompt(waitClockContextSource) {
+		return
+	}
+	checkIn, ok := a.draftWaitClockCheckIn()
+	if !ok {
+		return
+	}
+	if !a.canSpeakBackgroundPrompt(waitClockContextSource) {
+		return
+	}
+	if err := a.SendProactiveContext(checkIn.prompt, waitClockContextSource); err != nil {
+		a.logger.WithError(err).Debug("ai agent: failed to send the wait clock check-in")
+		return
+	}
+	a.commitWaitClockCheckIn(checkIn)
+}
+
+// waitClockCheckInStep is the escalation a check-in stands for.
+type waitClockCheckInStep int
+
+const (
+	// waitClockCheckInPostEdit reviews workspace work the participant just finished.
+	waitClockCheckInPostEdit waitClockCheckInStep = iota
+	// waitClockCheckInFirstIdle is the first check-in on a quiet participant.
+	waitClockCheckInFirstIdle
+	// waitClockCheckInSecondIdle is the last check-in before the agent waits quietly.
+	waitClockCheckInSecondIdle
+)
+
+// waitClockCheckIn is a check-in chosen from the fired clock: its prompt, the escalation it stands for, and the
+// activity count it was chosen against.
+type waitClockCheckIn struct {
+	prompt      string
+	step        waitClockCheckInStep
+	activitySeq uint64
+}
+
+// draftWaitClockCheckIn picks the check-in for the clock that fired. The escalation is not accounted for yet: it is
+// committed by commitWaitClockCheckIn once the prompt is sent. It reports false when the escalation has run out of
+// check-ins.
+func (a *AIAgent) draftWaitClockCheckIn() (waitClockCheckIn, bool) {
 	wc := &a.waitClock
 	wc.mu.Lock()
+	defer wc.mu.Unlock()
+
+	// The timer that fired is done; nothing else about the clock changes here.
 	a.stopWaitClockTimerLocked()
+	checkIn := waitClockCheckIn{activitySeq: wc.activitySeq}
 	waited, reason := wc.armedDuration, wc.reason
 	activeText, anchorID := wc.activeTaskText, wc.activeAnchorID
-	// The clock has fired, so no countdown is pacing the turn any more — also true
-	// when this was the fallback of a countdown the browser never closed.
-	wc.countdownUntil = time.Time{}
+	// Draft-time defense: even if a stale greeting_reply is still stored, only the open greeting window may pick
+	// the first-step branch. Otherwise keep the current task and a neutral reason.
+	greetingReply := strings.EqualFold(strings.TrimSpace(reason), "greeting_reply")
+	if greetingReply && !wc.greetingWindow {
+		reason = "current_task"
+		greetingReply = false
+	}
 
-	var prompt string
 	switch {
 	case wc.participantEdited:
-		wc.participantEdited = false
-		wc.consecutiveIdle++
-		prompt = "The participant has finished or paused after writing/drawing on the workspace and has been quiet for 8 " +
+		checkIn.step = waitClockCheckInPostEdit
+		checkIn.prompt = "The participant has finished or paused after writing/drawing on the workspace and has been quiet for 8 " +
 			"seconds. Check their latest workspace content now: if it looks complete, review it, give encouraging " +
 			"feedback, and advance to the next exercise or question; if it looks unfinished, warmly ask if they are " +
 			"ready for you to check or want a hint. Remember to set expected_user_wait_seconds (or call " +
 			"manage_user_wait_clock) for the next step."
 	case wc.consecutiveIdle == 0:
-		wc.consecutiveIdle = 1
+		checkIn.step = waitClockCheckInFirstIdle
 		if activeText != "" {
 			anchorHint := ""
 			if anchorID != "" {
 				anchorHint = fmt.Sprintf(" (if helpful, you may call whiteboard_laser_point with motion={kind:\"circle_element\", target_element_id:%q} to point back at it)", anchorID)
 			}
-			prompt = fmt.Sprintf("The expected wait time (%ds, reason=%q) has elapsed and the participant has been quiet on the current active item: %q. "+
+			checkIn.prompt = fmt.Sprintf("The expected wait time (%ds, reason=%q) has elapsed and the participant has been quiet on the current active item: %q. "+
 				"STRICT RULE: Stay 100%% in this current context — do NOT write or draw a new topic, new section, or new question on the whiteboard/notepad yet! "+
 				"In 1-2 short, warm sentences: if this current item is a question, quiz, or exercise, offer a simple hint or re-explain it%s without giving away the answer and ask if they want to try; "+
 				"if this current item is a demo walkthrough, diagram, or explanation, briefly highlight one key takeaway on THIS item%s and ask if they have any questions about it or are ready to move to the next section. "+
 				"Also call manage_user_wait_clock to set the next wait duration.",
 				int(waited.Seconds()), SanitizeUntrustedToolText(reason, 60), activeText, anchorHint, anchorHint)
-		} else if strings.EqualFold(strings.TrimSpace(reason), "greeting_reply") {
-			prompt = fmt.Sprintf("The expected wait time (%ds, reason=%q) has elapsed and the participant has been quiet. "+
+		} else if greetingReply {
+			checkIn.prompt = fmt.Sprintf("The expected wait time (%ds, reason=%q) has elapsed and the participant has been quiet. "+
 				"In 1-2 short, warm sentences, check if they are ready or gently introduce the first step, and call manage_user_wait_clock to set the next wait duration.",
 				int(waited.Seconds()), SanitizeUntrustedToolText(reason, 60))
 		} else {
-			prompt = fmt.Sprintf("The expected wait time (%ds, reason=%q) has elapsed and the participant has been quiet. "+
+			checkIn.prompt = fmt.Sprintf("The expected wait time (%ds, reason=%q) has elapsed and the participant has been quiet. "+
 				"In 1-2 short, warm sentences, gently follow up or offer a brief hint on what you just asked — do NOT restart the lesson from the beginning — and call manage_user_wait_clock to set the next wait duration.",
 				int(waited.Seconds()), SanitizeUntrustedToolText(reason, 60))
 		}
 	case wc.consecutiveIdle == 1:
-		wc.consecutiveIdle = 2
-		wc.modelWait = 0
-		prompt = "The participant is still quiet after your check-in. In one short, friendly sentence, let them know you " +
+		checkIn.step = waitClockCheckInSecondIdle
+		checkIn.prompt = "The participant is still quiet after your check-in. In one short, friendly sentence, let them know you " +
 			"are right here whenever they are ready to continue — they can simply speak or write on the board when " +
 			"ready — and then wait quietly without calling manage_user_wait_clock."
 	default:
-		wc.mu.Unlock()
+		return waitClockCheckIn{}, false
+	}
+	return checkIn, true
+}
+
+// commitWaitClockCheckIn accounts for a check-in that has really been sent: the fired clock is closed and the idle
+// escalation advances. A participant turn, workspace edit or outside note in the meantime has already re-paced the
+// clock, so that newer state is left exactly as it is and the check-in consumes nothing.
+func (a *AIAgent) commitWaitClockCheckIn(checkIn waitClockCheckIn) {
+	wc := &a.waitClock
+	wc.mu.Lock()
+	defer wc.mu.Unlock()
+
+	// The clock has fired, so no countdown is pacing the turn any more — also true
+	// when this was the fallback of a countdown the browser never closed.
+	wc.countdownUntil = time.Time{}
+	if wc.activitySeq != checkIn.activitySeq {
+		a.logger.Debug("ai agent: newer activity outpaced the wait clock check-in, its idle slot stays unused")
 		return
 	}
-	wc.mu.Unlock()
 
-	if err := a.SendProactiveContext(prompt, waitClockContextSource); err != nil {
-		a.logger.WithError(err).Debug("ai agent: failed to send the wait clock check-in")
+	switch checkIn.step {
+	case waitClockCheckInPostEdit:
+		wc.participantEdited = false
+		wc.consecutiveIdle++
+	case waitClockCheckInFirstIdle:
+		wc.consecutiveIdle = 1
+		// The first post-greeting check-in is spent, so no later greeting_reply may reopen the first step.
+		wc.greetingWindow = false
+	case waitClockCheckInSecondIdle:
+		wc.consecutiveIdle = 2
+		wc.modelWait = 0
 	}
 }
 
@@ -538,15 +640,27 @@ func (a *AIAgent) onWaitClockParticipantEdit(reason string) {
 
 	wc := &a.waitClock
 	wc.mu.Lock()
+	wc.activitySeq++
 	wc.consecutiveIdle = 0
 	wc.participantEdited = true
+	// The participant is working on the task, so the opening greeting response window is over.
+	wc.greetingWindow = false
 	wc.mu.Unlock()
 
 	a.armWaitClock()
 }
 
+// noteParticipantSpeechStarted records the provider's speech-start signal. The participant holds the turn from here,
+// so the clock paces from now instead of from the final transcript, and no background prompt may speak over them.
+func (a *AIAgent) noteParticipantSpeechStarted() {
+	a.participantAudioActive.Store(true)
+	a.onWaitClockUserSpeech()
+}
+
 // onWaitClockUserSpeech resets the clock and tells the model what it is pacing,
-// so it can adjust or cancel the wait alongside the participant's words.
+// so it can adjust or cancel the wait alongside the participant's words. A typed
+// message calls it too, after its own turn already started, so only the pacing is
+// updated there and no passive note is injected behind it.
 func (a *AIAgent) onWaitClockUserSpeech() {
 	// A note is only useful before a reply starts: VAD often moves the agent to
 	// THINKING before STT finalizes, and a passive note sent then lands at the end
@@ -556,6 +670,11 @@ func (a *AIAgent) onWaitClockUserSpeech() {
 
 	wc := &a.waitClock
 	wc.mu.Lock()
+	// The participant took the turn, so a greeting that is still waiting must not speak first.
+	wc.conversationStarted = true
+	// Their turn also ends the opening greeting-response window: a later greeting_reply is stale.
+	wc.greetingWindow = false
+	wc.activitySeq++
 	wc.consecutiveIdle = 0
 	if wc.activeTaskText != "" {
 		wc.participantSpokeSinceItem = true
@@ -588,18 +707,12 @@ func (a *AIAgent) onWaitClockUserSpeech() {
 	a.postponeWaitClock()
 }
 
-// resetWaitClockIdle marks participant activity that answered the agent's turn.
-func (a *AIAgent) resetWaitClockIdle() {
-	a.waitClock.mu.Lock()
-	defer a.waitClock.mu.Unlock()
-	a.waitClock.consecutiveIdle = 0
-}
-
 // onWaitClockExternalActivity records a note from outside the session, such as a poll answer or
 // the browser's countdown expiry, which also closes the quiz the clock was waiting on and ends the countdown's backup timer.
 func (a *AIAgent) onWaitClockExternalActivity() {
 	a.waitClock.mu.Lock()
 	defer a.waitClock.mu.Unlock()
+	a.waitClock.activitySeq++
 	a.waitClock.consecutiveIdle = 0
 	a.waitClock.quizOpen = false
 	a.waitClock.countdownUntil = time.Time{}
@@ -655,6 +768,62 @@ func (a *AIAgent) stopGreetingTimerLocked() {
 	}
 }
 
+// noteConversationStarted records activity that moved this session past its opening, so a greeting that is still
+// waiting abandons. Only a participant turn or a tool call counts, never a server-side context note.
+func (a *AIAgent) noteConversationStarted() {
+	a.waitClock.mu.Lock()
+	a.waitClock.conversationStarted = true
+	a.waitClock.activitySeq++
+	a.waitClock.mu.Unlock()
+}
+
+// conversationInProgress reports whether this session already moved past its opening. The guard's turn count misses
+// a typed message or a tool-only turn, which leave it at zero.
+func (a *AIAgent) conversationInProgress() bool {
+	if a.guard != nil && a.guard.TurnCount() > 0 {
+		return true
+	}
+	a.waitClock.mu.Lock()
+	defer a.waitClock.mu.Unlock()
+	return a.waitClock.conversationStarted
+}
+
+// canSpeakBackgroundPrompt reports whether a prompt the agent speaks on its own may be submitted now: the agent must
+// be listening and not speaking, and the participant must not be speaking either. The caller holds submitMu, so the
+// answer still holds for its own send.
+func (a *AIAgent) canSpeakBackgroundPrompt(source string) bool {
+	if snapshot := a.agentState(); snapshot.state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING || snapshot.speaking {
+		a.logger.WithField("source", source).Debug("ai agent: background prompt abandoned, the agent is not listening")
+		return false
+	}
+	// The provider reported participant speech it has not closed yet: the state stays LISTENING until the final
+	// transcript, so without this the prompt would talk over them.
+	if a.participantAudioActive.Load() {
+		a.logger.WithField("source", source).Debug("ai agent: background prompt abandoned, the participant is speaking")
+		return false
+	}
+	return true
+}
+
+// sendBackgroundPrompt submits a prompt the agent speaks on its own and reports whether it was sent. It holds the
+// submission mutex across the check and the send, so a prompt decided while the agent listened cannot land after the
+// participant's own turn: the chat handler submits under the same mutex and leaves the agent THINKING behind it.
+func (a *AIAgent) sendBackgroundPrompt(prompt, source string, opening bool) (bool, error) {
+	a.submitMu.Lock()
+	defer a.submitMu.Unlock()
+
+	if !a.canSpeakBackgroundPrompt(source) {
+		return false, nil
+	}
+	// The conversation can start while the greeting waits, so the opening is re-checked here, right before its
+	// send, and not only in the cheap guard that got this far.
+	if opening && a.conversationInProgress() {
+		a.logger.WithField("source", source).Debug("ai agent: opening greeting abandoned, the conversation already started")
+		return false, nil
+	}
+	return true, a.SendProactiveContext(prompt, source)
+}
+
 // stopWaitClockTimers releases both timers when the session ends.
 func (a *AIAgent) stopWaitClockTimers() {
 	a.waitClock.mu.Lock()
@@ -687,7 +856,8 @@ func (a *AIAgent) fireOpeningGreeting() {
 			return
 		}
 	}
-	if a.guard != nil && a.guard.TurnCount() > 0 {
+	if a.conversationInProgress() {
+		a.logger.Debug("ai agent: opening greeting suppressed, the conversation already started")
 		return
 	}
 
@@ -698,17 +868,45 @@ func (a *AIAgent) fireOpeningGreeting() {
 
 	var prompt string
 	if a.resuming {
-		prompt = fmt.Sprintf("The session is connected with %s. Warmly welcome them back in 1 short sentence, briefly "+
-			"remind them where you left off on %q, and call manage_user_wait_clock (e.g. expected_user_wait_seconds=5) "+
-			"so the lesson continues smoothly.", learner, topicLabel(a.boundary.Topic))
+		prompt = fmt.Sprintf("The session is connected again with %s and continues the earlier work on %q. You may open with "+
+			"at most one brief \"Welcome back\" clause; it is optional. Never introduce yourself again and never offer "+
+			"initial product-demo or practice choices. In 1 short sentence, state where the work currently stands and "+
+			"continue the current task or the next unfinished step, then call manage_user_wait_clock "+
+			"(e.g. expected_user_wait_seconds=5) so the flow keeps moving.",
+			learner, topicLabel(a.boundary.Topic))
 	} else {
 		prompt = fmt.Sprintf("The session just started and %s is in the room. Speak first now: greet them warmly in "+
-			"1-2 short sentences, introduce yourself as %s and today's topic (%q), and call manage_user_wait_clock "+
+			"one short sentence, introduce yourself as %s and name today's topic (%q), and call manage_user_wait_clock "+
 			"(e.g. expected_user_wait_seconds=5) so you continue automatically into the first step even if they stay quiet.",
 			learner, a.agentName, topicLabel(a.boundary.Topic))
 	}
 
-	if err := a.SendProactiveContext(prompt, waitClockContextSource); err != nil {
-		a.logger.WithError(err).Debug("ai agent: failed to send the opening greeting")
+	// A fresh greeting opens the greeting-response window before the prompt is sent, so a tool call the
+	// provider answers immediately already sees it. A resumed session never opens it.
+	fresh := !a.resuming
+	if fresh {
+		a.waitClock.mu.Lock()
+		a.waitClock.greetingWindow = true
+		a.waitClock.mu.Unlock()
 	}
+	closeWindow := func() {
+		if !fresh {
+			return
+		}
+		a.waitClock.mu.Lock()
+		a.waitClock.greetingWindow = false
+		a.waitClock.mu.Unlock()
+	}
+
+	sent, err := a.sendBackgroundPrompt(prompt, waitClockContextSource, true)
+	if err != nil {
+		closeWindow()
+		a.logger.WithError(err).Debug("ai agent: failed to send the opening greeting")
+		return
+	}
+	if !sent {
+		closeWindow()
+		return
+	}
+	a.logger.WithField("resuming", a.resuming).Debug("ai agent: opening greeting accepted")
 }

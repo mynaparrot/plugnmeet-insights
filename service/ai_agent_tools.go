@@ -161,14 +161,23 @@ func (a *AIAgent) HandleParticipantChatMessage(userID, userName, text string) er
 		return errors.New("ai agent: no active session")
 	}
 
+	// The message is submitted under the submission mutex, and its turn starts before the mutex is released, so a
+	// background prompt either got there first or sees the agent busy and never answers over the participant.
+	a.submitMu.Lock()
 	if err := session.SendContextText("user", WrapUntrustedParticipantChatMessage(userID, userName, text), true); err != nil {
+		// The message never reached the model, so the turn stays with nobody: no state change, no transcript
+		// entry, and the participant may try again once the interval passed.
+		a.submitMu.Unlock()
 		return err
 	}
 	a.markThinking()
+	a.submitMu.Unlock()
 	// A typed message is a participant turn too: keep it in the transcript and
 	// count it, otherwise chat-only sessions would report zero turns.
 	a.recordTranscriptTurn(transcriptRoleParticipant, text)
-	a.resetWaitClockIdle()
+	// Chat paces the lesson like speech: it resets the idle count, marks the participant's turn on the active
+	// item, and postpones an armed clock. The turn already started, so no passive note is injected.
+	a.onWaitClockUserSpeech()
 	return nil
 }
 
@@ -189,6 +198,8 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 		"args":    truncateRunes(ev.ArgsJSON, aiAgentLogPayloadRunes),
 	}).Debug("ai agent: tool call received")
 	a.recordToolUse(ev.ToolName)
+	// A tool call is already a turn of this session, so a greeting that is still waiting must not speak first.
+	a.noteConversationStarted()
 	// What the call changes about the lesson decides the next silence window.
 	a.onToolCallWaitClock(ev.ToolName, ev.ArgsJSON)
 

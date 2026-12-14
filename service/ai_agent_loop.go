@@ -88,9 +88,15 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		a.markSpeaking()
 
 	case insights.RealtimeEventThinking:
+		// The provider closed the participant's speech segment (VAD or transcription), so the turn is the agent's
+		// again and it may speak on its own once it listens.
+		a.participantAudioActive.Store(false)
 		a.markThinking()
 
 	case insights.RealtimeEventInterrupted:
+		// The provider reports the participant's speech start as a barge-in, well before STT finalizes: the lesson is
+		// paced from here and no background prompt may speak over them.
+		a.noteParticipantSpeechStarted()
 		// Barge-in: every queued millisecond is a UX bug.
 		if a.publisher != nil {
 			a.publisher.Flush()
@@ -115,6 +121,9 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		}
 
 	case insights.RealtimeEventTurnComplete:
+		// Defensive: a provider that completes the turn without closing the speech segment with THINKING must not keep
+		// background prompts switched off.
+		a.participantAudioActive.Store(false)
 		// The utterance is over, so the client is told where the segment ends.
 		if a.publisher != nil {
 			a.publisher.EndSegment()
