@@ -13,7 +13,7 @@ require (
 	github.com/livekit/protocol v1.54.1
 	github.com/livekit/server-sdk-go/v2 v2.20.1
 	github.com/modelcontextprotocol/go-sdk v1.9.1
-	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261210082102-be46c5c7bba4
+	github.com/mynaparrot/plugnmeet-protocol v1.6.4-0.20261213183008-2fb22ec79f0a
 	github.com/nats-io/nats.go v1.56.0
 	github.com/openai/openai-go/v3 v3.111.0
 	github.com/pion/webrtc/v4 v4.2.26
