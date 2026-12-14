@@ -39,13 +39,19 @@ const (
 	MaxExpectedUserWaitSeconds = 180
 )
 
+// ExpectedUserWaitRule is the wait-time rule. It is stated once in the system
+// instruction (service/boundary.go), so every expected_user_wait_seconds
+// property carries only expectedUserWaitPointer.
+const ExpectedUserWaitRule = "How many seconds to give the participant to read, think, reply, or complete this task in silence " +
+	"before you gently check in (3-6s for a greeting or quick reply, 10-18s for reading a diagram/note, " +
+	"15-25s for a quiz/poll, 25-60s for drawing/writing on the board/notepad)."
+
+const expectedUserWaitPointer = "Seconds before checking in; see the wait-time rule in your instructions."
+
 // expectedUserWaitProp is the optional per-tool wait time: the agent sets how
 // long it gives the participant before it checks in on its own.
 func expectedUserWaitProp() map[string]any {
-	return intProp("How many seconds to give the participant to read, think, reply, or complete this task in silence "+
-		"before you gently check in (3-6s for a greeting or quick reply, 10-18s for reading a diagram/note, "+
-		"15-25s for a quiz/poll, 25-60s for drawing/writing on the board/notepad).",
-		MinExpectedUserWaitSeconds, MaxExpectedUserWaitSeconds)
+	return intProp(expectedUserWaitPointer, MinExpectedUserWaitSeconds, MaxExpectedUserWaitSeconds)
 }
 
 // BuildRoomToolRegistry registers every tool the room's features allow.
@@ -226,8 +232,32 @@ func prepareManageBoard(deps ToolDependencies) func(ctx context.Context, call To
 	}
 }
 
+// The shared whiteboard prose below is stated ONCE, in the whiteboard section of
+// the system instruction (see WhiteboardPromptBlocks and service/boundary.go), so
+// a live session does not resend it on every tool declaration. Tool arguments
+// keep only a short pointer to it.
+const (
+	whiteboardLayoutPointer    = "Placement; see the whiteboard layout rules in your instructions."
+	whiteboardAnchorPointer    = "Anchor element; see the whiteboard anchor rules in your instructions."
+	whiteboardWriteXYPointer   = "Optional best-effort scene coordinate; see the whiteboard x/y rule in your instructions."
+	whiteboardShapeSizePointer = "Shape size; see the whiteboard shape size rules in your instructions."
+)
+
+// WhiteboardPromptBlocks lists the shared whiteboard prose the system
+// instruction has to carry exactly once.
+func WhiteboardPromptBlocks() []string {
+	return []string{
+		whiteboardLayoutPropDesc,
+		whiteboardAnchorPropDesc,
+		whiteboardWriteXYPropDesc,
+		whiteboardShapeSizePropDesc,
+		whiteboardGroupResultDesc,
+	}
+}
+
 // whiteboardLayoutPropDesc and whiteboardAnchorPropDesc describe the group-based
-// placement model every whiteboard drawing tool shares.
+// placement model every whiteboard drawing tool shares. They are reachable from
+// the tool arguments through the pointers above.
 const whiteboardLayoutPropDesc = "Placement: \"free_space\" (default) or \"page_center\" always starts a new section " +
 	"row below existing content — use it for a new or unrelated topic/step. \"right_of_element\" or " +
 	"\"left_of_element\" with anchor_element_id (the target group's anchorElementId, its groupId, or any element id " +
@@ -251,7 +281,7 @@ const whiteboardAnchorPropDesc = "Target element id for anchored layouts: the ta
 	"above_element it may be omitted (or passed as \"last\"/\"latest\") to anchor to the group drawn most recently " +
 	"on the page, which is what a follow-up beside your previous drawing needs."
 
-const whiteboardGroupResultDesc = " Each call creates one visual group and returns groupId, anchorElementId, " +
+const whiteboardGroupResultDesc = "Each call creates one visual group and returns groupId, anchorElementId, " +
 	"elementIds, bbox and pageBounds."
 
 // whiteboardMoveResultDesc describes a move result. A move creates no group: it
@@ -311,7 +341,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 			Description: "Write text headings/notes, vocabulary cards, sticky notes, or a bordered table " +
 				"(style=\"comparison_table\" with blocks=[{columns:[\"Col 1\",\"Col 2\"]}]; use \"\" for blank cells). " +
 				"Placed automatically; optional x/y are best-effort scene coordinates that may be relocated " +
-				"for collisions or bounds. Write math in Unicode (∫, π, √, ², ≠, ≤, ≥), never LaTeX." + whiteboardGroupResultDesc +
+				"for collisions or bounds. Write math in Unicode (∫, π, √, ², ≠, ≤, ≥), never LaTeX." +
 				" Heading and body prose blocks in one call stack vertically as one group. For sticky_note or " +
 				"vocabulary_card, cards_per_row sets how many cards share a row (1 = one below another, 2/3/4 = " +
 				"short related items, features or vocabulary); choose it from the content, never from the style, " +
@@ -320,10 +350,10 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"explanation cards beside a diagram) go in one call, with layout=\"right_of_element\" and " +
 				"anchor_element_id set to the diagram's anchorElementId or groupId.",
 			InputSchema: objectSchema(map[string]any{
-				"layout":            enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
-				"anchor_element_id": stringProp(whiteboardAnchorPropDesc, 120),
-				"x":                 map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
-				"y":                 map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
+				"layout":            enumProp(whiteboardLayoutPointer, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+				"anchor_element_id": stringProp(whiteboardAnchorPointer, 120),
+				"x":                 map[string]any{"type": "number", "description": whiteboardWriteXYPointer},
+				"y":                 map[string]any{"type": "number", "description": whiteboardWriteXYPointer},
 				"style":             enumProp("Visual style.", "heading", "body", "vocabulary_card", "sticky_note", "comparison_table"),
 				"blocks": arrayProp("Content blocks or table rows.", objectSchema(map[string]any{
 					"text":     stringProp("Block text (optional when columns is set).", 400),
@@ -373,8 +403,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"anchor_element_id and second_anchor_element_id: one shape per call, centred in the real empty gap " +
 				"between those two groups with equal clearance on both sides and inside their same A4 page section, " +
 				"and the call fails with the measured gap and the requested size instead of resizing the shape or " +
-				"placing it anywhere else when it does not fit." +
-				whiteboardGroupResultDesc,
+				"placing it anywhere else when it does not fit.",
 			InputSchema: objectSchema(map[string]any{
 				"shapes": arrayProp("The shapes to draw.", objectSchema(map[string]any{
 					"type":                     enumProp("Shape type.", "rectangle", "ellipse", "circle", "diamond", "triangle", "arrow", "line", "right_triangle", "scalene_triangle", "parallelogram", "trapezium", "regular_polygon", "angle"),
@@ -385,8 +414,8 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 					"vertex_labels":            arrayProp(whiteboardVertexLabelsPropDesc, stringProp("One vertex label; \"\" skips it.", 24), 3, 8),
 					"x":                        map[string]any{"type": "number"},
 					"y":                        map[string]any{"type": "number"},
-					"width":                    map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePropDesc},
-					"height":                   map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePropDesc},
+					"width":                    map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePointer},
+					"height":                   map[string]any{"type": "number", "minimum": -2000, "maximum": 2000, "description": whiteboardShapeSizePointer},
 					"stroke_color":             enumProp("Stroke colour (black for teaching; red for correction marks).", "black", "blue", "red", "green", "orange", "violet"),
 					"background_color":         enumProp("Fill colour.", "transparent", "white", "yellow", "green", "blue", "red"),
 					"fill_style":               enumProp("Fill style.", "hachure", "cross-hatch", "solid"),
@@ -396,8 +425,8 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 					"padding":                  map[string]any{"type": "number", "minimum": 4, "maximum": 64},
 					"start_element_id":         stringProp("For arrows and lines: bind the start to this element.", 120),
 					"end_element_id":           stringProp("For arrows and lines: bind the end to this element.", 120),
-					"layout":                   enumProp(whiteboardLayoutPropDesc+whiteboardBetweenLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center", "between_elements"),
-					"anchor_element_id":        stringProp(whiteboardAnchorPropDesc, 120),
+					"layout":                   enumProp(whiteboardLayoutPointer+whiteboardBetweenLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center", "between_elements"),
+					"anchor_element_id":        stringProp(whiteboardAnchorPointer, 120),
 					"second_anchor_element_id": stringProp("The second of the two groups a layout=\"between_elements\" shape sits between: the other group's anchorElementId, groupId, or any element id inside it. Required with between_elements; ignored by every other layout.", 120),
 				}, "type"), 1, 8),
 				"expected_user_wait_seconds": expectedUserWaitProp(),
@@ -417,8 +446,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"evaluated for you — and keep every point inside the declared domain. Axes alone are valid " +
 				"(no series or markers). Not for network/flow diagrams (whiteboard_draw_diagram), categorical " +
 				"bar/line/pie charts (whiteboard_draw_chart), or pictures; never assemble axes or curves out " +
-				"of whiteboard_draw_shapes lines, whiteboard_draw_freehand_svg or whiteboard_write_content." +
-				whiteboardGroupResultDesc,
+				"of whiteboard_draw_shapes lines, whiteboard_draw_freehand_svg or whiteboard_write_content.",
 			InputSchema: objectSchema(map[string]any{
 				"x_min":        map[string]any{"type": "number", "description": "Left end of the x domain (must be less than x_max)."},
 				"x_max":        map[string]any{"type": "number", "description": "Right end of the x domain."},
@@ -443,10 +471,10 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				}, "x", "y"), 1, 12),
 				"width":                      map[string]any{"type": "number", "minimum": 200, "maximum": 1600, "description": "Plane width in pixels; the client scales it down to the printable page."},
 				"height":                     map[string]any{"type": "number", "minimum": 160, "maximum": 1600, "description": "Plane height in pixels; the client scales it down to the printable page."},
-				"x":                          map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
-				"y":                          map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
-				"layout":                     enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
-				"anchor_element_id":          stringProp(whiteboardAnchorPropDesc, 120),
+				"x":                          map[string]any{"type": "number", "description": whiteboardWriteXYPointer},
+				"y":                          map[string]any{"type": "number", "description": whiteboardWriteXYPointer},
+				"layout":                     enumProp(whiteboardLayoutPointer, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+				"anchor_element_id":          stringProp(whiteboardAnchorPointer, 120),
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "x_min", "x_max", "y_min", "y_max"),
 		},
@@ -468,8 +496,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"a legend with its value and share, so never label the slices yourself. x_axis_label, " +
 				"y_axis_label and show_grid belong to bar and line charts only. Use whiteboard_draw_graph for a " +
 				"mathematical coordinate plane or a function, whiteboard_draw_diagram for Mermaid diagrams such " +
-				"as flowcharts, mind maps and timelines, and whiteboard_draw_shapes for geometry." +
-				whiteboardGroupResultDesc,
+				"as flowcharts, mind maps and timelines, and whiteboard_draw_shapes for geometry.",
 			InputSchema: objectSchema(map[string]any{
 				"chart_type": enumProp(`Chart type: "bar" for vertical bars on a zero baseline, "line" for a categorical line, "pie" for parts of one whole.`, "bar", "line", "pie"),
 				"data": arrayProp("Categories in display order (2-12).", objectSchema(map[string]any{
@@ -485,10 +512,10 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"color":                      enumProp("Colour of the bars or the line; a pie uses its own fixed category colours, so this is ignored.", "black", "blue", "red", "green", "orange", "violet"),
 				"width":                      map[string]any{"type": "number", "minimum": 200, "maximum": 1600, "description": "Chart width in pixels; the client scales it down to the printable page."},
 				"height":                     map[string]any{"type": "number", "minimum": 160, "maximum": 1600, "description": "Chart height in pixels; the client scales it down to the printable page."},
-				"x":                          map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
-				"y":                          map[string]any{"type": "number", "description": whiteboardWriteXYPropDesc},
-				"layout":                     enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
-				"anchor_element_id":          stringProp(whiteboardAnchorPropDesc, 120),
+				"x":                          map[string]any{"type": "number", "description": whiteboardWriteXYPointer},
+				"y":                          map[string]any{"type": "number", "description": whiteboardWriteXYPointer},
+				"layout":                     enumProp(whiteboardLayoutPointer, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+				"anchor_element_id":          stringProp(whiteboardAnchorPointer, 120),
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "chart_type", "data"),
 		},
@@ -503,7 +530,7 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 			Description: "Draw an illustration or icon from complete SVG markup (never use for basic geometric " +
 				"shapes or text — use whiteboard_draw_shapes or whiteboard_write_content). Defaults to " +
 				"render_as=\"image\"; pass layout=\"inside_element\" (or beside/above/below) with anchor_element_id to " +
-				"place relative to an existing element. Omit x/y for automatic placement." + whiteboardGroupResultDesc,
+				"place relative to an existing element. Omit x/y for automatic placement.",
 			InputSchema: objectSchema(map[string]any{
 				"svg":                        stringProp("Complete SVG markup (path, line, polyline, polygon, circle, ellipse, rect, text, g).", 6000),
 				"render_as":                  enumProp("'image' (default): the full SVG as one clean vector image; 'strokes': animated hand-drawn strokes.", "image", "strokes"),
@@ -511,8 +538,8 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"y":                          map[string]any{"type": "number"},
 				"width":                      map[string]any{"type": "number", "minimum": 40, "maximum": 1200},
 				"height":                     map[string]any{"type": "number", "minimum": 40, "maximum": 1200},
-				"layout":                     enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
-				"anchor_element_id":          stringProp(whiteboardAnchorPropDesc, 120),
+				"layout":                     enumProp(whiteboardLayoutPointer, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+				"anchor_element_id":          stringProp(whiteboardAnchorPointer, 120),
 				"animate":                    boolProp("Only for render_as=strokes: animate the strokes while drawing."),
 				"stroke_color":               enumProp("Stroke colour (black for teaching; red for corrections).", "black", "blue", "red", "green", "orange", "violet"),
 				"stroke_width":               intProp("Stroke width.", 1, 4),
@@ -531,14 +558,14 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"classDiagram, stateDiagram-v2, erDiagram, gantt, quadrantChart, timeline, mindmap). " +
 				"Flowcharts/sequence/class become native shapes; gantt, quadrantChart, timeline and others are " +
 				"inserted as an image. Pass raw Mermaid only (no fences, Unicode math instead of LaTeX) and omit " +
-				"x/y for automatic placement." + whiteboardGroupResultDesc,
+				"x/y for automatic placement.",
 			InputSchema: objectSchema(map[string]any{
 				"mermaid":                    stringProp("Raw Mermaid markup (no fences).", 4000),
 				"x":                          map[string]any{"type": "number"},
 				"y":                          map[string]any{"type": "number"},
 				"scale":                      map[string]any{"type": "number", "minimum": 0.3, "maximum": 2.0},
-				"layout":                     enumProp(whiteboardLayoutPropDesc, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
-				"anchor_element_id":          stringProp(whiteboardAnchorPropDesc, 120),
+				"layout":                     enumProp(whiteboardLayoutPointer, "free_space", "inside_element", "below_element", "above_element", "right_of_element", "left_of_element", "page_center"),
+				"anchor_element_id":          stringProp(whiteboardAnchorPointer, 120),
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "mermaid"),
 		},

@@ -18,6 +18,9 @@ func (a *AIAgent) pushAudio(userID string, sample mediasdk.PCM16Sample) {
 	if !a.canAcceptParticipantAudio() {
 		return
 	}
+	if isSpeechFrame(sample) {
+		a.lastParticipantSpeechAt.Store(time.Now().UnixMilli())
+	}
 	a.speech.add(userID, sample)
 	select {
 	case a.inAudio <- sample:
@@ -68,12 +71,13 @@ func (a *AIAgent) readEventLoop(loop *aiAgentLoop) {
 			if !ok {
 				return
 			}
-			a.handleEvent(loop.session, ev)
+			a.handleEvent(loop, ev)
 		}
 	}
 }
 
-func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.RealtimeEvent) {
+func (a *AIAgent) handleEvent(loop *aiAgentLoop, ev insights.RealtimeEvent) {
+	session := loop.session
 	switch ev.Type {
 	case insights.RealtimeEventAudioDelta:
 		if a.paused.Load() || len(ev.AudioPCM24k) == 0 {
@@ -97,6 +101,7 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		// The provider reports the participant's speech start as a barge-in, well before STT finalizes: the lesson is
 		// paced from here and no background prompt may speak over them.
 		a.noteParticipantSpeechStarted()
+		a.noteGenerationTrigger("participant_speech")
 		// Barge-in: every queued millisecond is a UX bug.
 		if a.publisher != nil {
 			a.publisher.Flush()
@@ -108,6 +113,7 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		}
 
 	case insights.RealtimeEventTranscriptUser:
+		a.noteGenerationTriggerIfEmpty("participant_speech")
 		a.recordUserTranscript(ev)
 
 	case insights.RealtimeEventTranscriptAgent:
@@ -142,7 +148,7 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 			return
 		}
 		if inject, anchor := a.guard.OnTurnComplete(); inject {
-			if err := a.sendContextText(anchor); err != nil {
+			if err := a.sendContextText("topic_anchor", anchor); err != nil {
 				a.logger.WithError(err).Debug("ai agent: failed to inject the topic anchor")
 			}
 		}
@@ -155,8 +161,7 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		a.handleToolCall(session, ev)
 
 	case insights.RealtimeEventGoAway:
-		a.logger.Info("ai agent: provider will close the session, redialling")
-		a.handleGoAway()
+		a.handleProviderDisconnect(loop, "goaway")
 
 	case insights.RealtimeEventUsage:
 		a.recordUsage(ev)
@@ -165,8 +170,7 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		if ev.Err != nil {
 			a.logger.WithError(ev.Err).Error("ai agent: session error")
 		}
-		// Never stop from a loop goroutine: Stop waits for the loops to finish.
-		go a.Stop("error")
+		a.handleProviderDisconnect(loop, "error")
 	}
 }
 
@@ -182,9 +186,20 @@ const (
 	aiAgentHealthySessionUptime = 30 * time.Second
 )
 
-// handleGoAway redials the provider session, backing off while the provider keeps
-// closing fresh sessions and giving up once the budget is spent.
-func (a *AIAgent) handleGoAway() {
+// handleProviderDisconnect redials the provider session after the provider closed
+// it (goaway) or failed it (error), backing off while the provider keeps dropping
+// fresh sessions and giving up once the budget is spent. Only the first disconnect
+// of one loop redials: a broken session can report several errors and a go away.
+func (a *AIAgent) handleProviderDisconnect(loop *aiAgentLoop, reason string) {
+	// Nothing to reconnect when the session is already shutting down.
+	if a.stopping.Load() || a.ctx.Err() != nil {
+		return
+	}
+	if loop == nil || !loop.redialling.CompareAndSwap(false, true) {
+		return
+	}
+	a.logger.WithField("reason", reason).Info("ai agent: provider disconnected, redialling")
+
 	a.redialMu.Lock()
 	if !a.sessionOpenedAt.IsZero() && time.Since(a.sessionOpenedAt) > aiAgentHealthySessionUptime {
 		a.consecutiveRedials = 0
@@ -214,7 +229,7 @@ func (a *AIAgent) handleGoAway() {
 			case <-timer.C:
 			}
 		}
-		a.redial()
+		a.redial(reason)
 	}()
 }
 
@@ -226,9 +241,9 @@ func (a *AIAgent) markProviderHealthy() {
 	a.redialMu.Unlock()
 }
 
-// redial replaces a session the provider is about to close, keeping the LiveKit
+// redial replaces a session the provider closed or failed, keeping the LiveKit
 // participant and the room state untouched.
-func (a *AIAgent) redial() {
+func (a *AIAgent) redial(reason string) {
 	if a.newSession == nil {
 		return
 	}
@@ -242,10 +257,10 @@ func (a *AIAgent) redial() {
 		return
 	}
 
-	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_RECONNECTING, "goaway")
+	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_RECONNECTING, reason)
 	session, err := a.newSession(a.ctx)
 	if err != nil {
-		a.logger.WithError(err).Error("ai agent: redial failed")
+		a.logger.WithError(err).WithField("reason", reason).Error("ai agent: redial failed")
 		// Never stop from a loop goroutine: Stop waits for the loops to finish.
 		go a.Stop("error")
 		return
@@ -287,10 +302,15 @@ func (a *AIAgent) redial() {
 		a.readEventLoop(loop)
 	}()
 
+	// The dialled session resends the same envelope, so the cost log repeats it.
+	a.logStaticEnvelope()
+
 	// The participant keeps talking after the provider reconnected, so the new
 	// socket opens with the conversation so far. The system instruction is left
 	// untouched, so its cached prefix and the tools still hit the cache.
 	if handoff := a.buildReconnectHandoff(); handoff != "" {
+		a.noteGenerationTrigger("reconnect")
+		a.logContextInjected("reconnect_handoff", len(handoff), false, 0)
 		if err := session.SendContextText("user", handoff, false); err != nil {
 			a.logger.WithError(err).Debug("ai agent: failed to inject the reconnect handoff")
 		} else if guide := a.knowledgeSourceGuide(a.ctx); guide != "" {
@@ -302,7 +322,7 @@ func (a *AIAgent) redial() {
 	}
 
 	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
-	a.logger.Info("ai agent: redialled the provider session")
+	a.logger.WithField("reason", reason).Info("ai agent: redialled the provider session")
 }
 
 // trackLoop installs loop as the current event loop and retires the previous one.
@@ -322,7 +342,7 @@ func (a *AIAgent) currentSession() insights.RealtimeSession {
 	return a.session
 }
 
-func (a *AIAgent) sendContextText(text string) error {
+func (a *AIAgent) sendContextText(source, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
@@ -330,6 +350,7 @@ func (a *AIAgent) sendContextText(text string) error {
 	if session == nil {
 		return errors.New("ai agent: no active session")
 	}
+	a.logContextInjected(source, len(text), false, 0)
 	return session.SendContextText("user", text, false)
 }
 

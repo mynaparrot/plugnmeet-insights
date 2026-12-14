@@ -754,7 +754,9 @@ func TestRealtimeAgentSessionSendToolResult(t *testing.T) {
 	conn := &fakeRealtimeAgentConn{}
 	s := newTestRealtimeAgentSession(conn)
 
-	if err := s.SendToolResult("call-1", "get_poll_results", `{"votes":3}`, false); err != nil {
+	// Each result answers the call of the response the provider just finished.
+	realtimeToolTurn(t, s, true, "get_poll_results")
+	if err := s.SendToolResult("call_1", "get_poll_results", `{"votes":3}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
 
@@ -763,14 +765,15 @@ func TestRealtimeAgentSessionSendToolResult(t *testing.T) {
 		t.Fatalf("tool result must be followed by a response.create: %+v", events)
 	}
 	output := events[0].OfConversationItemCreate.Item.OfFunctionCallOutput
-	if output == nil || output.CallID != "call-1" || output.Output != `{"votes":3}` {
+	if output == nil || output.CallID != "call_1" || output.Output != `{"votes":3}` {
 		t.Fatalf("unexpected function call output: %+v", output)
 	}
 	if events[1].OfResponseCreate == nil {
 		t.Fatalf("response.create not sent: %+v", events[1])
 	}
 
-	if err := s.SendToolResult("call-2", "get_poll_results", "delegate rejected", true); err != nil {
+	realtimeToolTurn(t, s, true, "get_poll_results")
+	if err := s.SendToolResult("call_1", "get_poll_results", "delegate rejected", true); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
 	events = conn.sentEvents()
@@ -779,7 +782,8 @@ func TestRealtimeAgentSessionSendToolResult(t *testing.T) {
 		t.Fatalf("failed tool results must be wrapped: %+v", failed)
 	}
 
-	if err := s.SendToolResult("call-3", "get_poll_results", "", false); err != nil {
+	realtimeToolTurn(t, s, true, "get_poll_results")
+	if err := s.SendToolResult("call_1", "get_poll_results", "", false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
 	if events := conn.sentEvents(); events[4].OfConversationItemCreate.Item.OfFunctionCallOutput.Output != "{}" {
@@ -1119,10 +1123,34 @@ func TestFormatRealtimeToolOutputJSON(t *testing.T) {
 	}
 	failed := formatRealtimeToolOutputJSON("notepad_write", "delegate offline", true)
 	if strings.Contains(failed, insights.WriteToolHint) || !strings.Contains(failed, "delegate offline") {
-		t.Fatalf("failures must stay untouched: %s", failed)
+		t.Fatalf("a failure must wrap its message instead of the write hint: %s", failed)
 	}
 	if raw := formatRealtimeToolOutputJSON("notepad_write", `[1,2]`, false); raw != `[1,2]` {
 		t.Fatalf("a non-object result must stay untouched: %s", raw)
+	}
+}
+
+// A failed tool must reach the model with its recovery hint, the way the Gemini
+// provider sends it, so it says so briefly instead of reopening the session.
+func TestFormatToolOutputJSONCarriesTheErrorHint(t *testing.T) {
+	for _, output := range []string{
+		formatToolOutputJSON("delegate offline", true),
+		formatRealtimeToolOutputJSON("notepad_write", "delegate offline", true),
+		formatToolOutputJSON("", true),
+	} {
+		var payload map[string]string
+		if err := json.Unmarshal([]byte(output), &payload); err != nil {
+			t.Fatalf("error output is not JSON: %s", output)
+		}
+		if payload["status"] != insights.ErrorToolHint {
+			t.Fatalf("status = %q, want the recovery hint: %s", payload["status"], output)
+		}
+		if payload["error"] == "" {
+			t.Fatalf("the failure message is missing: %s", output)
+		}
+	}
+	if got := formatToolOutputJSON("", true); !strings.Contains(got, "tool call failed") {
+		t.Fatalf("an empty failure must keep a readable message: %s", got)
 	}
 }
 
@@ -1287,11 +1315,12 @@ func TestRealtimeAgentSessionSendToolResultWaitsForActiveResponse(t *testing.T) 
 	conn := &fakeRealtimeAgentConn{}
 	s := newTestRealtimeAgentSession(conn)
 
+	realtimeToolTurn(t, s, false, "whiteboard_write_content")
 	s.handleServerMessage(realtime.RealtimeServerEventUnion{
 		Type:                   "response.created",
 		OfResponseCreatedEvent: realtime.ResponseCreatedEvent{Response: realtime.RealtimeResponse{}},
 	})
-	if err := s.SendToolResult("call-1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+	if err := s.SendToolResult("call_1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
 	if sent := conn.sentEvents(); len(sent) != 0 {
@@ -1310,7 +1339,7 @@ func TestRealtimeAgentSessionSendToolResultWaitsForActiveResponse(t *testing.T) 
 		t.Fatalf("expected the deferred output and its response.create: %+v", sent)
 	}
 	output := sent[0].OfConversationItemCreate.Item.OfFunctionCallOutput
-	if output == nil || output.CallID != "call-1" {
+	if output == nil || output.CallID != "call_1" {
 		t.Fatalf("unexpected deferred function call output: %+v", sent[0])
 	}
 	if sent[1].OfResponseCreate == nil {
@@ -1318,8 +1347,9 @@ func TestRealtimeAgentSessionSendToolResultWaitsForActiveResponse(t *testing.T) 
 	}
 }
 
-// A failed response abandons its tool turn, so a later tool result must not be
-// blocked by calls that can never be answered.
+// A failed response abandons its tool turn: its calls can never be answered, so a
+// late result is dropped instead of resuming a turn that is over, and the next
+// turn must not be blocked by them.
 func TestRealtimeAgentSessionFailedResponseResetsToolTurn(t *testing.T) {
 	conn := &fakeRealtimeAgentConn{}
 	s := newTestRealtimeAgentSession(conn)
@@ -1348,9 +1378,35 @@ func TestRealtimeAgentSessionFailedResponseResetsToolTurn(t *testing.T) {
 	if err := s.SendToolResult("call_1", "whiteboard_manage_board", `{"ok":true}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
+	if events := conn.sentEvents(); len(events) != 0 {
+		t.Fatalf("a stale result for a dropped tool turn must be skipped: %+v", events)
+	}
+
+	// The dropped turn must not block a call the session really waits on.
+	realtimeToolTurn(t, s, true, "whiteboard_manage_board")
+	if err := s.SendToolResult("call_1", "whiteboard_manage_board", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
 	events := conn.sentEvents()
-	if len(events) != 2 || events[1].OfResponseCreate == nil {
-		t.Fatalf("a dropped tool turn must not block the next result: %+v", events)
+	if len(events) != 1 || events[0].OfConversationItemCreate.Item.OfFunctionCallOutput == nil {
+		t.Fatalf("the next tool turn must answer its call: %+v", events)
+	}
+}
+
+// A result for a call the session never waited on must not reach the socket: the
+// server rejects an output for an unknown call, which would end the session.
+func TestRealtimeAgentSessionSkipsResultForUnknownCall(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	if err := s.SendToolResult("call_gone", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("a result for an unknown call must be skipped: %+v", sent)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("a skipped result must not close a turn: %+v", events)
 	}
 }
 

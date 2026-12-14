@@ -31,6 +31,22 @@ const (
 	aiAgentChatTurnInterval  = 1 * time.Second
 )
 
+// Snapshot reasons a-client sends right after a client tool already handed the model the same workspace data
+// as the tool result.
+const (
+	whiteboardToolRequestReason = "tool_request"
+	notepadReadToolReason       = "notepad_read"
+)
+
+// isToolResultSnapshotReason reports whether the snapshot only repeats a tool result.
+func isToolResultSnapshotReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case whiteboardToolRequestReason, notepadReadToolReason:
+		return true
+	}
+	return false
+}
+
 // allowAutoVision reports whether a whiteboard snapshot may be delivered. The automatic push of
 // the participant's own edits is throttled hardest, an image of any other reason is still floored,
 // and scene-graph text is never dropped.
@@ -61,14 +77,23 @@ func (a *AIAgent) SendContext(text, source string) error {
 	if frame == "" {
 		return nil
 	}
-	return a.sendContextText(frame)
+	return a.sendContextText(source, frame)
 }
 
 // SendProactiveContext injects a server-side event and asks the provider to respond immediately.
 func (a *AIAgent) SendProactiveContext(text, source string) error {
+	return a.sendProactiveContext(text, source, "")
+}
+
+// sendProactiveContext carries the cost-log trigger of the caller: an empty
+// trigger falls back to the proactive source.
+func (a *AIAgent) sendProactiveContext(text, source, trigger string) error {
 	frame := systemContextFrame(text, source)
 	if frame == "" {
 		return nil
+	}
+	if trigger == "" {
+		trigger = "proactive:" + sourceLabel(source)
 	}
 	// A burst of server notes must not force a model turn each: the rest still reaches the record,
 	// just without asking for a reply.
@@ -84,6 +109,8 @@ func (a *AIAgent) SendProactiveContext(text, source string) error {
 	if source != waitClockContextSource {
 		a.onWaitClockExternalActivity()
 	}
+	a.noteGenerationTrigger(trigger)
+	a.logContextInjected(source, len(frame), true, 0)
 	if err := session.SendContextText("user", frame, true); err != nil {
 		return err
 	}
@@ -130,16 +157,36 @@ func (a *AIAgent) HandleWhiteboardScene(msg *plugnmeet.AIAgentWhiteboardSceneMsg
 	if session == nil {
 		return errors.New("ai agent: no active session")
 	}
-	caption := WrapUntrustedCanvasContext(msg.GetReason(), msg.GetSceneGraphJson(), nil)
+	// The client pushes the same snapshot back after one of its own tools already returned it as the tool
+	// result, so the passive copy would only spend the context on it twice.
+	toolRequest := isToolResultSnapshotReason(msg.GetReason())
 	if !hasImage {
+		if toolRequest {
+			a.logContextSkipped("whiteboard_scene", "tool_result")
+			return nil
+		}
+		caption := WrapUntrustedCanvasContext(msg.GetReason(), msg.GetSceneGraphJson(), nil)
+		a.logContextInjected("whiteboard_scene", len(caption), false, 0)
 		return session.SendContextText("user", caption, false)
+	}
+	var caption string
+	if toolRequest {
+		// Only the pixels are new here, so the caption just frames them.
+		caption = WrapUntrustedCanvasImage(msg.GetReason())
+	} else {
+		caption = WrapUntrustedCanvasContext(msg.GetReason(), msg.GetSceneGraphJson(), nil)
 	}
 	if !hasSceneGraph {
 		// An image is never delivered alone: without element metadata the agent
 		// would have to guess ids and coordinates from pixels.
 		caption += "\n\nNote: this snapshot arrived without element metadata, so element ids, text, and exact coordinates are unknown. Do not guess coordinates; call whiteboard_capture_snapshot with include_image=false first."
 	}
-	return session.SendImage("image/webp", msg.GetWebpImage(), caption)
+	if err := session.SendImage("image/webp", msg.GetWebpImage(), caption); err != nil {
+		a.logger.WithError(err).WithField("source", sourceLabel("whiteboard_scene")).Warn("ai agent: failed to send the whiteboard snapshot")
+		return err
+	}
+	a.logContextInjected("whiteboard_scene", len(caption), false, len(msg.GetWebpImage()))
+	return nil
 }
 
 // HandleParticipantChatMessage forwards one message a participant typed in the
@@ -164,7 +211,10 @@ func (a *AIAgent) HandleParticipantChatMessage(userID, userName, text string) er
 	// The message is submitted under the submission mutex, and its turn starts before the mutex is released, so a
 	// background prompt either got there first or sees the agent busy and never answers over the participant.
 	a.submitMu.Lock()
-	if err := session.SendContextText("user", WrapUntrustedParticipantChatMessage(userID, userName, text), true); err != nil {
+	frame := WrapUntrustedParticipantChatMessage(userID, userName, text)
+	a.noteGenerationTrigger("participant_chat")
+	a.logContextInjected("participant_chat", len(frame), true, 0)
+	if err := session.SendContextText("user", frame, true); err != nil {
 		// The message never reached the model, so the turn stays with nobody: no state change, no transcript
 		// entry, and the participant may try again once the interval passed.
 		a.submitMu.Unlock()
@@ -199,14 +249,14 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 	}).Debug("ai agent: tool call received")
 	a.recordToolUse(ev.ToolName)
 	// A tool call is already a turn of this session, so a greeting that is still waiting must not speak first.
-	a.noteConversationStarted()
+	a.noteConversationStarted(ev.ToolName)
 	// What the call changes about the lesson decides the next silence window.
 	a.onToolCallWaitClock(ev.ToolName, ev.ArgsJSON)
 
 	// The sentinel is inert and instant: run it inline so the refusal that
 	// follows already carries the redirect hint.
 	if ev.ToolName == toolNameReportOffTopic {
-		res := a.executor.Execute(a.ctx, call)
+		res := a.runToolCall(call)
 		a.recordToolTranscript(ev.ToolName)
 		a.sendToolResult(session, ev.CallID, ev.ToolName, res)
 		return
@@ -220,7 +270,7 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 
 	// Never block the event loop: audio and barge-in keep flowing while a tool runs.
 	go func() {
-		res := a.executor.Execute(a.ctx, call)
+		res := a.runToolCall(call)
 		// What the tool did to the lesson is part of the record, not only speech.
 		a.recordToolTranscript(ev.ToolName)
 		fields := logrus.Fields{
@@ -253,14 +303,70 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 	}()
 }
 
+// runToolCall executes one tool call and turns a panic into an ordinary failure
+// result, so the model recovers out loud instead of the session dying with it.
+func (a *AIAgent) runToolCall(call mcp.ToolCall) (res mcp.ToolResult) {
+	defer func() {
+		r := recover()
+		if r == nil {
+			return
+		}
+		a.logger.WithFields(logrus.Fields{
+			"callId": call.CallID,
+			"tool":   call.ToolName,
+			"panic":  fmt.Sprint(r),
+		}).Error("ai agent: tool call panicked")
+		out, err := json.Marshal(map[string]any{
+			"ok":    false,
+			"error": fmt.Sprintf("tool %s failed unexpectedly", call.ToolName),
+		})
+		if err != nil {
+			out = []byte(`{"ok":false,"error":"the tool failed unexpectedly"}`)
+		}
+		res = mcp.ToolResult{
+			CallID:     call.CallID,
+			ToolName:   call.ToolName,
+			OutputJSON: string(out),
+			IsError:    true,
+		}
+	}()
+	return a.executor.Execute(a.ctx, call)
+}
+
 func (a *AIAgent) sendToolResult(session insights.RealtimeSession, callID, toolName string, res mcp.ToolResult) {
 	if session == nil {
 		a.logger.WithFields(logrus.Fields{"callId": callID, "tool": toolName}).Warn("ai agent: cannot send tool result, no active session")
 		return
 	}
-	if err := session.SendToolResult(callID, toolName, res.OutputJSON, res.IsError); err != nil {
+	trigger := toolResultTrigger(toolName, res.IsError)
+	// A result only names the generation it actually opens: a silent result must
+	// not overwrite the event that really opened the pending one.
+	a.noteGenerationTriggerIfEmpty(trigger)
+	a.logger.WithFields(logrus.Fields{
+		"tool":         toolName,
+		"is_error":     res.IsError,
+		"output_chars": len(res.OutputJSON),
+	}).Info("ai agent: tool result")
+	err := session.SendToolResult(callID, toolName, res.OutputJSON, res.IsError)
+	if err != nil {
 		a.logger.WithError(err).WithFields(logrus.Fields{"callId": callID, "tool": toolName}).Warn("ai agent: failed to send the tool result")
 	}
+	resumed := err == nil
+	if r, ok := session.(insights.ToolResultResumption); ok {
+		resumed = r.TakeToolResultResumed(callID) && resumed
+	}
+	if resumed {
+		a.noteGenerationTrigger(trigger)
+	}
+}
+
+// toolResultTrigger names the generation a tool result opens.
+func toolResultTrigger(toolName string, isError bool) string {
+	trigger := "tool_result:" + toolName
+	if isError {
+		trigger += ":error"
+	}
+	return trigger
 }
 
 // reportOffTopicTool declares the silent sentinel tool. The event loop already

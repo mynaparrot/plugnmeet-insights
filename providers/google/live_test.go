@@ -146,15 +146,15 @@ func TestCreateRealtimeSessionSendsContextWindowCompression(t *testing.T) {
 		if !ok {
 			t.Fatalf("setup compression = %v, want an object", setupMessage["contextWindowCompression"])
 		}
-		if got := compression["triggerTokens"]; got != "28000" {
-			t.Errorf("setup trigger tokens = %v, want %q", got, "28000")
+		if got := compression["triggerTokens"]; got != "44000" {
+			t.Errorf("setup trigger tokens = %v, want %q", got, "44000")
 		}
 		sliding, ok := compression["slidingWindow"].(map[string]any)
 		if !ok {
 			t.Fatalf("setup sliding window = %v, want an object", compression["slidingWindow"])
 		}
-		if got := sliding["targetTokens"]; got != "20000" {
-			t.Errorf("setup target tokens = %v, want %q", got, "20000")
+		if got := sliding["targetTokens"]; got != "30000" {
+			t.Errorf("setup target tokens = %v, want %q", got, "30000")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no Live setup message was sent")
@@ -272,7 +272,7 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if cfg.InputAudioTranscription == nil || cfg.OutputAudioTranscription == nil {
 		t.Fatal("transcriptions must be enabled")
 	}
-	assertLiveCompression(t, cfg, 28000, 20000)
+	assertLiveCompression(t, cfg, 44000, 30000)
 	if cfg.RealtimeInputConfig == nil || cfg.RealtimeInputConfig.AutomaticActivityDetection == nil {
 		t.Fatalf("automatic activity detection not configured: %+v", cfg.RealtimeInputConfig)
 	}
@@ -333,7 +333,7 @@ func TestBuildLiveConnectConfigMinimal(t *testing.T) {
 	if len(cfg.Tools) != 0 {
 		t.Fatal("empty options must not declare tools")
 	}
-	assertLiveCompression(t, cfg, 28000, 20000)
+	assertLiveCompression(t, cfg, 44000, 30000)
 
 	// A spoken language without a voice still has no Live API counterpart.
 	spoken := buildLiveConnectConfig(&insights.RealtimeSessionOptions{SpokenLang: "es-MX"})
@@ -353,6 +353,77 @@ func assertLiveCompression(t *testing.T, cfg *genai.LiveConnectConfig, wantTrigg
 	}
 	if got := *compression.SlidingWindow.TargetTokens; got != wantTarget {
 		t.Errorf("target tokens = %d, want %d", got, wantTarget)
+	}
+}
+
+func TestBuildLiveConnectConfigContextCompressionTokens(t *testing.T) {
+	// The static envelope (system instruction + tool declarations, all features
+	// on) measures ~18.5k tokens, so a target below that leaves no room for the
+	// ~10k of conversation history the agent needs to keep its task.
+	if defaultLiveContextCompressionTargetTokens <= 28000 {
+		t.Fatalf("default target tokens = %d, want above 28000 so the ~18.5k envelope still leaves ~10k of history", defaultLiveContextCompressionTargetTokens)
+	}
+
+	tests := []struct {
+		name        string
+		opts        *insights.RealtimeSessionOptions
+		wantTrigger int64
+		wantTarget  int64
+	}{
+		{
+			name:        "nil options use the defaults",
+			opts:        nil,
+			wantTrigger: 44000,
+			wantTarget:  30000,
+		},
+		{
+			name:        "unset pair uses the defaults",
+			opts:        &insights.RealtimeSessionOptions{},
+			wantTrigger: 44000,
+			wantTarget:  30000,
+		},
+		{
+			name:        "configured pair is honoured",
+			opts:        &insights.RealtimeSessionOptions{ContextTriggerTokens: 90000, ContextTargetTokens: 60000},
+			wantTrigger: 90000,
+			wantTarget:  60000,
+		},
+		{
+			name:        "target only falls back to both defaults",
+			opts:        &insights.RealtimeSessionOptions{ContextTargetTokens: 60000},
+			wantTrigger: 44000,
+			wantTarget:  30000,
+		},
+		{
+			name:        "trigger only falls back to both defaults",
+			opts:        &insights.RealtimeSessionOptions{ContextTriggerTokens: 90000},
+			wantTrigger: 44000,
+			wantTarget:  30000,
+		},
+		{
+			name:        "negative values fall back",
+			opts:        &insights.RealtimeSessionOptions{ContextTriggerTokens: -1, ContextTargetTokens: -1},
+			wantTrigger: 44000,
+			wantTarget:  30000,
+		},
+		{
+			name:        "trigger equal to target falls back",
+			opts:        &insights.RealtimeSessionOptions{ContextTriggerTokens: 50000, ContextTargetTokens: 50000},
+			wantTrigger: 44000,
+			wantTarget:  30000,
+		},
+		{
+			name:        "trigger below target falls back",
+			opts:        &insights.RealtimeSessionOptions{ContextTriggerTokens: 20000, ContextTargetTokens: 50000},
+			wantTrigger: 44000,
+			wantTarget:  30000,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assertLiveCompression(t, buildLiveConnectConfig(tt.opts), tt.wantTrigger, tt.wantTarget)
+		})
 	}
 }
 
@@ -550,6 +621,9 @@ func TestTranslateUsageMetadata(t *testing.T) {
 	if ev.InputTokens != 108 || ev.OutputTokens != 25 || ev.CachedInputTokens != 40 {
 		t.Errorf("totals = (%d, %d, %d), want (108, 25, 40)", ev.InputTokens, ev.OutputTokens, ev.CachedInputTokens)
 	}
+	if ev.ToolUsePromptTokens != 8 {
+		t.Errorf("tool use prompt tokens = %d, want 8", ev.ToolUsePromptTokens)
+	}
 	if ev.TextInputTokens != 68 || ev.AudioInputTokens != 25 || ev.ImageInputTokens != 15 {
 		t.Errorf("input split = (%d, %d, %d), want (68, 25, 15)",
 			ev.TextInputTokens, ev.AudioInputTokens, ev.ImageInputTokens)
@@ -570,6 +644,43 @@ func TestTranslateUsageMetadata(t *testing.T) {
 	}
 	if text.AudioInputTokens != 0 || text.ImageInputTokens != 0 || text.ThinkingOutputTokens != 0 {
 		t.Errorf("a text turn must not report audio, image or thinking tokens: %+v", text)
+	}
+}
+
+// Gemini attaches the same usageMetadata to more than one message of one
+// generation, so the same counts must be billed once per turn.
+func TestTranslateServerMessageDropsRepeatedUsageInOneTurn(t *testing.T) {
+	countUsage := func(events []insights.RealtimeEvent) int {
+		n := 0
+		for _, ev := range events {
+			if ev.Type == insights.RealtimeEventUsage {
+				n++
+			}
+		}
+		return n
+	}
+
+	var tr liveTranscripts
+	usage := func() *genai.UsageMetadata {
+		return &genai.UsageMetadata{PromptTokenCount: 11, ResponseTokenCount: 7}
+	}
+
+	first := translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)
+	if got := countUsage(first); got != 1 {
+		t.Fatalf("first usage events = %d, want 1", got)
+	}
+	repeat := translateServerMessageWithState(&genai.LiveServerMessage{
+		ServerContent: &genai.LiveServerContent{TurnComplete: true},
+		UsageMetadata: usage(),
+	}, &tr)
+	if got := countUsage(repeat); got != 0 {
+		t.Fatalf("a repeated usage report must be billed once, got %d events", got)
+	}
+
+	// The next turn bills its own report again, even with the same counts.
+	next := translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)
+	if got := countUsage(next); got != 1 {
+		t.Fatalf("next turn usage events = %d, want 1", got)
 	}
 }
 
@@ -635,17 +746,36 @@ func TestLiveSessionSend(t *testing.T) {
 		t.Fatalf("unexpected audio mime type: %s", got)
 	}
 
+	// The image rides a clientContent turn beside its caption: a realtime video
+	// frame would be dropped while a tool call is in flight.
 	if err := s.SendImage("image/webp", []byte("img"), "look here"); err != nil {
 		t.Fatalf("SendImage: %v", err)
 	}
-	if len(conn.realtime) != 2 || conn.realtime[1].Video == nil || conn.realtime[1].Video.MIMEType != "image/webp" {
-		t.Fatalf("image not forwarded: %+v", conn.realtime)
+	if len(conn.realtime) != 1 {
+		t.Fatalf("an image must not go out as realtime input: %+v", conn.realtime)
 	}
-	if len(conn.contents) != 1 || conn.contents[0].Turns[0].Parts[0].Text != "look here" {
-		t.Fatalf("caption not forwarded: %+v", conn.contents)
+	if len(conn.contents) != 1 {
+		t.Fatalf("image turn not forwarded: %+v", conn.contents)
+	}
+	parts := conn.contents[0].Turns[0].Parts
+	if len(parts) != 2 || parts[0].Text != "look here" {
+		t.Fatalf("caption must precede the image: %+v", parts)
+	}
+	if parts[1].InlineData == nil || parts[1].InlineData.MIMEType != "image/webp" || string(parts[1].InlineData.Data) != "img" {
+		t.Fatalf("image not forwarded: %+v", parts[1])
+	}
+	if role := conn.contents[0].Turns[0].Role; role != genai.RoleUser {
+		t.Fatalf("unexpected image turn role: %s", role)
 	}
 	if conn.contents[0].TurnComplete == nil || *conn.contents[0].TurnComplete {
 		t.Fatal("caption must not trigger a response")
+	}
+
+	if err := s.SendImage("image/webp", []byte("img"), ""); err != nil {
+		t.Fatalf("SendImage: %v", err)
+	}
+	if parts = conn.contents[1].Turns[0].Parts; len(parts) != 1 || parts[0].InlineData == nil {
+		t.Fatalf("an image without a caption must carry only the inline data: %+v", parts)
 	}
 
 	if err := s.SendContextText("", "poll submitted", true); err != nil {
@@ -653,26 +783,29 @@ func TestLiveSessionSend(t *testing.T) {
 	}
 	// A triggered context rides the realtime input timeline: a clientContent turn
 	// would stay in the history and repeat on the next voice turn.
-	if len(conn.contents) != 1 {
+	if len(conn.contents) != 2 {
 		t.Fatalf("a triggered context must not become a clientContent turn: %+v", conn.contents)
 	}
-	if len(conn.realtime) != 3 || conn.realtime[2].Text != "poll submitted" {
+	if len(conn.realtime) != 2 || conn.realtime[1].Text != "poll submitted" {
 		t.Fatalf("triggered context not sent as realtime input: %+v", conn.realtime)
 	}
 
 	if err := s.SendContextText("", "the poll is closed", false); err != nil {
 		t.Fatalf("SendContextText: %v", err)
 	}
-	if len(conn.contents) != 2 || conn.contents[1].Turns[0].Parts[0].Text != "the poll is closed" {
+	if len(conn.contents) != 3 || conn.contents[2].Turns[0].Parts[0].Text != "the poll is closed" {
 		t.Fatalf("passive context not forwarded: %+v", conn.contents)
 	}
-	if role := conn.contents[1].Turns[0].Role; role != genai.RoleUser {
+	if role := conn.contents[2].Turns[0].Role; role != genai.RoleUser {
 		t.Fatalf("empty role must default to user, got %s", role)
 	}
-	if conn.contents[1].TurnComplete == nil || *conn.contents[1].TurnComplete {
+	if conn.contents[2].TurnComplete == nil || *conn.contents[2].TurnComplete {
 		t.Fatal("a passive context must not complete the turn")
 	}
 
+	s.translateMessage(&genai.LiveServerMessage{ToolCall: &genai.LiveServerToolCall{
+		FunctionCalls: []*genai.FunctionCall{{ID: "call-1", Name: "get_poll_results"}},
+	}})
 	if err := s.SendToolResult("call-1", "get_poll_results", `{"votes":3}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
@@ -698,7 +831,7 @@ func TestLiveSessionSend(t *testing.T) {
 	if err := s.SendContextText("user", "", true); err != nil {
 		t.Fatalf("empty context text must be a no-op: %v", err)
 	}
-	if len(conn.contents) != 2 {
+	if len(conn.contents) != 3 {
 		t.Fatalf("empty context text must not be forwarded: %+v", conn.contents)
 	}
 }
@@ -820,6 +953,46 @@ func TestLiveSessionDeferredContextSurvivesToolCalls(t *testing.T) {
 			t.Fatalf("the follow-up turn must flush the deferred context: %+v", conn.contents)
 		}
 	})
+}
+
+// A snapshot requested by a tool arrives while the call is in flight. As
+// clientContent it waits with its caption for the turn that follows the result,
+// instead of being dropped as a realtime video frame of the busy turn.
+func TestLiveSessionImageWaitsForToolCall(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent("whiteboard_capture_snapshot"))
+	if err := s.SendImage("image/webp", []byte("img"), "the board"); err != nil {
+		t.Fatalf("SendImage: %v", err)
+	}
+	if len(conn.contents) != 0 || len(conn.realtime) != 0 {
+		t.Fatalf("the snapshot must wait for the pending tool call: %+v %+v", conn.contents, conn.realtime)
+	}
+
+	if err := s.SendToolResult("call-whiteboard_capture_snapshot", "whiteboard_capture_snapshot", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	// The read tool resumes generation, so the turn that answers it holds the
+	// snapshot back until it ends.
+	if len(conn.contents) != 0 {
+		t.Fatalf("the follow-up turn must hold the snapshot back: %+v", conn.contents)
+	}
+
+	s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}})
+	if len(conn.contents) != 1 {
+		t.Fatalf("the finished turn must flush the snapshot: %+v", conn.contents)
+	}
+	parts := conn.contents[0].Turns[0].Parts
+	if len(parts) != 2 || parts[0].Text != "the board" {
+		t.Fatalf("the caption must accompany the image in the same content: %+v", parts)
+	}
+	if parts[1].InlineData == nil || parts[1].InlineData.MIMEType != "image/webp" || string(parts[1].InlineData.Data) != "img" {
+		t.Fatalf("the image must be an InlineData part: %+v", parts[1])
+	}
+	if conn.contents[0].TurnComplete == nil || *conn.contents[0].TurnComplete {
+		t.Fatal("the flushed snapshot must not complete the turn")
+	}
 }
 
 // A turn can complete before its tool call is answered. The WHEN_IDLE result then
@@ -967,6 +1140,51 @@ func TestToolResponseScheduling(t *testing.T) {
 	}
 }
 
+// An invisible tool changes nothing the model could explain, so its successful
+// result stays silent even in an unnarrated turn; a failure still needs a
+// spoken recovery.
+func TestToolResponseSchedulingInvisibleTools(t *testing.T) {
+	for _, name := range []string{"manage_user_wait_clock", "report_off_topic_attempt"} {
+		if got := toolResponseScheduling(name, false, false, true); got != genai.FunctionResponseSchedulingSilent {
+			t.Errorf("%s: unnarrated success scheduling = %s, want silent", name, got)
+		}
+		if got := toolResponseScheduling(name, true, false, true); got != genai.FunctionResponseSchedulingWhenIdle {
+			t.Errorf("%s: failed scheduling = %s, want when_idle", name, got)
+		}
+	}
+}
+
+func TestLiveSessionInvisibleToolResumption(t *testing.T) {
+	const tool = "manage_user_wait_clock"
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	callID := "call-" + tool
+	// Unnarrated turn, successful clock call: silent, and it claims no generation.
+	s.translateMessage(toolCallEvent(tool))
+	if err := s.SendToolResult(callID, tool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingSilent {
+		t.Fatalf("unnarrated clock success scheduling = %s, want silent", got)
+	}
+	if s.TakeToolResultResumed(callID) {
+		t.Error("a silent result must not report a resumed generation")
+	}
+
+	// The failure is spoken out, so it opens a generation.
+	s.translateMessage(toolCallEvent(tool))
+	if err := s.SendToolResult(callID, tool, `{"ok":false}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("failed clock scheduling = %s, want when_idle", got)
+	}
+	if !s.TakeToolResultResumed(callID) {
+		t.Error("a resuming result must report the generation it opened")
+	}
+}
+
 func TestLiveSessionProgressOnlyTurnResumes(t *testing.T) {
 	// Gemini praises the finished sentence, then only records progress: nothing
 	// visible explains that result, so it must resume generation with the next
@@ -1032,6 +1250,11 @@ func TestLiveSessionSendToolResultScheduling(t *testing.T) {
 		{"call-3", "create_quiz", true},
 	}
 	for _, r := range results {
+		// The call belongs to a turn that already explained the action.
+		s.trackNarration([]insights.RealtimeEvent{
+			{Type: insights.RealtimeEventTranscriptAgent, Text: "here it is"},
+			{Type: insights.RealtimeEventToolCall, CallID: r.callID, ToolName: r.toolName},
+		})
 		if err := s.SendToolResult(r.callID, r.toolName, `{"ok":true}`, r.isError); err != nil {
 			t.Fatalf("SendToolResult(%s): %v", r.toolName, err)
 		}
@@ -1357,6 +1580,30 @@ func TestLiveSessionCancelledToolCallDoesNotBlockScheduling(t *testing.T) {
 	}
 	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
 		t.Fatalf("a cancelled call must not keep the session pending: %s", got)
+	}
+}
+
+// A call the provider cancelled can no longer be answered, so a late result is
+// dropped instead of restarting a turn that is over.
+func TestLiveSessionSkipsToolResultForCancelledCall(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent("whiteboard_draw_diagram"))
+	s.translateMessage(&genai.LiveServerMessage{
+		ToolCallCancellation: &genai.LiveServerToolCallCancellation{IDs: []string{"call-whiteboard_draw_diagram"}},
+	})
+
+	if err := s.SendToolResult("call-whiteboard_draw_diagram", "whiteboard_draw_diagram", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if len(conn.tools) != 0 {
+		t.Fatalf("a cancelled call must not be answered: %+v", conn.tools)
+	}
+	select {
+	case ev := <-s.Events():
+		t.Fatalf("a skipped result must not claim a turn: %+v", ev)
+	default:
 	}
 }
 

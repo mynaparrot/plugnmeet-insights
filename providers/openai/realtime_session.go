@@ -225,7 +225,8 @@ func buildRealtimeTools(tools []*insights.MCPToolSpec) []realtime.RealtimeToolsC
 }
 
 // formatToolOutputJSON normalizes a tool result into the JSON string providers
-// expect on a function_call_output item.
+// expect on a function_call_output item. A failure carries its own recovery
+// hint, so the model recovers without reopening the conversation.
 func formatToolOutputJSON(resultJSON string, isError bool) string {
 	const fallback = `{"error":"tool call failed"}`
 
@@ -236,11 +237,14 @@ func formatToolOutputJSON(resultJSON string, isError bool) string {
 		return resultJSON
 	}
 
-	if strings.TrimSpace(resultJSON) == "" {
-		return fallback
+	errorText := resultJSON
+	if strings.TrimSpace(errorText) == "" {
+		errorText = "tool call failed"
 	}
-
-	payload, err := json.Marshal(map[string]string{"error": resultJSON})
+	payload, err := json.Marshal(map[string]string{
+		"error":  errorText,
+		"status": insights.ErrorToolHint,
+	})
 	if err != nil {
 		return fallback
 	}
@@ -248,7 +252,7 @@ func formatToolOutputJSON(resultJSON string, isError bool) string {
 }
 
 // formatRealtimeToolOutputJSON adds the write hint to a tool result, the way the Gemini provider does:
-// the model must know that the action already reached the participant's screen. Read results and failures stay untouched,
+// the model must know that the action already reached the participant's screen. Read results stay untouched as they are,
 // and so does a result that is not a JSON object or already carries a status.
 func formatRealtimeToolOutputJSON(toolName, resultJSON string, isError bool) string {
 	output := formatToolOutputJSON(resultJSON, isError)
@@ -490,6 +494,8 @@ type realtimeAgentSession struct {
 	queuedToolCalls []insights.RealtimeEvent
 	// pendingToolCalls holds the call ids that still miss a function_call_output.
 	pendingToolCalls map[string]struct{}
+	// resumedCalls reports per answered call whether its result resumed the conversation.
+	resumedCalls map[string]bool
 	// deferredEvents holds context that arrived during a tool turn; it goes out
 	// right before the response.create that resumes the conversation.
 	deferredEvents []realtime.RealtimeClientEventUnionParam
@@ -529,6 +535,7 @@ func newRealtimeAgentSession(conn realtimeAgentConn, logger *logrus.Entry) *real
 		events:           make(chan insights.RealtimeEvent, realtimeEventBuffer),
 		done:             make(chan struct{}),
 		pendingToolCalls: make(map[string]struct{}),
+		resumedCalls:     make(map[string]bool),
 	}
 }
 
@@ -611,14 +618,23 @@ func (s *realtimeAgentSession) SendImage(mimeType string, data []byte, caption s
 }
 
 func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON string, isError bool) error {
+	s.toolMu.Lock()
+	if _, pending := s.pendingToolCalls[callID]; !pending {
+		// The call is stale: its response failed or the turn was already
+		// answered, so a late output would resume a finished turn.
+		s.toolMu.Unlock()
+		s.logger.WithFields(logrus.Fields{
+			"callId": callID,
+			"tool":   toolName,
+		}).Warn("openai realtime: skipping tool result for a call that is not pending")
+		s.recordToolResultResumed(callID, false)
+		return nil
+	}
+	delete(s.pendingToolCalls, callID)
 	item := realtime.RealtimeClientEventParamOfConversationItemCreate(realtime.RealtimeConversationItemFunctionCallOutputParam{
 		CallID: callID,
 		Output: formatRealtimeToolOutputJSON(toolName, resultJSON, isError),
 	})
-
-	s.toolMu.Lock()
-	_, pending := s.pendingToolCalls[callID]
-	delete(s.pendingToolCalls, callID)
 	// A response that asked for several tools still waits for the others: a
 	// response.create sent now is rejected with function_call_outputs_required.
 	settled := len(s.pendingToolCalls) == 0
@@ -652,6 +668,9 @@ func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON strin
 			"pendingRemaining": pendingRemaining,
 			"followUpNeeded":   needsFollowUp,
 		}).Debug("openai realtime: tool result deferred until the running response is done")
+		// The follow-up response starts only once the running one is done, so
+		// this result cannot claim the generation that is still being billed.
+		s.recordToolResultResumed(callID, false)
 		return nil
 	}
 
@@ -670,17 +689,10 @@ func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON strin
 	}
 	s.toolMu.Unlock()
 
-	if !pending {
-		s.logger.WithFields(logrus.Fields{
-			"callId": callID,
-			"tool":   toolName,
-		}).Warn("openai realtime: tool result for a call that was not pending")
-	}
-
 	followUp := settled && needsFollowUp && !triggered
-	// Only a call this session was waiting on closes the turn; a stale result
-	// must not report the turn as complete a second time.
-	settledSilently := pending && settled && !needsFollowUp && !triggered
+	// A response that called a function is never reported as a finished turn, so
+	// the silent settle closes it for the wait clock.
+	settledSilently := settled && !needsFollowUp && !triggered
 	s.logger.WithFields(logrus.Fields{
 		"callId":           callID,
 		"tool":             toolName,
@@ -700,7 +712,11 @@ func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON strin
 		events = append(events, realtime.RealtimeClientEventUnionParam{OfResponseCreate: &realtime.ResponseCreateEventParam{}})
 	}
 
-	if err := s.send(events...); err != nil {
+	err := s.send(events...)
+	// A deferred commentary append or the response.create above both ask the
+	// model to answer; a silent settle does not.
+	s.recordToolResultResumed(callID, err == nil && (followUp || triggered))
+	if err != nil {
 		return err
 	}
 	if settledSilently {
@@ -709,6 +725,25 @@ func (s *realtimeAgentSession) SendToolResult(callID, toolName, resultJSON strin
 		s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
 	}
 	return nil
+}
+
+// recordToolResultResumed remembers, per call, whether the result resumed the
+// conversation so the caller can label the generation it bills.
+func (s *realtimeAgentSession) recordToolResultResumed(callID string, resumed bool) {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	s.resumedCalls[callID] = resumed
+}
+
+// TakeToolResultResumed reports whether the result of callID resumed generation.
+func (s *realtimeAgentSession) TakeToolResultResumed(callID string) bool {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	resumed := s.resumedCalls[callID]
+	delete(s.resumedCalls, callID)
+	return resumed
 }
 
 // resetBatch clears the classification of the finished batch, so a late result or an unknown call cannot inherit it.

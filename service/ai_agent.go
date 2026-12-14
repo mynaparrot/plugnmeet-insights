@@ -25,6 +25,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights/mcp"
 	insightsmedia "github.com/mynaparrot/plugnmeet-insights/media"
 	avatarservice "github.com/mynaparrot/plugnmeet-insights/providers/avatar"
+	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 )
 
 const (
@@ -246,6 +247,9 @@ type aiAgentLoop struct {
 	session insights.RealtimeSession
 	events  <-chan insights.RealtimeEvent
 	stop    chan struct{}
+	// redialling marks that this loop's disconnect is handled, so the remaining
+	// error or go away events of the same broken session do not redial again.
+	redialling atomic.Bool
 }
 
 // AIAgent is the visible in-room voice assistant: it joins the LiveKit room as a
@@ -379,9 +383,30 @@ type AIAgent struct {
 
 	// participantAudioActive marks participant speech the provider reported but has not closed yet. Speech start
 	// arrives as a barge-in, long before the final transcript, so a background prompt must already give way there.
-	// The frames between the microphone and the provider's own VAD event are unknowable here, so that short window
-	// stays uncovered.
 	participantAudioActive atomic.Bool
+	// lastParticipantSpeechAt is the UnixMilli of the last participant speech frame heard from the microphone,
+	// covering the frames before the provider's own VAD event so the wait clock does not start a check-in into speech.
+	lastParticipantSpeechAt atomic.Int64
+
+	// triggerMu guards lastTrigger, the last thing that could start a generation.
+	triggerMu   sync.Mutex
+	lastTrigger string
+	// usageSeq counts the generations the cost log reported.
+	usageSeq atomic.Uint64
+	// providerType is the realtime provider of the session.
+	providerType insights.ProviderType
+	// contextCompressionTrigger is the token count at which the provider compresses
+	// the context window; zero disables the session state anchor.
+	contextCompressionTrigger int64
+	// contextStateMu guards the session state anchor bookkeeping.
+	contextStateMu         sync.Mutex
+	lastPromptTokens       uint32
+	lastPromptTokensSet    bool
+	sessionStateAnchorSent bool
+	// The envelope* fields cache the static prompt sizes the session resends.
+	envelopeInstructionChars int
+	envelopeToolsCount       int
+	envelopeToolsChars       int
 
 	sessionTimer *time.Timer
 	started      atomic.Bool
@@ -517,6 +542,8 @@ type aiAgentCoreArgs struct {
 	// SessionOptions is the provider session options whose tool list is filled
 	// once every tool is registered; nil when no provider session is opened.
 	SessionOptions *insights.RealtimeSessionOptions
+	// ProviderType names the realtime provider serving the session.
+	ProviderType insights.ProviderType
 }
 
 // newAIAgentSpeechEvalProvider builds the provider that serves evaluate_speech,
@@ -585,12 +612,14 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	mcp.EnsureRoomExternalMCP(args.Ctx, args.Deps.RedisService, args.Payload.RoomId, args.Features.GetMcpServers(), args.Features.GetMaxSessionSeconds(), log, args.Deps.ExternalURLHook)
 
 	opts := &insights.RealtimeSessionOptions{
-		Voice:              args.Features.GetVoice(),
-		SpokenLang:         boundary.SpokenLang,
-		TargetLang:         boundary.TargetLang,
-		InstructionLang:    boundary.InstructionLang,
-		SpeakingRate:       boundary.SpeakingRate,
-		MaxSessionDuration: time.Duration(args.Features.GetMaxSessionSeconds()) * time.Second,
+		Voice:                args.Features.GetVoice(),
+		SpokenLang:           boundary.SpokenLang,
+		TargetLang:           boundary.TargetLang,
+		InstructionLang:      boundary.InstructionLang,
+		SpeakingRate:         boundary.SpeakingRate,
+		MaxSessionDuration:   time.Duration(args.Features.GetMaxSessionSeconds()) * time.Second,
+		ContextTriggerTokens: int64(args.ServiceConfig.GetIntOption("context_trigger_tokens", 0)),
+		ContextTargetTokens:  int64(args.ServiceConfig.GetIntOption("context_target_tokens", 0)),
 	}
 
 	provider, err := NewProvider(&ProviderArgs{
@@ -714,6 +743,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		Avatar:            args.Avatar,
 		EstimateCost:      args.EstimateCost,
 		SessionOptions:    opts,
+		ProviderType:      args.ServiceConfig.Provider,
 	})
 	if err != nil {
 		return nil, err
@@ -1010,6 +1040,7 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		store:              args.Store,
 		estimateCost:       args.EstimateCost,
 		customProvider:     args.CustomProvider,
+		providerType:       args.ProviderType,
 		summarize:          args.Summarize,
 		summarizeWindow:    args.SummarizeWindow,
 		inAudio:            make(chan mediasdk.PCM16Sample, aiAgentInAudioBuffer),
@@ -1050,6 +1081,12 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 	// snapshot must happen only after every registration above.
 	if args.SessionOptions != nil {
 		args.SessionOptions.Tools = registry.Specs()
+		agent.cacheStaticEnvelope(args.SessionOptions)
+	}
+	// Only the Live provider compresses the sliding context window, so the
+	// session state anchor stays off elsewhere.
+	if args.ProviderType == insights.ProviderGoogle {
+		agent.contextCompressionTrigger = google.LiveContextCompressionTriggerTokens(args.SessionOptions)
 	}
 	agent.executor = mcp.NewExecutor(mcp.ExecutorOptions{
 		Registry:    registry,
@@ -1134,6 +1171,8 @@ func (a *AIAgent) Start() {
 		return
 	}
 	registerActiveAIAgent(a)
+	// The envelope is what every generation of this session resends.
+	a.logStaticEnvelope()
 	// An empty end reason marks this as the opening snapshot, so a crash still
 	// leaves the session's identity and topic behind.
 	a.persistTelemetry("")
@@ -1156,7 +1195,8 @@ func (a *AIAgent) Start() {
 	// so the agent continues it instead of introducing itself again.
 	if a.resuming {
 		if handoff := a.buildReconnectHandoff(); handoff != "" {
-			if err := a.sendContextText(handoff); err != nil {
+			a.noteGenerationTrigger("resume")
+			if err := a.sendContextText("resume_handoff", handoff); err != nil {
 				a.logger.WithError(err).Debug("ai agent: failed to inject the reconnect handoff")
 			}
 		}
@@ -1319,7 +1359,8 @@ func (a *AIAgent) Resume() error {
 		return nil
 	}
 	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
-	return a.sendContextText(BuildTopicAnchorMessageWithProgress(a.boundary, a.guard.TurnCount(), a.guard.ActivityProgress()))
+	a.noteGenerationTrigger("resume")
+	return a.sendContextText("topic_anchor", BuildTopicAnchorMessageWithProgress(a.boundary, a.guard.TurnCount(), a.guard.ActivityProgress()))
 }
 
 // Status reports the current runtime state of the agent.

@@ -41,9 +41,9 @@ var ErrRealtimeNotSupported = errors.New("insights: realtime session not support
 const WriteToolHint = "done: this action is already visible to the participant. Do not call this tool again with the same arguments; tell the participant what you did."
 
 // ErrorToolHint tells the model how to recover from a failed tool call without
-// reopening the conversation: retry the same tool with corrected arguments, or
-// explain the failure and keep going with the current task.
-const ErrorToolHint = "failed: retry this same tool once with corrected arguments, or briefly explain the failure and continue the current task. Do not greet, introduce yourself, restart the session, or change topic."
+// reopening the conversation: say briefly that it could not be done, then keep
+// going with the current task.
+const ErrorToolHint = "failed: briefly tell the participant you could not complete this (or retry this same tool once with corrected arguments), then continue the current task. Do not greet, introduce yourself, restart the session, or change topic."
 
 // readOnlyTools hold the tools that return a payload the model needs in order to answer.
 var readOnlyTools = map[string]struct{}{
@@ -114,6 +114,7 @@ type RealtimeEvent struct {
 	TextInputTokens        uint32
 	AudioInputTokens       uint32
 	ImageInputTokens       uint32
+	ToolUsePromptTokens    uint32
 	CachedTextInputTokens  uint32
 	CachedAudioInputTokens uint32
 	CachedImageInputTokens uint32
@@ -220,6 +221,11 @@ type RealtimeSessionOptions struct {
 	SpeakingRate       float32
 	Tools              []*MCPToolSpec
 	MaxSessionDuration time.Duration
+	// ContextTriggerTokens and ContextTargetTokens size the context window
+	// compression. 0 keeps the provider default; both must be set and the
+	// target must stay below the trigger for a custom pair to be used.
+	ContextTriggerTokens int64
+	ContextTargetTokens  int64
 	// Extra carries provider specific options.
 	Extra map[string]any
 }
@@ -254,4 +260,14 @@ type RealtimeSession interface {
 
 	// Close terminates the session and releases all resources.
 	Close() error
+}
+
+// ToolResultResumption is optionally implemented by a RealtimeSession that
+// schedules a tool result itself, so the caller can label the cost log with the
+// result that really opened a generation. A session that does not implement it
+// is assumed to resume generation after every tool result.
+type ToolResultResumption interface {
+	// TakeToolResultResumed reports whether the last SendToolResult for callID
+	// opened a generation, and forgets the call.
+	TakeToolResultResumed(callID string) bool
 }

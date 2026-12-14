@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -22,10 +23,11 @@ const (
 	liveEventBuffer   = 256
 
 	// TriggerTokens and TargetTokens cover the full Live context, including the
-	// ~10k–13k static system instruction and tool declarations, so TargetTokens
-	// must stay well above that static baseline to retain recent turns.
-	defaultLiveContextCompressionTriggerTokens int64 = 28000
-	defaultLiveContextCompressionTargetTokens  int64 = 20000
+	// ~18k–20k static envelope (system instruction + tool declarations with all
+	// features). TargetTokens must leave ~10k tokens of conversation history on
+	// top of it, or compression wipes the task context.
+	defaultLiveContextCompressionTriggerTokens int64 = 44000
+	defaultLiveContextCompressionTargetTokens  int64 = 30000
 )
 
 var errLiveSessionClosed = errors.New("google: live session is closed")
@@ -79,6 +81,7 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 	if opts == nil {
 		opts = &insights.RealtimeSessionOptions{}
 	}
+	triggerTokens, targetTokens := liveContextCompressionTokens(opts)
 	cfg := &genai.LiveConnectConfig{
 		ResponseModalities:       []genai.Modality{genai.ModalityAudio},
 		InputAudioTranscription:  &genai.AudioTranscriptionConfig{},
@@ -99,9 +102,9 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 			TurnCoverage: genai.TurnCoverageTurnIncludesOnlyActivity,
 		},
 		ContextWindowCompression: &genai.ContextWindowCompressionConfig{
-			TriggerTokens: genai.Ptr(defaultLiveContextCompressionTriggerTokens),
+			TriggerTokens: genai.Ptr(triggerTokens),
 			SlidingWindow: &genai.SlidingWindow{
-				TargetTokens: genai.Ptr(defaultLiveContextCompressionTargetTokens),
+				TargetTokens: genai.Ptr(targetTokens),
 			},
 		},
 	}
@@ -129,6 +132,24 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 	}
 
 	return cfg
+}
+
+// LiveContextCompressionTriggerTokens returns the token count at which a Live
+// session compresses its context window for opts.
+func LiveContextCompressionTriggerTokens(opts *insights.RealtimeSessionOptions) int64 {
+	trigger, _ := liveContextCompressionTokens(opts)
+	return trigger
+}
+
+// liveContextCompressionTokens uses the configured pair only when it is usable,
+// otherwise both fall back to the defaults so the window can never compress
+// straight after every turn.
+func liveContextCompressionTokens(opts *insights.RealtimeSessionOptions) (trigger, target int64) {
+	trigger, target = defaultLiveContextCompressionTriggerTokens, defaultLiveContextCompressionTargetTokens
+	if opts == nil || opts.ContextTargetTokens <= 0 || opts.ContextTriggerTokens <= opts.ContextTargetTokens {
+		return trigger, target
+	}
+	return opts.ContextTriggerTokens, opts.ContextTargetTokens
 }
 
 // buildFunctionDeclarations converts MCP shaped tool specs into Gemini declarations.
@@ -218,6 +239,21 @@ type liveTranscripts struct {
 	// once and only while the model is still composing.
 	thinking   bool
 	responding bool
+
+	// lastUsage is the usage report already emitted in this turn: Gemini
+	// attaches the same counts to more than one message of one generation, and
+	// billing it twice would double the generation's cost.
+	lastUsage *genai.UsageMetadata
+}
+
+// usageEvent turns one usage report into the event to emit, dropping a report
+// whose counts were already emitted in the same turn.
+func (tr *liveTranscripts) usageEvent(um *genai.UsageMetadata) (insights.RealtimeEvent, bool) {
+	if tr.lastUsage != nil && reflect.DeepEqual(tr.lastUsage, um) {
+		return insights.RealtimeEvent{}, false
+	}
+	tr.lastUsage = um
+	return translateUsageMetadata(um), true
 }
 
 // transcriptBuffer collects the transcription fragments of one speaker.
@@ -275,12 +311,16 @@ func translateServerMessageWithState(msg *genai.LiveServerMessage, tr *liveTrans
 		events = append(events, insights.RealtimeEvent{Type: insights.RealtimeEventThinking})
 	}
 
+	// turnEnded marks the message that closes the turn, so the usage reported
+	// after it starts a new one.
+	turnEnded := false
 	if sc := msg.ServerContent; sc != nil {
 		if sc.Interrupted {
 			// The participant took the turn back, so both utterances end here.
 			endUserUtterance()
 			endAgentUtterance()
 			tr.thinking, tr.responding = false, false
+			turnEnded = true
 			events = append(events, insights.RealtimeEvent{Type: insights.RealtimeEventInterrupted})
 		}
 		// Interim input transcription arrives before the final one; both are forwarded.
@@ -339,6 +379,7 @@ func translateServerMessageWithState(msg *genai.LiveServerMessage, tr *liveTrans
 			tr.thinking, tr.responding = false, false
 		}
 		if sc.TurnComplete {
+			turnEnded = true
 			events = append(events, insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
 		}
 	}
@@ -367,7 +408,12 @@ func translateServerMessageWithState(msg *genai.LiveServerMessage, tr *liveTrans
 	}
 
 	if um := msg.UsageMetadata; um != nil {
-		events = append(events, translateUsageMetadata(um))
+		if ev, ok := tr.usageEvent(um); ok {
+			events = append(events, ev)
+		}
+	}
+	if turnEnded {
+		tr.lastUsage = nil
 	}
 
 	if msg.GoAway != nil {
@@ -478,6 +524,7 @@ func translateUsageMetadata(um *genai.UsageMetadata) insights.RealtimeEvent {
 	ev := insights.RealtimeEvent{
 		Type:                 insights.RealtimeEventUsage,
 		InputTokens:          tokenCount(um.PromptTokenCount) + tokenCount(um.ToolUsePromptTokenCount),
+		ToolUsePromptTokens:  tokenCount(um.ToolUsePromptTokenCount),
 		OutputTokens:         tokenCount(um.ResponseTokenCount) + thinking,
 		CachedInputTokens:    tokenCount(um.CachedContentTokenCount),
 		ThinkingOutputTokens: thinking,
@@ -596,6 +643,8 @@ type liveSession struct {
 	// deferredContents holds the passive context that arrived during a turn or
 	// a tool call; it goes out once no turn and no call is running any more.
 	deferredContents []genai.LiveClientContentInput
+	// resumedCalls reports per answered call whether its result opened a turn.
+	resumedCalls map[string]bool
 }
 
 func newLiveSession(conn liveConn, logger *logrus.Entry) *liveSession {
@@ -608,6 +657,7 @@ func newLiveSession(conn liveConn, logger *logrus.Entry) *liveSession {
 		turnCalls:    make(map[string]struct{}),
 		unnarrated:   make(map[string]struct{}),
 		soloProgress: make(map[string]struct{}),
+		resumedCalls: make(map[string]bool),
 	}
 }
 
@@ -708,7 +758,8 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 }
 
 // settleToolCall forgets one answered call and reports how its result has to be
-// scheduled and whether every sibling call has settled too.
+// scheduled and whether every sibling call has settled too. A call the session no longer waits on
+// (cancelled by the provider, or answered already) reports pending=false and must not be answered.
 //
 // A bookkeeping call that stayed its turn's only call counts as unexplained even
 // when the turn spoke: the model praised the work, then saved progress, and the
@@ -727,10 +778,15 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 // that drops its call. Deciding it later would leave a window in which the call
 // is gone and no turn is active, and a passive SendClientContent arriving there
 // would go out as the model starts generating the tool answer.
-func (s *liveSession) settleToolCall(callID, toolName string, isError bool) (scheduling genai.FunctionResponseScheduling, settled bool) {
+func (s *liveSession) settleToolCall(callID, toolName string, isError bool) (scheduling genai.FunctionResponseScheduling, settled, pending bool) {
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
 
+	if _, pending = s.pendingCalls[callID]; !pending {
+		// A cancelled or stale call can no longer be answered: the provider already
+		// dropped it, so a late response would restart a turn that is over.
+		return genai.FunctionResponseSchedulingSilent, len(s.pendingCalls) == 0, false
+	}
 	delete(s.pendingCalls, callID)
 	delete(s.turnCalls, callID)
 	settled = len(s.pendingCalls) == 0
@@ -758,7 +814,7 @@ func (s *liveSession) settleToolCall(callID, toolName string, isError bool) (sch
 		// waits for that turn's TurnComplete.
 		s.turnActive = true
 	}
-	return scheduling, settled
+	return scheduling, settled, true
 }
 
 func (s *liveSession) Events() <-chan insights.RealtimeEvent {
@@ -776,6 +832,10 @@ func (s *liveSession) SendAudio(pcm16kMono []byte) error {
 	})
 }
 
+// SendImage hands an image plus its caption as one passive clientContent turn,
+// so the pixels ride the same deferral as the caption. A realtime video frame
+// belongs to the turn that is running: it is dropped when a tool call is in
+// flight, which is exactly when the model asks for a snapshot.
 func (s *liveSession) SendImage(mimeType string, data []byte, caption string) error {
 	if len(data) == 0 {
 		return nil
@@ -784,16 +844,16 @@ func (s *liveSession) SendImage(mimeType string, data []byte, caption string) er
 		mimeType = "image/webp"
 	}
 
-	err := s.send(func() error {
-		return s.conn.SendRealtimeInput(genai.LiveRealtimeInput{
-			Video: &genai.Blob{MIMEType: mimeType, Data: data},
-		})
-	})
-	if err != nil || caption == "" {
-		return err
+	parts := make([]*genai.Part, 0, 2)
+	if caption != "" {
+		parts = append(parts, &genai.Part{Text: caption})
 	}
+	parts = append(parts, &genai.Part{InlineData: &genai.Blob{MIMEType: mimeType, Data: data}})
 
-	return s.SendContextText("user", caption, false)
+	return s.sendPassiveContent(genai.LiveClientContentInput{
+		Turns:        []*genai.Content{{Role: genai.RoleUser, Parts: parts}},
+		TurnComplete: genai.Ptr(false),
+	})
 }
 
 // SendContextText injects server-side context. A context that must trigger an
@@ -816,11 +876,15 @@ func (s *liveSession) SendContextText(role, text string, triggerResponse bool) e
 		role = genai.RoleUser
 	}
 
-	content := genai.LiveClientContentInput{
+	return s.sendPassiveContent(genai.LiveClientContentInput{
 		Turns:        []*genai.Content{{Role: role, Parts: []*genai.Part{{Text: text}}}},
 		TurnComplete: genai.Ptr(false),
-	}
+	})
+}
 
+// sendPassiveContent queues the content while a turn or a tool call is active,
+// so it goes out once the turn ends instead of interrupting the model's reply.
+func (s *liveSession) sendPassiveContent(content genai.LiveClientContentInput) error {
 	s.toolMu.Lock()
 	if s.turnActive || len(s.pendingCalls) > 0 {
 		// The model is still answering or waiting on a tool: sending now would
@@ -851,6 +915,9 @@ func (s *liveSession) SendContextText(role, text string, triggerResponse bool) e
 // unnarrated for the same reason. The successful retry of a failed call arrives
 // unnarrated too (see settleToolCall).
 //
+// An invisible tool leaves nothing the model could explain (a wait clock, a
+// boundary strike), so even an unnarrated result keeps it silent.
+//
 // Scheduling is only honoured for NON_BLOCKING declarations (see
 // buildLiveFunctionDeclarations); the rest keeps Gemini's WHEN_IDLE default.
 func toolResponseScheduling(toolName string, isError, narrated, settled bool) genai.FunctionResponseScheduling {
@@ -858,7 +925,7 @@ func toolResponseScheduling(toolName string, isError, narrated, settled bool) ge
 		return genai.FunctionResponseSchedulingSilent
 	}
 	// A failure may need a retry or a spoken recovery.
-	if isError || insights.IsReadOnlyTool(toolName) || !narrated {
+	if isError || insights.IsReadOnlyTool(toolName) || (!narrated && !insights.IsInvisibleTool(toolName)) {
 		return genai.FunctionResponseSchedulingWhenIdle
 	}
 	return genai.FunctionResponseSchedulingSilent
@@ -869,13 +936,22 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		return errors.New("google: tool result requires a tool name")
 	}
 
-	scheduling, settled := s.settleToolCall(callID, toolName, isError)
+	scheduling, settled, pending := s.settleToolCall(callID, toolName, isError)
+	if !pending {
+		s.logger.WithFields(logrus.Fields{
+			"callId": callID,
+			"tool":   toolName,
+		}).Warn("gemini live: skipping tool result for a call that is not pending")
+		s.recordToolResultResumed(callID, false)
+		return nil
+	}
 	s.logger.WithFields(logrus.Fields{
-		"callId":     callID,
-		"tool":       toolName,
-		"isError":    isError,
-		"settled":    settled,
-		"scheduling": scheduling,
+		"callId":       callID,
+		"tool":         toolName,
+		"isError":      isError,
+		"settled":      settled,
+		"scheduling":   scheduling,
+		"output_chars": len(resultJSON),
 	}).Debug("gemini live: sending tool result")
 
 	err := s.send(func() error {
@@ -894,9 +970,11 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 			// keep holding the passive context back.
 			s.clearTurnActive()
 		}
+		s.recordToolResultResumed(callID, false)
 		return err
 	}
-	if scheduling == genai.FunctionResponseSchedulingWhenIdle {
+	resumed := scheduling == genai.FunctionResponseSchedulingWhenIdle
+	if resumed {
 		s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventThinking})
 	}
 	if scheduling == genai.FunctionResponseSchedulingSilent && settled {
@@ -904,7 +982,30 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		// during the call must not be stranded behind it.
 		s.sendDeferredContents(s.popDeferredContents())
 	}
+	s.recordToolResultResumed(callID, resumed)
 	return nil
+}
+
+// recordToolResultResumed remembers, per call, whether the result opened a turn
+// so the caller can label the generation it bills.
+func (s *liveSession) recordToolResultResumed(callID string, resumed bool) {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	if s.resumedCalls == nil {
+		s.resumedCalls = make(map[string]bool)
+	}
+	s.resumedCalls[callID] = resumed
+}
+
+// TakeToolResultResumed reports whether the result of callID resumed generation.
+func (s *liveSession) TakeToolResultResumed(callID string) bool {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	resumed := s.resumedCalls[callID]
+	delete(s.resumedCalls, callID)
+	return resumed
 }
 
 // Interrupt is a no-op: Gemini detects barge-in server side and reports it as

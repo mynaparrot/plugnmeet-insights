@@ -1743,6 +1743,9 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 	if !strings.Contains(shapes.Spec.Description, "small square marker a right angle gets instead of an arc") {
 		t.Errorf("whiteboard_draw_shapes must explain the right-angle marker: %s", shapes.Spec.Description)
 	}
+	// The shape size rule is shared by width and height, so it lives once in the
+	// system instruction and both arguments point at it.
+	sizeProse := strings.Join(WhiteboardPromptBlocks(), "\n")
 	for _, prop := range []string{"width", "height"} {
 		size, _ := shapeItemProps[prop].(map[string]any)
 		// Zero and negative deltas stay valid, but a runaway negative is refused.
@@ -1752,8 +1755,13 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 		if got := fmt.Sprint(size["maximum"]); got != "2000" {
 			t.Errorf("%s maximum = %v, want 2000", prop, size["maximum"])
 		}
-		if got, _ := size["description"].(string); !strings.Contains(got, "signed") {
-			t.Errorf("%s must explain signed deltas: %v", prop, size)
+		if got, _ := size["description"].(string); got != whiteboardShapeSizePointer {
+			t.Errorf("%s must point at the shared size rule: %v", prop, size)
+		}
+	}
+	for _, want := range []string{"signed", "0 draws a true horizontal or vertical stroke", "printable page"} {
+		if !strings.Contains(sizeProse, want) {
+			t.Errorf("the shared size rule must explain %q: %s", want, sizeProse)
 		}
 	}
 

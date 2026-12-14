@@ -224,8 +224,10 @@ func TestBetweenElementsSchemaIsOnlyOnDrawShapesAndMove(t *testing.T) {
 		}
 	}
 
-	// The model reads the prose, so the gap rule has to be explained where the
-	// layout is offered, not only in the prompt.
+	// The model reads the prose, so the gap rule is explained where the layout is
+	// offered. Unlike the shared layout/anchor/size prose, which is stated once in
+	// the system instruction and only pointed at here, the between rule has one
+	// wording per tool and stays next to the enum that offers it.
 	shapesLayout, _ := itemProps["layout"].(map[string]any)
 	moveLayout, _ := moveProps["layout"].(map[string]any)
 	shapesProse := fmt.Sprint(shapes.Spec.Description, shapesLayout["description"])

@@ -461,7 +461,7 @@ func TestAIAgentSentCheckInDoesNotOverwriteNewerActivity(t *testing.T) {
 	<-gated.entered
 
 	// A participant turn or tool call lands while the check-in prompt is still being delivered.
-	env.agent.noteConversationStarted()
+	env.agent.noteConversationStarted(mcp.ToolWhiteboardWriteContent)
 	close(gated.release)
 	<-done
 
@@ -629,6 +629,8 @@ func TestAIAgentResumedSessionMayWelcomeBackOnceThenContinues(t *testing.T) {
 
 // The opening greeting opens the greeting-response window, so the first
 // post-greeting wait may still use greeting_reply and its first-step check-in.
+// The planning tool call of the greeting turn itself is pure pacing and must
+// not close that window.
 func TestAIAgentFirstGreetingResponseCheckInUsesFirstStep(t *testing.T) {
 	env := newAgentTestEnv(t, nil, nil)
 	env.agent.roomAgent = testRoomAgent()
@@ -647,12 +649,69 @@ func TestAIAgentFirstGreetingResponseCheckInUsesFirstStep(t *testing.T) {
 
 	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
 		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	env.agent.waitClock.mu.Lock()
+	window = env.agent.waitClock.greetingWindow
+	started := env.agent.waitClock.conversationStarted
+	env.agent.waitClock.mu.Unlock()
+	if !window {
+		t.Fatal("the pacing tool call of the greeting turn must keep the greeting-response window open")
+	}
+	if !started {
+		t.Fatal("a tool call must still count as a started conversation")
+	}
+
 	finishTurn(t, env)
 	waitForClockArmed(t, env.agent)
 	env.agent.onWaitClockFired()
 
 	if !hasWaitClockContext(env, "gently introduce the first step") {
 		t.Fatalf("the first post-greeting check-in lost its first-step branch: %v", env.session.Contexts())
+	}
+}
+
+// The opening greeting opens the greeting-response window, and the first real tool
+// call ends it: the session already produced work, so a later check-in stays on the
+// current task instead of introducing a first step.
+func TestAIAgentNonPacingToolCallClosesTheGreetingWindow(t *testing.T) {
+	registry := mcp.NewRegistry()
+	registry.Register(anchoredTool(mcp.ToolWhiteboardWriteContent, `{"groupId":"group-7","anchorElementId":"el-42"}`))
+	env := newAgentTestEnv(t, registry, nil)
+	env.agent.roomAgent = testRoomAgent()
+	env.agent.SetLearner(LearnerIdentity{UserID: "u1", UserName: "Sam"})
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	env.agent.fireOpeningGreeting()
+
+	env.agent.waitClock.mu.Lock()
+	window := env.agent.waitClock.greetingWindow
+	env.agent.waitClock.mu.Unlock()
+	if !window {
+		t.Fatal("a fresh opening greeting must open the greeting-response window")
+	}
+
+	pushToolCall(t, env, "call-1", mcp.ToolWhiteboardWriteContent,
+		`{"blocks":[{"text":"My name is _____"}],"expected_user_wait_seconds":30}`)
+	env.agent.waitClock.mu.Lock()
+	window = env.agent.waitClock.greetingWindow
+	started := env.agent.waitClock.conversationStarted
+	env.agent.waitClock.mu.Unlock()
+	if window {
+		t.Fatal("a non-pacing tool call must close the greeting-response window")
+	}
+	if !started {
+		t.Fatal("a tool call must still count as a started conversation")
+	}
+
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+	env.agent.onWaitClockFired()
+
+	if hasWaitClockContext(env, "gently introduce the first step") {
+		t.Fatalf("a check-in after a tool call must not introduce a first step: %v", env.session.Contexts())
+	}
+	if !hasWaitClockContext(env, "My name is _____") {
+		t.Fatalf("the check-in must stay on the active task: %v", env.session.Contexts())
 	}
 }
 
@@ -782,6 +841,107 @@ func TestAIAgentSchedulesTheOpeningGreetingOnlyOnce(t *testing.T) {
 	}
 	if got := len(env.session.Contexts()); got != 1 {
 		t.Fatalf("a second server opening was sent: %d prompts", got)
+	}
+}
+
+// The provider reports participant speech only after its own VAD, so the microphone frames of a participant who
+// just started talking are the only signal a due check-in has: it waits instead of starting a generation over them.
+func TestAIAgentWaitClockCheckInDefersWhileTheParticipantSpeaks(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	// No provider event arrived yet, so only the speech frame itself can hold the check-in back.
+	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+	waitFor(t, func() bool {
+		return env.agent.lastParticipantSpeechAt.Load() > 0
+	}, "the participant speech frame")
+
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+
+	if hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("a check-in started a generation while the participant was speaking: %v", env.session.Contexts())
+	}
+	if idle := waitClockIdle(env.agent); idle != 0 {
+		t.Fatalf("the deferred check-in used up an idle slot, got %d", idle)
+	}
+	env.agent.waitClock.mu.Lock()
+	pending, waited := env.agent.waitClock.timer != nil, env.agent.waitClock.armedDuration
+	env.agent.waitClock.mu.Unlock()
+	if !pending {
+		t.Fatal("the deferred check-in was dropped instead of retried")
+	}
+	if waited != 4*time.Second {
+		t.Fatalf("the deferral changed the wait the prompt reports: %s", waited)
+	}
+
+	// The participant stopped, so the retry checks in as before.
+	env.agent.lastParticipantSpeechAt.Store(time.Now().Add(-3 * time.Second).UnixMilli())
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "expected wait time") || !hasWaitClockContext(env, "manage_user_wait_clock") {
+		t.Fatalf("the deferred check-in never spoke after the participant went quiet: %v", env.session.Contexts())
+	}
+	if idle := waitClockIdle(env.agent); idle != 1 {
+		t.Fatalf("the check-in did not advance the idle count, got %d", idle)
+	}
+}
+
+// Silence stays silent: room noise below the speech threshold must not defer the check-in at all.
+func TestAIAgentWaitClockCheckInStillFiresWhenIdleAndSilent(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.pushAudio("u1", media.PCM16Sample{50, -50})
+	waitFor(t, func() bool {
+		return len(env.session.AudioChunks()) > 0
+	}, "the room noise frame")
+	if env.agent.lastParticipantSpeechAt.Load() != 0 {
+		t.Fatal("room noise was taken for participant speech")
+	}
+
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("a silent participant was not checked in on: %v", env.session.Contexts())
+	}
+}
+
+// A microphone that never falls below the speech threshold must not silence the clock for good: the deferral
+// budget is bounded, so the check-in still speaks after it.
+func TestAIAgentWaitClockCheckInSurvivesContinuousSpeechFrames(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	for i := 0; i < maxWaitClockSpeechDeferrals; i++ {
+		env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+		env.agent.disarmWaitClockTimer()
+		env.agent.onWaitClockFired()
+	}
+	if hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("the check-in spoke inside the deferral budget: %v", env.session.Contexts())
+	}
+
+	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("a noisy microphone silenced the check-in for good: %v", env.session.Contexts())
 	}
 }
 

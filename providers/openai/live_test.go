@@ -754,6 +754,10 @@ func TestLiveSessionSendToolResult(t *testing.T) {
 		t.Fatalf("newLiveSession: %v", err)
 	}
 
+	// The result answers the call of the delegated response.
+	if events := liveToolCallEvents(t, s, [2]string{"call-1", "get_poll_results"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
 	if err = s.SendToolResult("call-1", "get_poll_results", `{"votes":3}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
@@ -773,6 +777,9 @@ func TestLiveSessionSendToolResult(t *testing.T) {
 		t.Fatalf("response.create not sent: %+v", events[1])
 	}
 
+	if events := liveToolCallEvents(t, s, [2]string{"call-2", "get_poll_results"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
 	if err = s.SendToolResult("call-2", "get_poll_results", "", true); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
@@ -1175,8 +1182,9 @@ func TestLiveSessionFillerTranscriptWaitsForDelegation(t *testing.T) {
 	}
 }
 
-// A failed response abandons its tool turn, so a later tool result must not be
-// blocked by calls that can never be answered.
+// A failed response abandons its tool turn: its calls can never be answered, so a
+// late result is dropped instead of resuming a turn that is over, and the next
+// turn must not be blocked by them.
 func TestLiveSessionFailedResponseResetsToolTurn(t *testing.T) {
 	conn := &fakeLiveConn{}
 	s, err := newTestLiveSession(conn)
@@ -1199,8 +1207,19 @@ func TestLiveSessionFailedResponseResetsToolTurn(t *testing.T) {
 	if err = s.SendToolResult("call_1", "whiteboard_manage_board", `{"ok":true}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
+	if events := conn.sentEvents(); len(events) != 0 {
+		t.Fatalf("a stale result for a dropped tool turn must be skipped: %+v", events)
+	}
+
+	// The dropped turn must not block a call the session really waits on.
+	if events := liveToolCallEvents(t, s, [2]string{"call_2", "whiteboard_manage_board"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
+	if err = s.SendToolResult("call_2", "whiteboard_manage_board", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
 	if events := conn.sentEvents(); len(events) != 2 || events[1].OfResponseCreate == nil {
-		t.Fatalf("a dropped tool turn must not block the next result: %+v", events)
+		t.Fatalf("the next tool turn must resume the conversation: %+v", events)
 	}
 }
 

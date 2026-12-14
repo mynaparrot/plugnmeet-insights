@@ -252,6 +252,15 @@ func echoTool(name string) *mcp.Tool {
 	}
 }
 
+// panickingTool blows up the way a buggy handler does, so the agent can be proven to survive it.
+func panickingTool(name string) *mcp.Tool {
+	tool := echoTool(name)
+	tool.Handler = func(_ context.Context, call mcp.ToolCall) (mcp.ToolResult, error) {
+		panic("boom")
+	}
+	return tool
+}
+
 // The LiveKit identity must be the id the model layer registered in NATS;
 // browsers look the agent up by it when its audio track arrives.
 func TestNewAIAgentKeepsProvidedAgentUserId(t *testing.T) {
@@ -364,6 +373,34 @@ func TestAIAgentToolCallRunsExecutorAndAnswersProvider(t *testing.T) {
 	waitFor(t, func() bool {
 		return env.transport.lastState() == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING
 	}, "listening after the turn completed")
+}
+
+// A tool that panics must not take the session down: the model gets an ordinary
+// failure result it can recover from.
+func TestAIAgentToolCallPanicBecomesErrorResult(t *testing.T) {
+	registry := mcp.NewRegistry()
+	registry.Register(panickingTool("whiteboard_write_content"))
+	env := newAgentTestEnv(t, registry, nil)
+
+	env.session.Push(insights.RealtimeEvent{
+		Type:     insights.RealtimeEventToolCall,
+		CallID:   "call-1",
+		ToolName: "whiteboard_write_content",
+		ArgsJSON: `{}`,
+	})
+
+	waitFor(t, func() bool {
+		return len(env.session.ToolResults()) == 1
+	}, "tool result sent")
+
+	result := env.session.ToolResults()[0]
+	if !result.IsError {
+		t.Fatalf("a panicking tool must fail: %+v", result)
+	}
+	if !strings.Contains(result.ResultJSON, "failed unexpectedly") {
+		t.Fatalf("the failure must reach the model: %s", result.ResultJSON)
+	}
+	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "listening after the failed tool")
 }
 
 func TestAIAgentReportOffTopicRecordsStrike(t *testing.T) {
@@ -542,7 +579,7 @@ func TestAIAgentWhiteboardSceneWithoutImageSendsContextText(t *testing.T) {
 
 	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
 		RoomId: "room",
-		Reason: "tool_request",
+		Reason: "page_change",
 		SceneGraphJson: `{"elements":[` +
 			`{"id":"ai_1","type":"text","author":"agent","text":"Prompt: write the past tense","x":0,"y":0},` +
 			`{"id":"el_1","type":"text","author":"participant","text":"I goed to school","x":0,"y":40}]}`,
@@ -583,6 +620,91 @@ func TestAIAgentWhiteboardSceneIgnoresEmptySnapshot(t *testing.T) {
 
 	if contexts, images := env.session.Contexts(), env.session.Images(); len(contexts) != 0 || len(images) != 0 {
 		t.Fatalf("empty snapshot must be ignored, got %d contexts and %d images", len(contexts), len(images))
+	}
+}
+
+// The client pushes the snapshot back right after whiteboard_capture_snapshot / notepad_read already
+// returned the same data as the tool result, so the passive copy must not be delivered at all.
+func TestAIAgentToolRequestSnapshotWithoutImageSendsNothing(t *testing.T) {
+	for _, reason := range []string{"tool_request", "notepad_read"} {
+		env := newAgentTestEnv(t, nil, nil)
+
+		if err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+			RoomId: "room",
+			Reason: reason,
+			SceneGraphJson: `{"elements":[` +
+				`{"id":"ai_1","type":"text","author":"agent","text":"Prompt: write the past tense","x":0,"y":0},` +
+				`{"id":"el_1","type":"text","author":"participant","text":"I goed to school","x":0,"y":40}]}`,
+		}); err != nil {
+			t.Fatalf("%s: handle whiteboard scene: %v", reason, err)
+		}
+
+		if contexts, images := env.session.Contexts(), env.session.Images(); len(contexts) != 0 || len(images) != 0 {
+			t.Fatalf("%s: duplicated tool result was delivered again, got %d contexts and %d images", reason, len(contexts), len(images))
+		}
+	}
+}
+
+// With an image the pixels are still the only copy the model gets, but the caption only frames them.
+func TestAIAgentToolRequestSnapshotImageSendsShortCaption(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	sceneGraph := `{"scope":"viewport","page_bounds":{"x":-20,"y":0,"width":1200,"height":1714},"elements":[` +
+		`{"id":"ai_1","type":"text","author":"agent","text":"Prompt: write the past tense","x":10,"y":10,"width":300,"height":26},` +
+		`{"id":"el_1","type":"text","author":"participant","text":"I goed to school","x":10,"y":60,"width":200,"height":26}]}`
+
+	if err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:         "room",
+		Reason:         "tool_request",
+		WebpImage:      []byte{0x52, 0x49, 0x46, 0x46},
+		SceneGraphJson: sceneGraph,
+	}); err != nil {
+		t.Fatalf("handle whiteboard scene: %v", err)
+	}
+
+	images := env.session.Images()
+	if len(images) != 1 {
+		t.Fatalf("expected 1 image, got %d", len(images))
+	}
+	caption := images[0].Caption
+	if !strings.Contains(caption, untrustedWorkspaceTag) {
+		t.Fatalf("image caption was not framed as untrusted: %s", caption)
+	}
+	for _, unwanted := range []string{"id=", "author=", "Participant-written", "<<<", "A4 Page Bounds"} {
+		if strings.Contains(caption, unwanted) {
+			t.Errorf("image caption repeated the tool result metadata (%q): %s", unwanted, caption)
+		}
+	}
+	passive := WrapUntrustedCanvasContext("tool_request", sceneGraph, nil)
+	if len(caption) >= len(passive) {
+		t.Errorf("image caption = %d chars, want a short frame next to the %d char passive caption", len(caption), len(passive))
+	}
+	if len(caption) > 900 {
+		t.Errorf("image caption = %d chars, want the framing only", len(caption))
+	}
+}
+
+// The passive push of a participant edit still carries the element list, but no fenced JSON copy.
+func TestAIAgentParticipantEditCaptionKeepsProseWithoutJSONFence(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+
+	if err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId: "room",
+		Reason: "participant_edit",
+		SceneGraphJson: `{"elements":[` +
+			`{"id":"el_1","type":"text","author":"participant","text":"I goed to school","x":10,"y":60,"width":200,"height":26}]}`,
+	}); err != nil {
+		t.Fatalf("handle whiteboard scene: %v", err)
+	}
+
+	contexts := env.session.Contexts()
+	if len(contexts) != 1 {
+		t.Fatalf("expected 1 injected context, got %d", len(contexts))
+	}
+	if !strings.Contains(contexts[0].Text, `- [id=el_1, type=text at (10,60) w=200, h=26]: "I goed to school"`) {
+		t.Errorf("element metadata was not rendered as prose: %s", contexts[0].Text)
+	}
+	if strings.Contains(contexts[0].Text, "<<<") || strings.Contains(contexts[0].Text, ">>>") {
+		t.Errorf("the raw scene graph JSON must not be fenced into the caption: %s", contexts[0].Text)
 	}
 }
 
@@ -737,17 +859,172 @@ func TestAIAgentRegistersAndRemovesItself(t *testing.T) {
 	}
 }
 
-func TestAIAgentStopsOnSessionError(t *testing.T) {
-	env := newAgentTestEnv(t, nil, nil)
+// A mid-session provider error redials the session instead of stopping the
+// lesson, handing the new socket the conversation so far without a new greeting.
+func TestAIAgentRedialsOnSessionError(t *testing.T) {
+	next := fake.NewSession()
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+	})
+	env.agent.roomAgent = testRoomAgent()
+	env.agent.SetLearner(LearnerIdentity{UserID: "u1", UserName: "Sam"})
+	t.Cleanup(env.agent.stopWaitClockTimers)
 
-	// A terminal provider error must stop the agent without deadlocking on the
-	// event loop that reported it.
+	// The opening greeting is already spent, so the redialled session must not greet again.
+	env.agent.NotifyParticipantReady()
+	waitFor(t, func() bool {
+		env.agent.waitClock.mu.Lock()
+		defer env.agent.waitClock.mu.Unlock()
+		return env.agent.waitClock.greetingTimer != nil
+	}, "the scheduled opening greeting")
+	env.agent.waitClock.mu.Lock()
+	env.agent.stopGreetingTimerLocked()
+	env.agent.waitClock.mu.Unlock()
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "what is a quarter", Final: true})
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").TotalTranscriptTurns == 1
+	}, "the turn recorded")
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventError, Err: context.DeadlineExceeded})
+
+	waitFor(t, func() bool {
+		return env.agent.currentSession() == next
+	}, "session replaced on error")
+	select {
+	case <-env.agent.Done():
+		t.Fatal("a session error must redial instead of stopping the agent")
+	default:
+	}
+
+	env.transport.mu.Lock()
+	reconnecting := false
+	for _, state := range env.transport.states {
+		if state.GetState() == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_RECONNECTING && state.GetReason() == "error" {
+			reconnecting = true
+		}
+	}
+	env.transport.mu.Unlock()
+	if !reconnecting {
+		t.Fatal("the error redial must announce RECONNECTING with reason error")
+	}
+
+	waitFor(t, func() bool {
+		for _, injected := range next.Contexts() {
+			if strings.Contains(injected.Text, reconnectHandoffHeader) &&
+				strings.Contains(injected.Text, "participant: what is a quarter") {
+				return true
+			}
+		}
+		return false
+	}, "reconnect handoff injected")
+
+	// The per-agent greeting latch still holds, so the participant_ready cannot open a second greeting.
+	env.agent.NotifyParticipantReady()
+	env.agent.waitClock.mu.Lock()
+	timer := env.agent.waitClock.greetingTimer
+	env.agent.waitClock.mu.Unlock()
+	if timer != nil {
+		t.Fatal("the redialled session must not schedule another opening greeting")
+	}
+	for _, injected := range next.Contexts() {
+		if strings.Contains(injected.Text, "The session just started") || strings.Contains(injected.Text, "greet them warmly") {
+			t.Fatalf("the redialled session greeted again: %q", injected.Text)
+		}
+	}
+}
+
+// A provider that keeps failing fresh sessions must stop the agent instead of
+// redialling forever, as a flapping go away does.
+func TestAIAgentGivesUpWhenSessionErrorsKeepRepeating(t *testing.T) {
+	next := fake.NewSession()
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+	})
+
+	env.agent.redialMu.Lock()
+	env.agent.consecutiveRedials = maxConsecutiveRedials
+	env.agent.sessionOpenedAt = time.Now()
+	env.agent.redialMu.Unlock()
+
 	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventError, Err: context.DeadlineExceeded})
 
 	select {
 	case <-env.agent.Done():
-	case <-time.After(3 * time.Second):
-		t.Fatal("agent did not stop after a session error")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the agent must stop instead of redialling forever")
+	}
+	if env.agent.currentSession() != nil {
+		t.Error("no new session may be opened once the redial budget is spent")
+	}
+	if got := env.transport.lastStateMsg().GetReason(); got != "redial_limit" {
+		t.Errorf("stop reason = %q, want redial_limit", got)
+	}
+}
+
+// One broken provider session can report a response error, a read error and then
+// a go away; only the first disconnect event may redial.
+func TestAIAgentDuplicateProviderDisconnectEventsRedialOnce(t *testing.T) {
+	next := fake.NewSession()
+	dials := atomic.Int32{}
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) {
+			dials.Add(1)
+			return next, nil
+		}
+	})
+
+	env.session.Push(
+		insights.RealtimeEvent{Type: insights.RealtimeEventError, Err: context.DeadlineExceeded},
+		insights.RealtimeEvent{Type: insights.RealtimeEventError, Err: context.Canceled},
+		insights.RealtimeEvent{Type: insights.RealtimeEventGoAway},
+	)
+
+	waitFor(t, func() bool {
+		return env.agent.currentSession() == next
+	}, "session replaced on the first error")
+	time.Sleep(100 * time.Millisecond)
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("dials = %d, want exactly one redial for one broken session", got)
+	}
+}
+
+// An error that lands while the agent is stopping must not open a new session.
+func TestAIAgentSessionErrorWhileStoppingDoesNotRedial(t *testing.T) {
+	next := fake.NewSession()
+	dials := atomic.Int32{}
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) {
+			dials.Add(1)
+			return next, nil
+		}
+	})
+
+	// Hold the stop in teardown, so the agent is really stopping when the error lands.
+	session := &blockingCloseSession{Session: env.session, release: make(chan struct{})}
+	env.agent.sessionMu.Lock()
+	env.agent.session = session
+	env.agent.sessionMu.Unlock()
+
+	stopped := make(chan struct{})
+	go func() {
+		env.agent.Stop("room_ended")
+		close(stopped)
+	}()
+	waitFor(t, func() bool {
+		return env.agent.stopping.Load() && env.agent.ctx.Err() != nil
+	}, "the stop to start")
+
+	env.agent.loopMu.Lock()
+	loop := env.agent.loop
+	env.agent.loopMu.Unlock()
+	env.agent.handleEvent(loop, insights.RealtimeEvent{Type: insights.RealtimeEventError, Err: context.DeadlineExceeded})
+
+	close(session.release)
+	<-stopped
+
+	if got := dials.Load(); got != 0 {
+		t.Fatalf("dials = %d, a stopping agent must not redial", got)
 	}
 }
 
@@ -3207,7 +3484,7 @@ func TestAIAgentRedialDuringStopClosesTheNewSession(t *testing.T) {
 
 	redialed := make(chan struct{})
 	go func() {
-		env.agent.redial()
+		env.agent.redial("goaway")
 		close(redialed)
 	}()
 	select {

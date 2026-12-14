@@ -2,6 +2,7 @@ package insights
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 )
@@ -179,14 +180,36 @@ func (sc *ServiceConfig) GetIntOption(key string, fallback int) int {
 	if sc.Options == nil {
 		return fallback
 	}
-
-	raw := strings.TrimSpace(sc.GetOptionsString(key, fmt.Sprintf("%d", fallback)))
-	if raw == "" {
+	raw, ok := sc.Options[key]
+	if !ok {
 		return fallback
 	}
 
-	value, err := strconv.Atoi(raw)
-	if err != nil || value <= 0 {
+	var value int
+	switch v := raw.(type) {
+	case string:
+		parsed, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fallback
+		}
+		value = parsed
+	case int:
+		value = v
+	case int64:
+		value = int(v)
+		if int64(value) != v {
+			return fallback
+		}
+	case float64:
+		if v != math.Trunc(v) {
+			return fallback
+		}
+		value = int(v)
+	default:
+		return fallback
+	}
+
+	if value <= 0 {
 		return fallback
 	}
 
