@@ -785,6 +785,210 @@ func TestAIAgentSchedulesTheOpeningGreetingOnlyOnce(t *testing.T) {
 	}
 }
 
+// The provider reports participant speech only after its own VAD, so the microphone frames of a participant who
+// just started talking are the only signal a due check-in has: it waits instead of starting a generation over them.
+func TestAIAgentWaitClockCheckInDefersWhileTheParticipantSpeaks(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+	env.agent.waitClock.mu.Lock()
+	armedAt := env.agent.waitClock.armedAt
+	env.agent.waitClock.mu.Unlock()
+
+	// No provider event arrived yet, so only the speech frame itself can hold the check-in back.
+	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+	waitFor(t, func() bool {
+		return env.agent.lastParticipantSpeechAt.Load() > 0
+	}, "the participant speech frame")
+
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+
+	if hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("a check-in started a generation while the participant was speaking: %v", env.session.Contexts())
+	}
+	if idle := waitClockIdle(env.agent); idle != 0 {
+		t.Fatalf("the deferred check-in used up an idle slot, got %d", idle)
+	}
+	env.agent.waitClock.mu.Lock()
+	pending, waited, rearmedAt := env.agent.waitClock.timer != nil, env.agent.waitClock.armedDuration, env.agent.waitClock.armedAt
+	env.agent.waitClock.mu.Unlock()
+	if !pending {
+		t.Fatal("the deferred check-in was dropped instead of retried")
+	}
+	if waited != 4*time.Second {
+		t.Fatalf("the deferral changed the wait the prompt reports: %s", waited)
+	}
+	if !rearmedAt.Equal(armedAt) {
+		t.Fatalf("the deferral re-armed the wait instead of retrying it: armed at %s, was %s", rearmedAt, armedAt)
+	}
+
+	// The participant stopped, so the retry checks in as before.
+	env.agent.lastParticipantSpeechAt.Store(time.Now().Add(-3 * time.Second).UnixMilli())
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "expected wait time") || !hasWaitClockContext(env, "manage_user_wait_clock") {
+		t.Fatalf("the deferred check-in never spoke after the participant went quiet: %v", env.session.Contexts())
+	}
+	if idle := waitClockIdle(env.agent); idle != 1 {
+		t.Fatalf("the check-in did not advance the idle count, got %d", idle)
+	}
+	env.agent.waitClock.mu.Lock()
+	deferrals := env.agent.waitClock.speechDeferrals
+	env.agent.waitClock.mu.Unlock()
+	if deferrals != 0 {
+		t.Fatalf("the next window must get a fresh deferral budget, got %d", deferrals)
+	}
+}
+
+// Silence stays silent: room noise below the speech threshold must not defer the check-in at all.
+func TestAIAgentWaitClockCheckInStillFiresWhenIdleAndSilent(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.pushAudio("u1", media.PCM16Sample{50, -50})
+	waitFor(t, func() bool {
+		return len(env.session.AudioChunks()) > 0
+	}, "the room noise frame")
+	if env.agent.lastParticipantSpeechAt.Load() != 0 {
+		t.Fatal("room noise was taken for participant speech")
+	}
+
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("a silent participant was not checked in on: %v", env.session.Contexts())
+	}
+}
+
+// A microphone that never falls below the speech threshold must not silence the clock for good: the deferral
+// budget is bounded, so the check-in still speaks after it.
+func TestAIAgentWaitClockCheckInSurvivesContinuousSpeechFrames(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	for i := 0; i < maxWaitClockSpeechDeferrals; i++ {
+		env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+		env.agent.disarmWaitClockTimer()
+		env.agent.onWaitClockFired()
+	}
+	if hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("the check-in spoke inside the deferral budget: %v", env.session.Contexts())
+	}
+
+	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("a noisy microphone silenced the check-in for good: %v", env.session.Contexts())
+	}
+}
+
+// The deferred retry lives in the clock's own timer field, so Stop releases it: a session that ends while the
+// participant is still speaking never gets the check-in afterwards.
+func TestAIAgentWaitClockDeferredRetryIsReleasedByStop(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+	waitFor(t, func() bool {
+		return env.agent.lastParticipantSpeechAt.Load() > 0
+	}, "the participant speech frame")
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+
+	env.agent.waitClock.mu.Lock()
+	deferred := env.agent.waitClock.timer
+	env.agent.waitClock.mu.Unlock()
+	if deferred == nil {
+		t.Fatal("the deferral armed no retry to release")
+	}
+
+	env.agent.Stop("test_done")
+
+	env.agent.waitClock.mu.Lock()
+	retained := env.agent.waitClock.timer
+	env.agent.waitClock.mu.Unlock()
+	if retained != nil {
+		t.Fatal("the deferred retry survived the stop")
+	}
+	if deferred.Stop() {
+		t.Fatal("the deferred retry was still runnable after the stop")
+	}
+	if hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("the stopped session still checked in: %v", env.session.Contexts())
+	}
+}
+
+// A participant turn re-paces the clock, so the retry that was waiting out the grace window must give way to it
+// and the next window starts with its own deferral budget.
+func TestAIAgentWaitClockDeferredRetryGivesWayToParticipantChat(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+	waitFor(t, func() bool {
+		return env.agent.lastParticipantSpeechAt.Load() > 0
+	}, "the participant speech frame")
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+
+	env.agent.waitClock.mu.Lock()
+	deferred := env.agent.waitClock.timer
+	env.agent.waitClock.mu.Unlock()
+	if deferred == nil {
+		t.Fatal("the deferral armed no retry to release")
+	}
+
+	if err := env.agent.HandleParticipantChatMessage("u1", "Sam", "I am here, sorry"); err != nil {
+		t.Fatalf("handle participant chat message: %v", err)
+	}
+
+	env.agent.waitClock.mu.Lock()
+	retained := env.agent.waitClock.timer
+	deferrals := env.agent.waitClock.speechDeferrals
+	env.agent.waitClock.mu.Unlock()
+	if retained == deferred {
+		t.Fatal("the deferred retry stayed armed behind the participant's own turn")
+	}
+	if deferred.Stop() {
+		t.Fatal("the stale deferred retry was still runnable after the participant took the turn")
+	}
+	if deferrals != 0 {
+		t.Fatalf("the participant's turn must start a fresh deferral budget, got %d", deferrals)
+	}
+	if idle := waitClockIdle(env.agent); idle != 0 {
+		t.Fatalf("the participant's turn must reset the silence count, got %d", idle)
+	}
+	if hasWaitClockContext(env, "expected wait time") {
+		t.Fatalf("the deferred retry checked in over the participant's turn: %v", env.session.Contexts())
+	}
+}
+
 // assertNoOpeningGreeting fails when either greeting prompt reached the provider.
 func assertNoOpeningGreeting(t *testing.T, env *agentTestEnv) {
 	t.Helper()

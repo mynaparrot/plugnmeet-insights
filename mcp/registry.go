@@ -91,6 +91,10 @@ type ToolResult struct {
 	OutputJSON string
 	IsError    bool
 	Duration   time.Duration
+	// ClientFailure marks a failure that came back from the browser side of a
+	// client tool, as opposed to a local rejection (unknown tool, locked scope,
+	// invalid arguments, unmet preconditions) that the client never saw.
+	ClientFailure bool
 }
 
 // Registry holds the tools available to one room session.
@@ -141,6 +145,38 @@ func (r *Registry) HasExternalTools() bool {
 		}
 	}
 	return false
+}
+
+// pointerRules pairs a concise schema pointer with the canonical rules it
+// refers to. The whiteboard rules travel as one family: a registry whose drawing
+// declarations point at them gets all of them.
+var pointerRules = []struct {
+	pointer string
+	rules   []string
+}{
+	{whiteboardLayoutPointer, WhiteboardPromptBlocks()},
+	{expectedUserWaitPointer, []string{ExpectedUserWaitRule}},
+}
+
+// PromptRules returns the canonical rules this registry's tool declarations
+// point at, so a prompt assembled outside the locked system instruction (the
+// admin text chat) never points at a rule the model cannot read. A registry
+// without the matching tools gets nothing.
+func (r *Registry) PromptRules() []string {
+	if r == nil {
+		return nil
+	}
+	declarations, err := json.Marshal(r.Specs())
+	if err != nil {
+		return nil
+	}
+	rules := make([]string, 0, len(pointerRules))
+	for _, entry := range pointerRules {
+		if strings.Contains(string(declarations), entry.pointer) {
+			rules = append(rules, entry.rules...)
+		}
+	}
+	return rules
 }
 
 // ObserveKnowledge follows the parent room's prefetch from a session: it reads

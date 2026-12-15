@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -422,6 +423,116 @@ func TestManageBoardNavigationKeepsTheLock(t *testing.T) {
 	}
 	if room.lockCalls != locks+1 {
 		t.Fatalf("close_board must not reveal the whiteboard: %+v", room)
+	}
+}
+
+// declarations marshals every spec of a registry, so a test can read exactly
+// what the model is handed.
+func declarations(t *testing.T, reg *Registry) string {
+	t.Helper()
+	encoded, err := json.Marshal(reg.Specs())
+	if err != nil {
+		t.Fatalf("marshal specs: %v", err)
+	}
+	return string(encoded)
+}
+
+// The shared whiteboard rules are stated once in the system instruction, so the
+// declarations point at them instead of repeating them.
+func TestWhiteboardDeclarationsPointAtTheSharedRules(t *testing.T) {
+	got := declarations(t, BuildRoomToolRegistry(fullFeatures(), testDeps()))
+
+	for _, pointer := range []string{
+		whiteboardLayoutPointer, whiteboardAnchorPointer, whiteboardCoordinatePointer,
+		whiteboardShapeSizePointer, expectedUserWaitPointer,
+	} {
+		if !strings.Contains(got, pointer) {
+			t.Errorf("the declarations must point at the shared rule %q", pointer)
+		}
+	}
+
+	blocks := WhiteboardPromptBlocks()
+	for _, block := range blocks {
+		if strings.Contains(got, strings.TrimSpace(block)) {
+			t.Errorf("no declaration may repeat the shared rule %q", block)
+		}
+	}
+
+	// The guidance the pointers replace has to survive in the shared rules.
+	rules := strings.Join(blocks, " ")
+	for _, want := range []string{
+		"best-effort scene coordinate", "collisions or bounds",
+		"signed", "negative value", "printable page",
+		"creates one visual group and returns groupId", "pageBounds",
+	} {
+		if !strings.Contains(rules, want) {
+			t.Errorf("the shared whiteboard rules must keep %q: %s", want, rules)
+		}
+	}
+}
+
+// The wait rule travels once through the shared rule, so every
+// expected_user_wait_seconds property keeps its bounds and only points at it.
+func TestExpectedUserWaitPropertiesPointAtTheSharedRule(t *testing.T) {
+	count := 0
+	for _, spec := range BuildRoomToolRegistry(fullFeatures(), testDeps()).Specs() {
+		props, _ := spec.InputSchema["properties"].(map[string]any)
+		prop, ok := props["expected_user_wait_seconds"].(map[string]any)
+		if !ok {
+			continue
+		}
+		count++
+		if got, _ := prop["description"].(string); got != expectedUserWaitPointer {
+			t.Errorf("%s must point at the shared wait rule: %v", spec.Name, prop)
+		}
+		if prop["type"] != "integer" || prop["minimum"] != MinExpectedUserWaitSeconds || prop["maximum"] != MaxExpectedUserWaitSeconds {
+			t.Errorf("%s must keep the wait bounds: %v", spec.Name, prop)
+		}
+	}
+	if count != 12 {
+		t.Errorf("expected_user_wait_seconds properties = %d, want 12", count)
+	}
+
+	// The shared rule keeps every delay the properties used to spell out.
+	for _, want := range []string{
+		"read, think, reply, or complete the task in silence before you gently check in",
+		"3-6s after a greeting or quick reply", "continue automatically if they stay quiet",
+		"10-18s after explaining a diagram or asking a question",
+		"15-25s for a quiz/poll", "25-60s while they draw or write",
+		"unlock the whiteboard or notepad",
+		"extend, adjust, or cancel it as needed",
+	} {
+		if !strings.Contains(ExpectedUserWaitRule, want) {
+			t.Errorf("the shared wait rule must keep %q: %s", want, ExpectedUserWaitRule)
+		}
+	}
+}
+
+// A prompt assembled from a registry (the admin text chat) gets exactly the
+// rules the registered declarations point at, so no pointer dangles.
+func TestRegistryPromptRulesFollowTheDeclarations(t *testing.T) {
+	rules := BuildRoomToolRegistry(fullFeatures(), testDeps()).PromptRules()
+	if len(rules) != len(WhiteboardPromptBlocks())+1 {
+		t.Fatalf("rules = %d, want the whiteboard blocks plus the wait rule: %v", len(rules), rules)
+	}
+	if rules[len(rules)-1] != ExpectedUserWaitRule {
+		t.Errorf("the wait rule must travel with the pointer-bearing tools: %v", rules)
+	}
+
+	// A registry without whiteboard tools still points at the wait rule.
+	notepad := NewRegistry()
+	registerNotepadTools(notepad, testDeps())
+	if got := notepad.PromptRules(); len(got) != 1 || got[0] != ExpectedUserWaitRule {
+		t.Errorf("notepad rules = %v, want only the wait rule", got)
+	}
+
+	// A registry without pointer-bearing tools needs no rule at all.
+	if got := NewRegistry().PromptRules(); len(got) != 0 {
+		t.Errorf("empty registry rules = %v, want none", got)
+	}
+	var missing *Registry
+	if got := missing.PromptRules(); len(got) != 0 {
+		t.Errorf("nil registry rules = %v, want none", got)
 	}
 }
 

@@ -100,7 +100,13 @@ func (e *Executor) run(ctx context.Context, tool *Tool, call ToolCall, timeout t
 			}
 		}
 		result, err := e.client.CallClientTool(ctx, call, timeout)
-		return e.normalize(call, result, err, timeout)
+		out := e.normalize(call, result, err, timeout)
+		if out.IsError {
+			// The call was already dispatched to the browser, so its failure is
+			// the client's answer rather than a local rejection of the request.
+			out.ClientFailure = true
+		}
+		return out
 	}
 
 	if tool.Handler == nil {

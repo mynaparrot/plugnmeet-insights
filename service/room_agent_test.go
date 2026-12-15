@@ -1,10 +1,12 @@
 package insightsservice
 
 import (
+	"bytes"
 	"strings"
 	"sync"
 	"testing"
 
+	mediasdk "github.com/livekit/media-sdk"
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
 
@@ -494,5 +496,84 @@ func TestIsMicrophoneOpusTrack(t *testing.T) {
 				t.Fatalf("isMicrophoneOpusTrack() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+// A room that is still being constructed must not be mistaken for the roomless
+// agents the low-level tests build. The join is the first thing that can call
+// back into the AI agent (a subscribed track runs its audio task), so the room
+// agent has to be published before the join, and the participant audio that
+// arrives while the room connects has to wait for the opening greeting prompt.
+//
+// A unit test has no LiveKit server, so the join itself fails; the step that
+// publishes the room agent runs before the join is attempted, which is the
+// ordering and the gate this test guards.
+func TestAudioOfARoomUnderConstructionWaitsForTheOpeningGreeting(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	env.agent.SetLearner(LearnerIdentity{UserID: "u1", UserName: "Sam"})
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	err := env.agent.attachRoomAgent(&RoomAgentArgs{
+		Ctx: env.agent.ctx,
+		AppConf: &AppConfig{LivekitInfo: LivekitConfig{
+			Host:   "ws://127.0.0.1:1",
+			ApiKey: "test-api-key",
+			// go-jose refuses HMAC keys shorter than 32 bytes.
+			Secret: "test-secret-that-is-long-enough-for-hmac-sha256",
+		}},
+		ServiceConfig:   &insights.ServiceConfig{},
+		ProviderAccount: &insights.ProviderAccount{},
+		Logger:          testLogger(),
+		Payload: &insights.InsightsTaskPayload{
+			RoomId:                       env.agent.roomId,
+			ServiceType:                  insights.ServiceTypeAIAgent,
+			CaptureAllParticipantsTracks: true,
+		},
+		AgentUserId: env.agent.agentUserId,
+	})
+	if err == nil {
+		t.Fatal("expected the join to fail without a LiveKit server")
+	}
+	// The agent knows its room before the join, so anything the join calls back
+	// finds a session with a room instead of a roomless one.
+	if env.agent.roomAgent == nil {
+		t.Fatal("the room under construction was not published on the agent before the join")
+	}
+	if env.agent.canAcceptParticipantAudio() {
+		t.Fatal("a room under construction was treated as roomless: audio accepted before the opening greeting")
+	}
+
+	// The pipeline of a subscribed track hands its PCM to this task.
+	task := &aiAgentAudioTask{sink: env.agent.pushAudio}
+	deliver := func(sample mediasdk.PCM16Sample) {
+		t.Helper()
+		stream := make(chan mediasdk.PCM16Sample, 1)
+		stream <- sample
+		close(stream)
+		if err := task.RunAudioStream(env.agent.ctx, stream, nil, 0, env.agent.roomId, "u1", nil); err != nil {
+			t.Fatalf("deliver participant audio: %v", err)
+		}
+	}
+
+	early := mediasdk.PCM16Sample{1000, -1000}
+	deliver(early)
+	if queued := len(env.agent.inAudio); queued != 0 {
+		t.Fatalf("audio of a room under construction was queued before the opening greeting: %d chunks", queued)
+	}
+
+	env.agent.fireOpeningGreeting()
+	if !env.agent.canAcceptParticipantAudio() {
+		t.Fatal("participant audio still gated after the opening greeting prompt")
+	}
+
+	// Only the post-greeting chunk may reach the provider: the queue is FIFO, so
+	// audio that slipped in during construction would be the first chunk here.
+	afterGreeting := mediasdk.PCM16Sample{2000, -2000}
+	deliver(afterGreeting)
+	waitFor(t, func() bool {
+		return len(env.session.AudioChunks()) == 1
+	}, "participant audio forwarded after the greeting")
+	if chunks := env.session.AudioChunks(); !bytes.Equal(chunks[0], pcm16SampleToBytes(afterGreeting)) {
+		t.Fatalf("forwarded audio %v is not the post-greeting chunk", chunks[0])
 	}
 }

@@ -45,14 +45,25 @@ const WriteToolHint = "done: this action is already visible to the participant. 
 // explain the failure and keep going with the current task.
 const ErrorToolHint = "failed: retry this same tool once with corrected arguments, or briefly explain the failure and continue the current task. Do not greet, introduce yourself, restart the session, or change topic."
 
+// captureSnapshotTool reads the whiteboard scene and its optional image.
+const captureSnapshotTool = "whiteboard_capture_snapshot"
+
 // readOnlyTools hold the tools that return a payload the model needs in order to answer.
 var readOnlyTools = map[string]struct{}{
-	"notepad_read":                {},
-	"whiteboard_capture_snapshot": {},
-	"get_poll_results":            {},
-	"get_room_info":               {},
-	"fetch_external_knowledge":    {},
-	"evaluate_speech":             {},
+	"notepad_read":             {},
+	captureSnapshotTool:        {},
+	"get_poll_results":         {},
+	"get_room_info":            {},
+	"fetch_external_knowledge": {},
+	"evaluate_speech":          {},
+}
+
+// IsCaptureSnapshotTool reports whether a tool returns a whiteboard capture
+// snapshot. Its result resumes the generation that has to see the snapshot's
+// prelude (session state anchor and image caption), which arrives while the
+// call is pending.
+func IsCaptureSnapshotTool(toolName string) bool {
+	return toolName == captureSnapshotTool
 }
 
 // IsReadOnlyTool reports whether a tool only reads state, so the model must wait
@@ -111,9 +122,14 @@ type RealtimeEvent struct {
 	// Per-modality detail of the counts above, so each rate applies to the
 	// tokens it belongs to. ImageInputTokens covers image and video input, and
 	// TextOutputTokens includes the thinking tokens, which are billed as output.
-	TextInputTokens        uint32
-	AudioInputTokens       uint32
-	ImageInputTokens       uint32
+	TextInputTokens  uint32
+	AudioInputTokens uint32
+	ImageInputTokens uint32
+	// ToolUsePromptTokens is the subset of InputTokens the provider billed for
+	// tool results. It sits beside the prompt the provider reports and is
+	// already part of InputTokens, so it is a diagnostic only and must never be
+	// added to the input a second time.
+	ToolUsePromptTokens    uint32
 	CachedTextInputTokens  uint32
 	CachedAudioInputTokens uint32
 	CachedImageInputTokens uint32
@@ -254,4 +270,14 @@ type RealtimeSession interface {
 
 	// Close terminates the session and releases all resources.
 	Close() error
+}
+
+// ToolResultResumption is optionally implemented by a RealtimeSession that
+// schedules a tool result itself, so the caller can label the cost log with the
+// result that really opened a generation. A session that does not implement it
+// is assumed to resume generation after every tool result.
+type ToolResultResumption interface {
+	// TakeToolResultResumed reports whether the last SendToolResult for callID
+	// opened a generation, and forgets the call.
+	TakeToolResultResumed(callID string) bool
 }

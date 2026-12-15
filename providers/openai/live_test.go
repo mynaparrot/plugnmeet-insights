@@ -754,6 +754,9 @@ func TestLiveSessionSendToolResult(t *testing.T) {
 		t.Fatalf("newLiveSession: %v", err)
 	}
 
+	if events := liveToolCallEvents(t, s, [2]string{"call-1", "get_poll_results"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
 	if err = s.SendToolResult("call-1", "get_poll_results", `{"votes":3}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
@@ -773,6 +776,9 @@ func TestLiveSessionSendToolResult(t *testing.T) {
 		t.Fatalf("response.create not sent: %+v", events[1])
 	}
 
+	if events := liveToolCallEvents(t, s, [2]string{"call-2", "get_poll_results"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
 	if err = s.SendToolResult("call-2", "get_poll_results", "", true); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
@@ -784,6 +790,85 @@ func TestLiveSessionSendToolResult(t *testing.T) {
 	if err = s.SendToolResult("", "get_poll_results", "{}", false); err == nil {
 		t.Fatal("a tool result without a call id must fail")
 	}
+}
+
+// The resumption flag reports the settling the session already decided: only a
+// settled result that was actually sent resumes, and the reading clears it.
+func TestLiveSessionTakeToolResultResumedFollowsSettling(t *testing.T) {
+	t.Run("resuming result is reported once", func(t *testing.T) {
+		conn := &fakeLiveConn{}
+		s, err := newTestLiveSession(conn)
+		if err != nil {
+			t.Fatalf("newLiveSession: %v", err)
+		}
+
+		if events := liveToolCallEvents(t, s, [2]string{"call-1", "get_poll_results"}); len(events) != 1 {
+			t.Fatalf("unexpected tool calls: %+v", events)
+		}
+		if err = s.SendToolResult("call-1", "get_poll_results", `{"votes":3}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		sent := conn.sentEvents()
+		if len(sent) != 2 || sent[0].OfResponseItemCreate == nil || sent[1].OfResponseCreate == nil {
+			t.Fatalf("a settled result must resume with response.create: %+v", sent)
+		}
+		if !s.TakeToolResultResumed("call-1") {
+			t.Fatal("a settled result must report its resumed generation")
+		}
+		if s.TakeToolResultResumed("call-1") {
+			t.Fatal("the resumption must be reported only once")
+		}
+	})
+
+	t.Run("unsettled result waits for its siblings", func(t *testing.T) {
+		conn := &fakeLiveConn{}
+		s, err := newTestLiveSession(conn)
+		if err != nil {
+			t.Fatalf("newLiveSession: %v", err)
+		}
+
+		liveToolCallEvents(t, s,
+			[2]string{"call_1", "whiteboard_manage_board"},
+			[2]string{"call_2", "whiteboard_write_content"},
+		)
+		if err = s.SendToolResult("call_1", "whiteboard_manage_board", `{"ok":true}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		if sent := conn.sentEvents(); len(sent) != 1 || sent[0].OfResponseItemCreate == nil {
+			t.Fatalf("an unanswered sibling must withhold response.create: %+v", sent)
+		}
+		if s.TakeToolResultResumed("call_1") {
+			t.Fatal("an unsettled result must not report a resumed generation")
+		}
+
+		if err = s.SendToolResult("call_2", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		if sent := conn.sentEvents(); len(sent) != 3 || sent[2].OfResponseCreate == nil {
+			t.Fatalf("the settled batch must resume: %+v", sent)
+		}
+		if !s.TakeToolResultResumed("call_2") {
+			t.Fatal("the settled result must report its resumed generation")
+		}
+	})
+
+	t.Run("send error does not claim resumption", func(t *testing.T) {
+		conn := &fakeLiveConn{writeFail: errors.New("socket is broken")}
+		s, err := newTestLiveSession(conn)
+		if err != nil {
+			t.Fatalf("newLiveSession: %v", err)
+		}
+
+		if events := liveToolCallEvents(t, s, [2]string{"call-1", "get_poll_results"}); len(events) != 1 {
+			t.Fatalf("unexpected tool calls: %+v", events)
+		}
+		if err = s.SendToolResult("call-1", "get_poll_results", `{"votes":3}`, false); err == nil {
+			t.Fatal("send errors must be reported")
+		}
+		if s.TakeToolResultResumed("call-1") {
+			t.Fatal("a failed send must not report a resumed generation")
+		}
+	})
 }
 
 // liveToolCallEvents feeds one response that calls the given tools and returns
@@ -1175,8 +1260,9 @@ func TestLiveSessionFillerTranscriptWaitsForDelegation(t *testing.T) {
 	}
 }
 
-// A failed response abandons its tool turn, so a later tool result must not be
-// blocked by calls that can never be answered.
+// A failed response abandons its tool turn: its calls can never be answered, so
+// a late result is dropped instead of resuming a turn that is over, and the next
+// turn must not be blocked by them.
 func TestLiveSessionFailedResponseResetsToolTurn(t *testing.T) {
 	conn := &fakeLiveConn{}
 	s, err := newTestLiveSession(conn)
@@ -1199,8 +1285,56 @@ func TestLiveSessionFailedResponseResetsToolTurn(t *testing.T) {
 	if err = s.SendToolResult("call_1", "whiteboard_manage_board", `{"ok":true}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
+	if events := conn.sentEvents(); len(events) != 0 {
+		t.Fatalf("a stale result for a dropped tool turn must be skipped: %+v", events)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("a skipped result must not emit events: %+v", events)
+	}
+	if s.TakeToolResultResumed("call_1") {
+		t.Fatal("a skipped result must not report a resumed generation")
+	}
+
+	// The dropped turn must not block a call the session really waits on.
+	if events := liveToolCallEvents(t, s, [2]string{"call_2", "whiteboard_manage_board"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
+	if err = s.SendToolResult("call_2", "whiteboard_manage_board", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
 	if events := conn.sentEvents(); len(events) != 2 || events[1].OfResponseCreate == nil {
-		t.Fatalf("a dropped tool turn must not block the next result: %+v", events)
+		t.Fatalf("the next tool turn must resume the conversation: %+v", events)
+	}
+}
+
+func TestLiveSessionSkipsResultForUnknownCall(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	if err = s.SendToolResult("call_gone", "get_poll_results", `{"votes":3}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if events := conn.sentEvents(); len(events) != 0 {
+		t.Fatalf("a result for an unknown call must be skipped: %+v", events)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("a skipped result must not emit events: %+v", events)
+	}
+	if s.TakeToolResultResumed("call_gone") {
+		t.Fatal("a skipped result must not report a resumed generation")
+	}
+
+	if events := liveToolCallEvents(t, s, [2]string{"call_1", "get_poll_results"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
+	if err = s.SendToolResult("call_1", "get_poll_results", `{"votes":3}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if events := conn.sentEvents(); len(events) != 2 || events[1].OfResponseCreate == nil {
+		t.Fatalf("the genuine pending call must resume the conversation: %+v", events)
 	}
 }
 

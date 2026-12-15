@@ -25,6 +25,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights/mcp"
 	insightsmedia "github.com/mynaparrot/plugnmeet-insights/media"
 	avatarservice "github.com/mynaparrot/plugnmeet-insights/providers/avatar"
+	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 )
 
 const (
@@ -377,11 +378,66 @@ type AIAgent struct {
 	// Its turn-complete is silent and must not advance the anchor cadence.
 	toolTurn atomic.Bool
 
+	// whiteboardRetries bounds a whiteboard mutation that keeps failing in the
+	// browser, so a repeated identical call cannot loop for the whole turn.
+	whiteboardRetries whiteboardRetryGuard
+
+	// captureMu guards the reconciliation between a whiteboard_capture_snapshot
+	// tool call and the whiteboard_scene snapshot the client sends beside it.
+	captureMu            sync.Mutex
+	captureCalls         map[string]struct{}
+	pendingCaptureScenes []*plugnmeet.AIAgentWhiteboardSceneMsg
+	captureOutcomes      []captureToolOutcome
+
 	// participantAudioActive marks participant speech the provider reported but has not closed yet. Speech start
 	// arrives as a barge-in, long before the final transcript, so a background prompt must already give way there.
-	// The frames between the microphone and the provider's own VAD event are unknowable here, so that short window
-	// stays uncovered.
 	participantAudioActive atomic.Bool
+	// lastParticipantSpeechAt is the UnixMilli of the last participant speech frame heard from the microphone,
+	// covering the frames before the provider's own VAD event so the wait clock does not start a check-in into speech.
+	lastParticipantSpeechAt atomic.Int64
+
+	// triggerMu guards lastTrigger, the cause of the generation that has not
+	// billed yet, and deferredTrigger, the cause waiting behind it for the
+	// following billed generation.
+	triggerMu       sync.Mutex
+	lastTrigger     string
+	deferredTrigger string
+	// usageSeq counts the generations the cost log reported.
+	usageSeq atomic.Uint64
+	// turnSeq counts the completed model turns, and usageTurn is the 1-based
+	// turn the next usage report belongs to. lastBilledTurn is the highest turn
+	// a usage report was already billed for, so TurnComplete can tell a provider
+	// that reports usage before it (next turn) from one that reports it in the
+	// same message after it (just-closed turn).
+	turnSeq        atomic.Uint64
+	usageTurn      atomic.Uint64
+	lastBilledTurn atomic.Uint64
+	// contextCompressionTrigger is the token count at which Gemini Live
+	// compresses its context window; zero disables the passive session-state
+	// anchor on every other provider.
+	contextCompressionTrigger int64
+	// contextStateMu guards the passive session-state anchor bookkeeping. The
+	// pre-compression and pre-payload dedup state is separate from the
+	// post-compression repair, so a repair anchor can never suppress a fresh
+	// pre-payload anchor.
+	contextStateMu         sync.Mutex
+	lastPromptTokens       uint32
+	lastPromptTokensSet    bool
+	promptReportSeq        uint64
+	preAnchorSent          bool
+	prePayloadAnchorSet    bool
+	prePayloadAnchorSeq    uint64
+	prePayloadAnchorTokens uint32
+	// usageBaseline is the usage the session inherited from the earlier session
+	// of the room, taken when its state was seeded, so the session delta reports
+	// only what this session added. It is written once while the agent is built,
+	// before any loop runs, and a provider redial keeps using it: a redial is
+	// the same agent session.
+	usageBaseline insightsstore.AIAgentSessionTelemetry
+	// The envelope* fields cache the static prompt sizes the session resends.
+	envelopeInstructionChars int
+	envelopeToolsCount       int
+	envelopeToolsChars       int
 
 	sessionTimer *time.Timer
 	started      atomic.Bool
@@ -517,6 +573,9 @@ type aiAgentCoreArgs struct {
 	// SessionOptions is the provider session options whose tool list is filled
 	// once every tool is registered; nil when no provider session is opened.
 	SessionOptions *insights.RealtimeSessionOptions
+	// ProviderType is the realtime provider of the session, so provider-specific
+	// context behavior (the Gemini Live compression anchor) stays off elsewhere.
+	ProviderType insights.ProviderType
 }
 
 // newAIAgentSpeechEvalProvider builds the provider that serves evaluate_speech,
@@ -714,6 +773,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		Avatar:            args.Avatar,
 		EstimateCost:      args.EstimateCost,
 		SessionOptions:    opts,
+		ProviderType:      args.ServiceConfig.Provider,
 	})
 	if err != nil {
 		return nil, err
@@ -728,7 +788,10 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	payload.AgentName = &displayName
 
 	// Step 1: the agent joins LiveKit first, so its identity is registered before anything else is dialed.
-	roomAgent, err := newRoomAgent(&RoomAgentArgs{
+	// The room agent is published on the agent before it connects, so a track
+	// callback that fires while the room is still joining already finds the
+	// agent it belongs to.
+	if err := agent.attachRoomAgent(&RoomAgentArgs{
 		Ctx:             agent.ctx,
 		AppConf:         args.AppConf,
 		NatsConn:        args.NatsConn,
@@ -740,11 +803,11 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		Logger:          log,
 		Payload:         payload,
 		AgentUserId:     agent.agentUserId,
-	}, &aiAgentAudioTask{sink: agent.pushAudio})
-	if err != nil {
+	}); err != nil {
 		agent.close()
 		return nil, fmt.Errorf("ai agent: failed to join the room: %w", err)
 	}
+	roomAgent := agent.roomAgent
 
 	// Step 2: open the voice path. With an avatar this dials the avatar provider immediately, so the avatar worker boots
 	// and joins the same room while the realtime session is still being opened.
@@ -766,7 +829,6 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	agent.session = session
 
 	// Step 4: wire the runtime and start the loops.
-	agent.roomAgent = roomAgent
 	agent.publisher = publisher
 	// Published before the knowledge warmup so a participant_ready that arrives
 	// while it runs still finds the agent in this process.
@@ -781,6 +843,24 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	}()
 
 	return agent, nil
+}
+
+// attachRoomAgent builds the room agent of this AI agent and connects it to the
+// room. It is published before the join, so a track callback or audio pipeline
+// that starts while the room is still connecting already finds the session it
+// belongs to: with the room attached, canAcceptParticipantAudio keeps
+// participants' microphone frames away from the provider until the opening
+// greeting prompt is sent, instead of mistaking the startup window for an agent
+// built without a room. A failed join leaves the room unjoined, so the room
+// agent's cancelled context is all the cleanup there is.
+func (a *AIAgent) attachRoomAgent(args *RoomAgentArgs) error {
+	roomAgent, err := prepareRoomAgent(args, &aiAgentAudioTask{sink: a.pushAudio})
+	if err != nil {
+		return err
+	}
+	a.roomAgent = roomAgent
+
+	return roomAgent.connect()
 }
 
 // prepareKnowledge warms the configured knowledge sources before the agent starts
@@ -1042,6 +1122,11 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		agent.resuming = true
 		agent.seedStateFromTelemetry(prev)
 	}
+	agent.usageTurn.Store(1)
+	// The counters the seeding just restored are the earlier room usage. Keeping
+	// them as the baseline lets the closing session delta report only what this
+	// session added, over the same cumulative totals everything else reports.
+	agent.usageBaseline = agent.TelemetrySnapshot("")
 
 	// The sentinel tool is declared to the provider and handled inline by the loop.
 	registry.Register(reportOffTopicTool(guard))
@@ -1050,6 +1135,12 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 	// snapshot must happen only after every registration above.
 	if args.SessionOptions != nil {
 		args.SessionOptions.Tools = registry.Specs()
+		agent.cacheStaticEnvelope(args.SessionOptions)
+	}
+	// Only Gemini Live compresses its sliding context window, so the passive
+	// session-state anchor stays off for every other provider.
+	if args.ProviderType == insights.ProviderGoogle {
+		agent.contextCompressionTrigger = google.LiveContextCompressionTriggerTokens()
 	}
 	agent.executor = mcp.NewExecutor(mcp.ExecutorOptions{
 		Registry:    registry,
@@ -1134,6 +1225,8 @@ func (a *AIAgent) Start() {
 		return
 	}
 	registerActiveAIAgent(a)
+	// The envelope is what every generation of this session resends.
+	a.logStaticEnvelope()
 	// An empty end reason marks this as the opening snapshot, so a crash still
 	// leaves the session's identity and topic behind.
 	a.persistTelemetry("")
@@ -1156,7 +1249,8 @@ func (a *AIAgent) Start() {
 	// so the agent continues it instead of introducing itself again.
 	if a.resuming {
 		if handoff := a.buildReconnectHandoff(); handoff != "" {
-			if err := a.sendContextText(handoff); err != nil {
+			a.noteGenerationTrigger("resume")
+			if err := a.sendContextText("resume_handoff", handoff); err != nil {
 				a.logger.WithError(err).Debug("ai agent: failed to inject the reconnect handoff")
 			}
 		}
@@ -1234,6 +1328,9 @@ func (a *AIAgent) Stop(reason string) {
 	// Flush before logUsage so the stored snapshot matches what is logged.
 	a.persistTelemetry(reason)
 	a.logUsage()
+	// The cumulative line above repeats the usage a resumed session inherited;
+	// the delta names what this session itself spent.
+	a.logSessionDelta()
 
 	if a.onStopped != nil {
 		a.onStopped(reason)
@@ -1319,7 +1416,8 @@ func (a *AIAgent) Resume() error {
 		return nil
 	}
 	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
-	return a.sendContextText(BuildTopicAnchorMessageWithProgress(a.boundary, a.guard.TurnCount(), a.guard.ActivityProgress()))
+	a.noteGenerationTrigger("resume")
+	return a.sendContextText("topic_anchor", BuildTopicAnchorMessageWithProgress(a.boundary, a.guard.TurnCount(), a.guard.ActivityProgress()))
 }
 
 // Status reports the current runtime state of the agent.

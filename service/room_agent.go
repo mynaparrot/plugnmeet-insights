@@ -94,7 +94,10 @@ type RoomAgent struct {
 	store           *insightsstore.Store
 	broadcaster     RoomBroadcaster
 	payload         *insights.InsightsTaskPayload
-	derivedE2EEKey  []byte // Stores the derived E2EE key for the room
+	// agentUserId is the identity connect joins the room with, empty when one is
+	// generated per connection.
+	agentUserId    string
+	derivedE2EEKey []byte // Stores the derived E2EE key for the room
 
 	synthesisTask *TranscriptionSynthesisTask
 
@@ -159,9 +162,27 @@ func NewRoomAgent(args *RoomAgentArgs) (*RoomAgent, error) {
 	return newRoomAgent(args, nil)
 }
 
-// newRoomAgent connects a RoomAgent to the LiveKit room. When task is nil, a task is created from the payload's service type;
+// newRoomAgent creates and connects a RoomAgent to the LiveKit room. When task is nil, a task is created from the payload's service type;
 // callers that own the task (the AI agent) pass it in so their own audio pipeline runs unchanged.
+// Construction and connection are separate steps, so a caller that has to know
+// the agent before the room can call it back (the AI agent) can publish it
+// between them.
 func newRoomAgent(args *RoomAgentArgs, task insights.Task) (*RoomAgent, error) {
+	agent, err := prepareRoomAgent(args, task)
+	if err != nil {
+		return nil, err
+	}
+	if err := agent.connect(); err != nil {
+		return nil, err
+	}
+
+	return agent, nil
+}
+
+// prepareRoomAgent builds a RoomAgent for args without talking to LiveKit, so
+// the caller can publish it before connect lets any room callback or audio
+// pipeline start.
+func prepareRoomAgent(args *RoomAgentArgs, task insights.Task) (*RoomAgent, error) {
 	ctx, cancel := context.WithCancel(args.Ctx)
 	log := args.Logger.WithFields(logrus.Fields{
 		"service":     "room-agent",
@@ -204,6 +225,7 @@ func newRoomAgent(args *RoomAgentArgs, task insights.Task) (*RoomAgent, error) {
 		activeUserTasks: make(map[string][]byte),
 		task:            task,
 		payload:         args.Payload,
+		agentUserId:     args.AgentUserId,
 		broadcaster:     args.Broadcaster,
 		store:           args.Store,
 	}
@@ -218,60 +240,66 @@ func newRoomAgent(args *RoomAgentArgs, task insights.Task) (*RoomAgent, error) {
 		agent.derivedE2EEKey = derivedKey
 	}
 
+	return agent, nil
+}
+
+// connect joins the LiveKit room and starts what only exists once the agent is a
+// participant. A failed join leaves the agent unconnected, so cancelling its
+// context is the whole cleanup the caller needs.
+func (a *RoomAgent) connect() error {
 	c := &plugnmeet.PlugNmeetTokenClaims{
-		RoomId:   args.Payload.RoomId,
-		UserId:   roomAgentIdentity(args.Payload, args.AgentUserId),
+		RoomId:   a.payload.RoomId,
+		UserId:   roomAgentIdentity(a.payload, a.agentUserId),
 		IsAdmin:  true,
-		IsHidden: args.Payload.HiddenAgent,
+		IsHidden: a.payload.HiddenAgent,
 	}
-	if args.Payload.AgentName != nil && *args.Payload.AgentName != "" {
-		c.Name = *args.Payload.AgentName
+	if a.payload.AgentName != nil && *a.payload.AgentName != "" {
+		c.Name = *a.payload.AgentName
 	}
 
 	// token validity can be short to 5~10 minutes as SDK will renew it periodically
-	token, err := mintRoomAgentLiveKitAccessToken(agent.conf.LivekitInfo.ApiKey, agent.conf.LivekitInfo.Secret, time.Minute*5, c)
+	token, err := mintRoomAgentLiveKitAccessToken(a.conf.LivekitInfo.ApiKey, a.conf.LivekitInfo.Secret, time.Minute*5, c)
 	if err != nil {
-		cancel()
-		return nil, err
+		a.cancel()
+		return err
 	}
 
-	agent.Room = lksdk.NewRoom(&lksdk.RoomCallback{
+	a.Room = lksdk.NewRoom(&lksdk.RoomCallback{
 		ParticipantCallback: lksdk.ParticipantCallback{
-			OnTrackPublished:    agent.onTrackPublished,
-			OnTrackSubscribed:   agent.onTrackSubscribed,
-			OnTrackUnsubscribed: agent.onTrackUnsubscribed,
-			OnTrackMuted:        agent.onTrackMuted,
-			OnTrackUnmuted:      agent.onTrackUnmuted,
+			OnTrackPublished:    a.onTrackPublished,
+			OnTrackSubscribed:   a.onTrackSubscribed,
+			OnTrackUnsubscribed: a.onTrackUnsubscribed,
+			OnTrackMuted:        a.onTrackMuted,
+			OnTrackUnmuted:      a.onTrackUnmuted,
 		},
-		OnParticipantConnected:    agent.onParticipantConnected,
-		OnParticipantDisconnected: agent.onParticipantDisconnected,
-		OnReconnected:             agent.onReconnected,
-		OnDisconnected:            agent.onDisconnected,
+		OnParticipantConnected:    a.onParticipantConnected,
+		OnParticipantDisconnected: a.onParticipantDisconnected,
+		OnReconnected:             a.onReconnected,
+		OnDisconnected:            a.onDisconnected,
 	})
 
-	if err := agent.Room.JoinWithToken(agent.conf.LivekitInfo.Host, token, lksdk.WithAutoSubscribe(false)); err != nil {
-		cancel()
-		return nil, err
+	if err := a.Room.JoinWithToken(a.conf.LivekitInfo.Host, token, lksdk.WithAutoSubscribe(false)); err != nil {
+		a.cancel()
+		return err
 	}
 
-	log.Infof("Successfully connected with room %s", args.Payload.RoomId)
+	a.logger.Infof("Successfully connected with room %s", a.payload.RoomId)
 
 	// Room-wide callers (the AI agent) never ask for activation explicitly, so
 	// subscribe participants that are already in the room. It is idempotent.
-	if args.Payload.CaptureAllParticipantsTracks {
-		agent.ActivateRoomWideTask()
+	if a.payload.CaptureAllParticipantsTracks {
+		a.ActivateRoomWideTask()
 	}
 
 	// Start the synthesis task if enabled
-	if args.Payload.EnabledTranscriptionTransSynthesis && len(args.Payload.AllowedTransLangs) > 0 {
-		err := agent.startSynthesisTask()
-		if err != nil {
-			log.WithError(err).Error("failed to start synthesis task")
+	if a.payload.EnabledTranscriptionTransSynthesis && len(a.payload.AllowedTransLangs) > 0 {
+		if err := a.startSynthesisTask(); err != nil {
+			a.logger.WithError(err).Error("failed to start synthesis task")
 			// We don't fail the whole agent, just log the error
 		}
 	}
 
-	return agent, nil
+	return nil
 }
 
 // startSynthesisTask initializes and runs the text-to-speech synthesis task if enabled.
