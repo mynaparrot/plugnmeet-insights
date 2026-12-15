@@ -16,11 +16,8 @@ import (
 // and the injected notes are, because a live model resends its whole context
 // on every generation.
 //
-// The per-generation, per-note and rolling-summary lines stay behind
-// services.ai_agent.options cost_diag, because they are only wanted while a
-// session is being audited. The session delta stays unconditional: it is the
-// one line that says what a restart in the same room actually added on top of
-// the earlier session.
+// Every line is emitted at Debug level, so the normal logger debug filter
+// decides whether a session is audited.
 
 // noteGenerationTrigger records what is about to make the model generate, so
 // the usage report that follows can name it. A cause that arrives while another
@@ -65,9 +62,6 @@ func (a *AIAgent) takeGenerationTrigger() string {
 // logContextInjected reports the size of one note handed to the provider. Only
 // the size reaches the log, never the note itself.
 func (a *AIAgent) logContextInjected(source string, chars int, triggerResponse bool, imageBytes int) {
-	if !a.costDiag {
-		return
-	}
 	fields := logrus.Fields{
 		"source":           sourceLabel(source),
 		"chars":            chars,
@@ -82,9 +76,6 @@ func (a *AIAgent) logContextInjected(source string, chars int, triggerResponse b
 // logContextSkipped records a passive note the agent did not send, so the record shows the note was
 // dropped deliberately instead of never arriving.
 func (a *AIAgent) logContextSkipped(source, reason string) {
-	if !a.costDiag {
-		return
-	}
 	a.logger.WithFields(logrus.Fields{
 		"source": sourceLabel(source),
 		"reason": reason,
@@ -94,9 +85,6 @@ func (a *AIAgent) logContextSkipped(source, reason string) {
 // logToolResultCompacted reports the raw and provider-facing sizes of a capture
 // result so live savings are measurable without logging the payload itself.
 func (a *AIAgent) logToolResultCompacted(toolName string, rawChars, providerChars int, compacted bool) {
-	if !a.costDiag {
-		return
-	}
 	a.logger.WithFields(logrus.Fields{
 		"tool":           toolName,
 		"raw_chars":      rawChars,
@@ -127,9 +115,6 @@ func (a *AIAgent) cacheStaticEnvelope(opts *insights.RealtimeSessionOptions) {
 // not provider measurements: the tokens a provider actually bills are the ones
 // in the generation usage lines.
 func (a *AIAgent) logStaticEnvelope() {
-	if !a.costDiag {
-		return
-	}
 	a.logger.WithFields(logrus.Fields{
 		"system_instruction_chars":          a.envelopeInstructionChars,
 		"system_instruction_token_estimate": a.envelopeInstructionChars / 4,
@@ -149,13 +134,10 @@ func (a *AIAgent) logGenerationUsage(ev insights.RealtimeEvent, cumulativePrompt
 		return
 	}
 	// The attribution belongs to the billed generation, so it is consumed even
-	// when the diagnostic line itself is switched off.
+	// when the log level drops the line.
 	trigger := a.takeGenerationTrigger()
 	turn := a.generationTurn()
 	a.markUsageTurnBilled(turn)
-	if !a.costDiag {
-		return
-	}
 	a.logger.WithFields(logrus.Fields{
 		"generation":                   a.usageSeq.Add(1),
 		"turn":                         turn,
@@ -204,12 +186,8 @@ func (a *AIAgent) markUsageTurnBilled(turn uint64) {
 }
 
 // logRollingSummaryUsage reports the tokens one rolling summary call spent. It is
-// a background text call, so it never appears as a generation and stays behind
-// cost_diag with the other per-call diagnostics.
+// a background text call, so it never appears as a generation.
 func (a *AIAgent) logRollingSummaryUsage(promptTokens, completionTokens uint32) {
-	if !a.costDiag {
-		return
-	}
 	if promptTokens == 0 && completionTokens == 0 {
 		return
 	}
@@ -265,7 +243,7 @@ func (a *AIAgent) logSessionDelta() {
 		"estimatedTokenCost":     roundUsageCost(tokenCost),
 		"estimatedAvatarCost":    roundUsageCost(avatarCost),
 		"estimatedTotalCost":     roundUsageCost(tokenCost + avatarCost),
-	}).Info("ai agent: session delta")
+	}).Debug("ai agent: session delta")
 }
 
 // sessionUsageDelta returns the usage one session added on top of the counters

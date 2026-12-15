@@ -412,8 +412,6 @@ type AIAgent struct {
 	turnSeq        atomic.Uint64
 	usageTurn      atomic.Uint64
 	lastBilledTurn atomic.Uint64
-	// costDiag turns the verbose cost diagnostics on; see CostDiagEnabled.
-	costDiag bool
 	// contextCompressionTrigger is the token count at which Gemini Live
 	// compresses its context window; zero disables the passive session-state
 	// anchor on every other provider.
@@ -572,9 +570,6 @@ type aiAgentCoreArgs struct {
 	Avatar *AIAgentAvatarConfig
 	// EstimateCost prices a telemetry snapshot for the live cost tracking.
 	EstimateCost func(t *insightsstore.AIAgentSessionTelemetry) (tokenCost, avatarCost float64)
-	// CostDiag turns the verbose cost diagnostics on
-	// (services.ai_agent.options.cost_diag); false keeps only the ordinary logs.
-	CostDiag bool
 	// SessionOptions is the provider session options whose tool list is filled
 	// once every tool is registered; nil when no provider session is opened.
 	SessionOptions *insights.RealtimeSessionOptions
@@ -777,7 +772,6 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		PreviousTelemetry: args.PreviousTelemetry,
 		Avatar:            args.Avatar,
 		EstimateCost:      args.EstimateCost,
-		CostDiag:          insights.CostDiagEnabled(args.ServiceConfig),
 		SessionOptions:    opts,
 		ProviderType:      args.ServiceConfig.Provider,
 	})
@@ -1096,7 +1090,6 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		store:              args.Store,
 		estimateCost:       args.EstimateCost,
 		customProvider:     args.CustomProvider,
-		costDiag:           args.CostDiag,
 		summarize:          args.Summarize,
 		summarizeWindow:    args.SummarizeWindow,
 		inAudio:            make(chan mediasdk.PCM16Sample, aiAgentInAudioBuffer),

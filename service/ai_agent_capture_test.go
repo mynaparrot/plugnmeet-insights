@@ -340,7 +340,6 @@ func TestAIAgentToolCaptureSnapshotCompactionLogsCostDiagnostics(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	pushToolCall(t, env, "call-1", mcp.ToolWhiteboardCaptureSnapshot,
 		`{"scope":"full_canvas","include_image":true,"reason":"tool_request"}`)

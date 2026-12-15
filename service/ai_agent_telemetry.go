@@ -786,7 +786,7 @@ func (a *AIAgent) logUsage() {
 		"avatarMillis":           a.avatarMillis(),
 		"avatarProvider":         a.avatarProvider,
 		"durationMs":             time.Since(a.startedAt).Milliseconds(),
-	}).Info("ai agent: session usage")
+	}).Debug("ai agent: session usage")
 }
 
 func (a *AIAgent) recordUsage(ev insights.RealtimeEvent) {

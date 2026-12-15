@@ -40,7 +40,6 @@ func TestAIAgentGenerationUsageLog(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	env.agent.noteGenerationTrigger("participant_chat")
 	env.agent.recordUsage(insights.RealtimeEvent{
@@ -118,7 +117,6 @@ func TestAIAgentSpeechDoesNotOverwritePendingTrigger(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	usage := func() {
 		env.agent.recordUsage(insights.RealtimeEvent{Type: insights.RealtimeEventUsage, InputTokens: 100, OutputTokens: 10})
@@ -177,7 +175,6 @@ func TestAIAgentToolResultTriggerFollowsScheduling(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	usage := func() {
 		env.agent.recordUsage(insights.RealtimeEvent{Type: insights.RealtimeEventUsage, InputTokens: 100, OutputTokens: 10})
@@ -231,7 +228,6 @@ func TestAIAgentLateToolResultKeepsPendingTrigger(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	usage := func(in, out uint32) insights.RealtimeEvent {
 		return insights.RealtimeEvent{Type: insights.RealtimeEventUsage, InputTokens: in, OutputTokens: out}
@@ -296,7 +292,6 @@ func TestAIAgentBargeInKeepsPendingTrigger(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	usage := func(in, out uint32) insights.RealtimeEvent {
 		return insights.RealtimeEvent{Type: insights.RealtimeEventUsage, InputTokens: in, OutputTokens: out}
@@ -339,7 +334,6 @@ func TestAIAgentBargeInKeepsPendingChatTrigger(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	usage := func(in, out uint32) insights.RealtimeEvent {
 		return insights.RealtimeEvent{Type: insights.RealtimeEventUsage, InputTokens: in, OutputTokens: out}
@@ -382,7 +376,6 @@ func TestAIAgentRollingSummaryUsageLog(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	env.agent.logRollingSummaryUsage(7, 2)
 	env.agent.logRollingSummaryUsage(0, 0)
@@ -405,7 +398,6 @@ func TestAIAgentStaticEnvelopeLog(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	env.agent.cacheStaticEnvelope(&insights.RealtimeSessionOptions{
 		SystemInstruction: strings.Repeat("i", 401),
@@ -442,7 +434,6 @@ func TestAIAgentContextInjectedLog(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	env.agent.logContextInjected("whiteboard_scene", 512, false, 2048)
 	env.agent.logContextInjected("", 64, true, 0)
@@ -470,7 +461,6 @@ func TestAIAgentContextSkippedLog(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	env.agent.logContextSkipped("whiteboard_scene", "tool_result")
 
@@ -484,10 +474,9 @@ func TestAIAgentContextSkippedLog(t *testing.T) {
 	}
 }
 
-// TestAIAgentCostDiagnosticsAreOffByDefault locks in that the verbose cost
-// diagnostics need the explicit cost_diag option: an ordinary session keeps
-// only its session usage line.
-func TestAIAgentCostDiagnosticsAreOffByDefault(t *testing.T) {
+// TestAIAgentCostDiagnosticsAlwaysLogAtDebug locks in that the cost
+// diagnostics have no configuration gate and are emitted at Debug level.
+func TestAIAgentCostDiagnosticsAlwaysLogAtDebug(t *testing.T) {
 	env := newUnstartedAgentTestEnv(t, nil, nil)
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
@@ -496,18 +485,30 @@ func TestAIAgentCostDiagnosticsAreOffByDefault(t *testing.T) {
 	env.agent.logStaticEnvelope()
 	env.agent.logContextInjected("whiteboard_scene", 512, false, 2048)
 	env.agent.logContextSkipped("whiteboard_scene", "tool_result")
+	env.agent.logToolResultCompacted("whiteboard_capture_snapshot", 100, 40, true)
 	env.agent.logRollingSummaryUsage(7, 2)
 	env.agent.noteGenerationTrigger("participant_chat")
 	env.agent.recordUsage(insights.RealtimeEvent{Type: insights.RealtimeEventUsage, InputTokens: 100, OutputTokens: 10})
-
-	if entries := hook.AllEntries(); len(entries) != 0 {
-		t.Fatalf("cost diagnostics logged with cost_diag off: %v", entries[0].Message)
-	}
-	// The session delta is the exception: it is the line that says what the
-	// session itself spent, so it stays on.
+	env.agent.logUsage()
 	env.agent.logSessionDelta()
-	if entries := entriesWithMessage(hook, "ai agent: session delta"); len(entries) != 1 {
-		t.Fatalf("session delta lines = %d, want 1", len(entries))
+
+	for _, message := range []string{
+		"ai agent: static envelope",
+		"ai agent: context injected",
+		"ai agent: context skipped",
+		"ai agent: tool result compacted",
+		"ai agent: rolling summary usage",
+		"ai agent: generation usage",
+		"ai agent: session usage",
+		"ai agent: session delta",
+	} {
+		entries := entriesWithMessage(hook, message)
+		if len(entries) != 1 {
+			t.Fatalf("%q lines = %d, want 1", message, len(entries))
+		}
+		if entries[0].Level != logrus.DebugLevel {
+			t.Errorf("%q level = %v, want debug", message, entries[0].Level)
+		}
 	}
 }
 
@@ -518,7 +519,6 @@ func TestAIAgentGenerationTurnFollowsGeminiSameMessageOrder(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	usage := func(in, out uint32) insights.RealtimeEvent {
 		return insights.RealtimeEvent{Type: insights.RealtimeEventUsage, InputTokens: in, OutputTokens: out}
@@ -558,7 +558,6 @@ func TestAIAgentGenerationTurnFollowsUsageBeforeTurnCompleteOrder(t *testing.T) 
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	usage := func(in, out uint32) insights.RealtimeEvent {
 		return insights.RealtimeEvent{Type: insights.RealtimeEventUsage, InputTokens: in, OutputTokens: out}
@@ -828,7 +827,6 @@ func TestAIAgentBackgroundPromptTriggers(t *testing.T) {
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)
 	env.agent.logger = logrus.NewEntry(logger)
-	env.agent.costDiag = true
 
 	usage := func() {
 		env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventUsage, InputTokens: 100, OutputTokens: 10})
