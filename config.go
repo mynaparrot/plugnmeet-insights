@@ -193,6 +193,31 @@ func (sc *ServiceConfig) GetIntOption(key string, fallback int) int {
 	return value
 }
 
+// GetBoolOption reads a boolean option. A YAML boolean is used as it comes in,
+// and the strings "true"/"false" are accepted too so a quoted value behaves the
+// same. Anything else falls back.
+func (sc *ServiceConfig) GetBoolOption(key string, fallback bool) bool {
+	if sc.Options == nil {
+		return fallback
+	}
+	switch v := sc.Options[key].(type) {
+	case bool:
+		return v
+	case string:
+		if parsed, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			return parsed
+		}
+	}
+	return fallback
+}
+
+// CostDiagEnabled reports whether the verbose cost diagnostics are on. They stay
+// off unless the service asks for them, so an ordinary session keeps only its
+// telemetry and its session usage line.
+func CostDiagEnabled(service *ServiceConfig) bool {
+	return service != nil && service.GetBoolOption("cost_diag", false)
+}
+
 // GetVoiceMappings safely extracts the voice mappings from the generic options map.
 func (sc *ServiceConfig) GetVoiceMappings() map[string]string {
 	mappings := make(map[string]string)

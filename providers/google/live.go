@@ -218,6 +218,69 @@ type liveTranscripts struct {
 	// once and only while the model is still composing.
 	thinking   bool
 	responding bool
+
+	// lastUsage holds the billable counts already emitted in this turn: Gemini
+	// attaches the same counts to more than one message of one generation, and
+	// billing them twice would double the generation's cost. The turn end
+	// clears it, so the next turn bills its own report even when the counts
+	// happen to be identical.
+	lastUsage *insights.RealtimeEvent
+}
+
+// usageEvent turns one usage report into the event to emit, dropping a report
+// that bills exactly the counts already emitted in the same turn. Gemini
+// repeats one report across messages of one generation (often with the modality
+// details in another order), so the comparison runs on the billable counts and
+// never drops a report that updates or adds to them.
+func (tr *liveTranscripts) usageEvent(um *genai.UsageMetadata) (insights.RealtimeEvent, bool) {
+	ev := translateUsageMetadata(um)
+	if tr.lastUsage != nil && sameUsageCounts(*tr.lastUsage, ev) {
+		return insights.RealtimeEvent{}, false
+	}
+	tr.lastUsage = &ev
+	return ev, true
+}
+
+// sameUsageCounts reports whether two usage events bill the same counters, so a
+// repeated report is dropped while a cumulative or corrected one still reaches
+// the accounting. Every billable counter the event can carry takes part in the
+// comparison, including the per-modality cache writes, so a correction of one
+// counter is never mistaken for a repeat.
+func sameUsageCounts(a, b insights.RealtimeEvent) bool {
+	return a.InputTokens == b.InputTokens &&
+		a.OutputTokens == b.OutputTokens &&
+		a.CachedInputTokens == b.CachedInputTokens &&
+		a.CacheWriteInputTokens == b.CacheWriteInputTokens &&
+		a.CacheWriteTextInputTokens == b.CacheWriteTextInputTokens &&
+		a.CacheWriteAudioInputTokens == b.CacheWriteAudioInputTokens &&
+		a.CacheWriteImageInputTokens == b.CacheWriteImageInputTokens &&
+		a.TextInputTokens == b.TextInputTokens &&
+		a.AudioInputTokens == b.AudioInputTokens &&
+		a.ImageInputTokens == b.ImageInputTokens &&
+		a.ToolUsePromptTokens == b.ToolUsePromptTokens &&
+		a.CachedTextInputTokens == b.CachedTextInputTokens &&
+		a.CachedAudioInputTokens == b.CachedAudioInputTokens &&
+		a.CachedImageInputTokens == b.CachedImageInputTokens &&
+		a.TextOutputTokens == b.TextOutputTokens &&
+		a.AudioOutputTokens == b.AudioOutputTokens &&
+		a.ThinkingOutputTokens == b.ThinkingOutputTokens &&
+		a.DelegationInputTokens == b.DelegationInputTokens &&
+		a.DelegationOutputTokens == b.DelegationOutputTokens &&
+		a.DelegationCachedInputTokens == b.DelegationCachedInputTokens &&
+		a.DelegationCacheWriteInputTokens == b.DelegationCacheWriteInputTokens &&
+		a.DelegationTextInputTokens == b.DelegationTextInputTokens &&
+		a.DelegationAudioInputTokens == b.DelegationAudioInputTokens &&
+		a.DelegationImageInputTokens == b.DelegationImageInputTokens &&
+		a.DelegationCachedTextInputTokens == b.DelegationCachedTextInputTokens &&
+		a.DelegationCachedAudioInputTokens == b.DelegationCachedAudioInputTokens &&
+		a.DelegationCachedImageInputTokens == b.DelegationCachedImageInputTokens &&
+		a.DelegationCacheWriteTextInputTokens == b.DelegationCacheWriteTextInputTokens &&
+		a.DelegationCacheWriteAudioInputTokens == b.DelegationCacheWriteAudioInputTokens &&
+		a.DelegationCacheWriteImageInputTokens == b.DelegationCacheWriteImageInputTokens &&
+		a.DelegationTextOutputTokens == b.DelegationTextOutputTokens &&
+		a.DelegationAudioOutputTokens == b.DelegationAudioOutputTokens &&
+		a.DelegationThinkingOutputTokens == b.DelegationThinkingOutputTokens &&
+		a.AudioMillis == b.AudioMillis
 }
 
 // transcriptBuffer collects the transcription fragments of one speaker.
@@ -275,12 +338,16 @@ func translateServerMessageWithState(msg *genai.LiveServerMessage, tr *liveTrans
 		events = append(events, insights.RealtimeEvent{Type: insights.RealtimeEventThinking})
 	}
 
+	// turnEnded marks the message that closes the turn, so the usage reported
+	// after it starts a new one.
+	turnEnded := false
 	if sc := msg.ServerContent; sc != nil {
 		if sc.Interrupted {
 			// The participant took the turn back, so both utterances end here.
 			endUserUtterance()
 			endAgentUtterance()
 			tr.thinking, tr.responding = false, false
+			turnEnded = true
 			events = append(events, insights.RealtimeEvent{Type: insights.RealtimeEventInterrupted})
 		}
 		// Interim input transcription arrives before the final one; both are forwarded.
@@ -328,6 +395,9 @@ func translateServerMessageWithState(msg *genai.LiveServerMessage, tr *liveTrans
 			// and the turn ended instead of leaving the state waiting.
 			endUserUtterance()
 			tr.thinking, tr.responding = false, false
+			// The turn ends here too, so the usage state starts over with the
+			// next generation.
+			turnEnded = true
 			if !sc.TurnComplete {
 				events = append(events, insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
 			}
@@ -339,6 +409,7 @@ func translateServerMessageWithState(msg *genai.LiveServerMessage, tr *liveTrans
 			tr.thinking, tr.responding = false, false
 		}
 		if sc.TurnComplete {
+			turnEnded = true
 			events = append(events, insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
 		}
 	}
@@ -367,7 +438,14 @@ func translateServerMessageWithState(msg *genai.LiveServerMessage, tr *liveTrans
 	}
 
 	if um := msg.UsageMetadata; um != nil {
-		events = append(events, translateUsageMetadata(um))
+		if ev, ok := tr.usageEvent(um); ok {
+			events = append(events, ev)
+		}
+	}
+	if turnEnded {
+		// The next turn starts a generation of its own, so its report is billed
+		// even when the counts match the one just closed.
+		tr.lastUsage = nil
 	}
 
 	if msg.GoAway != nil {
@@ -478,6 +556,7 @@ func translateUsageMetadata(um *genai.UsageMetadata) insights.RealtimeEvent {
 	ev := insights.RealtimeEvent{
 		Type:                 insights.RealtimeEventUsage,
 		InputTokens:          tokenCount(um.PromptTokenCount) + tokenCount(um.ToolUsePromptTokenCount),
+		ToolUsePromptTokens:  tokenCount(um.ToolUsePromptTokenCount),
 		OutputTokens:         tokenCount(um.ResponseTokenCount) + thinking,
 		CachedInputTokens:    tokenCount(um.CachedContentTokenCount),
 		ThinkingOutputTokens: thinking,
@@ -596,6 +675,8 @@ type liveSession struct {
 	// deferredContents holds the passive context that arrived during a turn or
 	// a tool call; it goes out once no turn and no call is running any more.
 	deferredContents []genai.LiveClientContentInput
+	// resumedCalls reports per answered call whether its result opened a turn.
+	resumedCalls map[string]bool
 }
 
 func newLiveSession(conn liveConn, logger *logrus.Entry) *liveSession {
@@ -608,6 +689,7 @@ func newLiveSession(conn liveConn, logger *logrus.Entry) *liveSession {
 		turnCalls:    make(map[string]struct{}),
 		unnarrated:   make(map[string]struct{}),
 		soloProgress: make(map[string]struct{}),
+		resumedCalls: make(map[string]bool),
 	}
 }
 
@@ -708,7 +790,9 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 }
 
 // settleToolCall forgets one answered call and reports how its result has to be
-// scheduled and whether every sibling call has settled too.
+// scheduled and whether every sibling call has settled too. A call the session no
+// longer waits on (cancelled by the provider, dropped with a failed response, or
+// answered already) reports pending=false and must not be answered.
 //
 // A bookkeeping call that stayed its turn's only call counts as unexplained even
 // when the turn spoke: the model praised the work, then saved progress, and the
@@ -727,10 +811,16 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 // that drops its call. Deciding it later would leave a window in which the call
 // is gone and no turn is active, and a passive SendClientContent arriving there
 // would go out as the model starts generating the tool answer.
-func (s *liveSession) settleToolCall(callID, toolName string, isError bool) (scheduling genai.FunctionResponseScheduling, settled bool) {
+func (s *liveSession) settleToolCall(callID, toolName string, isError bool) (scheduling genai.FunctionResponseScheduling, settled, pending bool) {
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
 
+	if _, pending = s.pendingCalls[callID]; !pending {
+		// A cancelled or stale call can no longer be answered: the provider
+		// already dropped it, so a late result must not restart a turn that is
+		// over or disturb the live batch.
+		return genai.FunctionResponseSchedulingSilent, false, false
+	}
 	delete(s.pendingCalls, callID)
 	delete(s.turnCalls, callID)
 	settled = len(s.pendingCalls) == 0
@@ -758,7 +848,7 @@ func (s *liveSession) settleToolCall(callID, toolName string, isError bool) (sch
 		// waits for that turn's TurnComplete.
 		s.turnActive = true
 	}
-	return scheduling, settled
+	return scheduling, settled, true
 }
 
 func (s *liveSession) Events() <-chan insights.RealtimeEvent {
@@ -857,8 +947,10 @@ func toolResponseScheduling(toolName string, isError, narrated, settled bool) ge
 	if !settled {
 		return genai.FunctionResponseSchedulingSilent
 	}
-	// A failure may need a retry or a spoken recovery.
-	if isError || insights.IsReadOnlyTool(toolName) || !narrated {
+	// A failure may need a retry or a spoken recovery. A successful invisible
+	// tool leaves nothing in the room to explain, so it stays silent even in a
+	// turn that did not narrate it.
+	if isError || insights.IsReadOnlyTool(toolName) || (!narrated && !insights.IsInvisibleTool(toolName)) {
 		return genai.FunctionResponseSchedulingWhenIdle
 	}
 	return genai.FunctionResponseSchedulingSilent
@@ -869,7 +961,14 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		return errors.New("google: tool result requires a tool name")
 	}
 
-	scheduling, settled := s.settleToolCall(callID, toolName, isError)
+	scheduling, settled, pending := s.settleToolCall(callID, toolName, isError)
+	if !pending {
+		s.logger.WithFields(logrus.Fields{
+			"callId": callID,
+			"tool":   toolName,
+		}).Warn("gemini live: skipping tool result for a call that is not pending")
+		return nil
+	}
 	s.logger.WithFields(logrus.Fields{
 		"callId":     callID,
 		"tool":       toolName,
@@ -894,9 +993,11 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 			// keep holding the passive context back.
 			s.clearTurnActive()
 		}
+		s.recordToolResultResumed(callID, false)
 		return err
 	}
-	if scheduling == genai.FunctionResponseSchedulingWhenIdle {
+	resumed := scheduling == genai.FunctionResponseSchedulingWhenIdle
+	if resumed {
 		s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventThinking})
 	}
 	if scheduling == genai.FunctionResponseSchedulingSilent && settled {
@@ -904,7 +1005,30 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		// during the call must not be stranded behind it.
 		s.sendDeferredContents(s.popDeferredContents())
 	}
+	s.recordToolResultResumed(callID, resumed)
 	return nil
+}
+
+// recordToolResultResumed remembers, per call, whether the result opened a turn
+// so the caller can label the generation it bills.
+func (s *liveSession) recordToolResultResumed(callID string, resumed bool) {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	if s.resumedCalls == nil {
+		s.resumedCalls = make(map[string]bool)
+	}
+	s.resumedCalls[callID] = resumed
+}
+
+// TakeToolResultResumed reports whether the result of callID resumed generation.
+func (s *liveSession) TakeToolResultResumed(callID string) bool {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	resumed := s.resumedCalls[callID]
+	delete(s.resumedCalls, callID)
+	return resumed
 }
 
 // Interrupt is a no-op: Gemini detects barge-in server side and reports it as

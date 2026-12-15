@@ -379,9 +379,39 @@ type AIAgent struct {
 
 	// participantAudioActive marks participant speech the provider reported but has not closed yet. Speech start
 	// arrives as a barge-in, long before the final transcript, so a background prompt must already give way there.
-	// The frames between the microphone and the provider's own VAD event are unknowable here, so that short window
-	// stays uncovered.
 	participantAudioActive atomic.Bool
+	// lastParticipantSpeechAt is the UnixMilli of the last participant speech frame heard from the microphone,
+	// covering the frames before the provider's own VAD event so the wait clock does not start a check-in into speech.
+	lastParticipantSpeechAt atomic.Int64
+
+	// triggerMu guards lastTrigger, the cause of the generation that has not
+	// billed yet, and deferredTrigger, the cause waiting behind it for the
+	// following billed generation.
+	triggerMu       sync.Mutex
+	lastTrigger     string
+	deferredTrigger string
+	// usageSeq counts the generations the cost log reported.
+	usageSeq atomic.Uint64
+	// turnSeq counts the completed model turns, and usageTurn is the 1-based
+	// turn the next usage report belongs to. lastBilledTurn is the highest turn
+	// a usage report was already billed for, so TurnComplete can tell a provider
+	// that reports usage before it (next turn) from one that reports it in the
+	// same message after it (just-closed turn).
+	turnSeq        atomic.Uint64
+	usageTurn      atomic.Uint64
+	lastBilledTurn atomic.Uint64
+	// costDiag turns the verbose cost diagnostics on; see CostDiagEnabled.
+	costDiag bool
+	// usageBaseline is the usage the session inherited from the earlier session
+	// of the room, taken when its state was seeded, so the session delta reports
+	// only what this session added. It is written once while the agent is built,
+	// before any loop runs, and a provider redial keeps using it: a redial is
+	// the same agent session.
+	usageBaseline insightsstore.AIAgentSessionTelemetry
+	// The envelope* fields cache the static prompt sizes the session resends.
+	envelopeInstructionChars int
+	envelopeToolsCount       int
+	envelopeToolsChars       int
 
 	sessionTimer *time.Timer
 	started      atomic.Bool
@@ -514,6 +544,9 @@ type aiAgentCoreArgs struct {
 	Avatar *AIAgentAvatarConfig
 	// EstimateCost prices a telemetry snapshot for the live cost tracking.
 	EstimateCost func(t *insightsstore.AIAgentSessionTelemetry) (tokenCost, avatarCost float64)
+	// CostDiag turns the verbose cost diagnostics on
+	// (services.ai_agent.options.cost_diag); false keeps only the ordinary logs.
+	CostDiag bool
 	// SessionOptions is the provider session options whose tool list is filled
 	// once every tool is registered; nil when no provider session is opened.
 	SessionOptions *insights.RealtimeSessionOptions
@@ -713,6 +746,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		PreviousTelemetry: args.PreviousTelemetry,
 		Avatar:            args.Avatar,
 		EstimateCost:      args.EstimateCost,
+		CostDiag:          insights.CostDiagEnabled(args.ServiceConfig),
 		SessionOptions:    opts,
 	})
 	if err != nil {
@@ -1010,6 +1044,7 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		store:              args.Store,
 		estimateCost:       args.EstimateCost,
 		customProvider:     args.CustomProvider,
+		costDiag:           args.CostDiag,
 		summarize:          args.Summarize,
 		summarizeWindow:    args.SummarizeWindow,
 		inAudio:            make(chan mediasdk.PCM16Sample, aiAgentInAudioBuffer),
@@ -1042,6 +1077,11 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		agent.resuming = true
 		agent.seedStateFromTelemetry(prev)
 	}
+	agent.usageTurn.Store(1)
+	// The counters the seeding just restored are the earlier room usage. Keeping
+	// them as the baseline lets the closing session delta report only what this
+	// session added, over the same cumulative totals everything else reports.
+	agent.usageBaseline = agent.TelemetrySnapshot("")
 
 	// The sentinel tool is declared to the provider and handled inline by the loop.
 	registry.Register(reportOffTopicTool(guard))
@@ -1050,6 +1090,7 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 	// snapshot must happen only after every registration above.
 	if args.SessionOptions != nil {
 		args.SessionOptions.Tools = registry.Specs()
+		agent.cacheStaticEnvelope(args.SessionOptions)
 	}
 	agent.executor = mcp.NewExecutor(mcp.ExecutorOptions{
 		Registry:    registry,
@@ -1134,6 +1175,8 @@ func (a *AIAgent) Start() {
 		return
 	}
 	registerActiveAIAgent(a)
+	// The envelope is what every generation of this session resends.
+	a.logStaticEnvelope()
 	// An empty end reason marks this as the opening snapshot, so a crash still
 	// leaves the session's identity and topic behind.
 	a.persistTelemetry("")
@@ -1156,7 +1199,8 @@ func (a *AIAgent) Start() {
 	// so the agent continues it instead of introducing itself again.
 	if a.resuming {
 		if handoff := a.buildReconnectHandoff(); handoff != "" {
-			if err := a.sendContextText(handoff); err != nil {
+			a.noteGenerationTrigger("resume")
+			if err := a.sendContextText("resume_handoff", handoff); err != nil {
 				a.logger.WithError(err).Debug("ai agent: failed to inject the reconnect handoff")
 			}
 		}
@@ -1234,6 +1278,9 @@ func (a *AIAgent) Stop(reason string) {
 	// Flush before logUsage so the stored snapshot matches what is logged.
 	a.persistTelemetry(reason)
 	a.logUsage()
+	// The cumulative line above repeats the usage a resumed session inherited;
+	// the delta names what this session itself spent.
+	a.logSessionDelta()
 
 	if a.onStopped != nil {
 		a.onStopped(reason)
@@ -1319,7 +1366,8 @@ func (a *AIAgent) Resume() error {
 		return nil
 	}
 	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
-	return a.sendContextText(BuildTopicAnchorMessageWithProgress(a.boundary, a.guard.TurnCount(), a.guard.ActivityProgress()))
+	a.noteGenerationTrigger("resume")
+	return a.sendContextText("topic_anchor", BuildTopicAnchorMessageWithProgress(a.boundary, a.guard.TurnCount(), a.guard.ActivityProgress()))
 }
 
 // Status reports the current runtime state of the agent.

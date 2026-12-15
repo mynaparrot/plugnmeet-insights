@@ -24,6 +24,12 @@ const (
 	openingGreetingDelay        = 500 * time.Millisecond
 	maxConsecutiveIdleCheckIns  = 2
 
+	// waitClockParticipantSpeechGrace is how long after the last participant speech frame a due check-in waits,
+	// so the prompt does not start a generation the participant is about to interrupt. It is also the retry delay.
+	waitClockParticipantSpeechGrace = 2 * time.Second
+	// maxWaitClockSpeechDeferrals bounds those retries, so a noisy microphone cannot silence the clock.
+	maxWaitClockSpeechDeferrals = 2
+
 	// countdownFallbackGrace is how long the server keeps waiting past a visible countdown's 00:00 before checking in itself,
 	// in case the browser tab was backgrounded and never sent the expiry context.
 	countdownFallbackGrace = 3 * time.Second
@@ -75,6 +81,8 @@ type aiAgentWaitClock struct {
 	armedDuration    time.Duration
 	consecutiveIdle  int
 	hasTurnCompleted bool
+	// speechDeferrals counts how often the fired clock was pushed out by participant speech.
+	speechDeferrals int
 	// The item currently in front of the participant: a check-in must stay on it
 	// instead of writing a new question while it is still unanswered.
 	activeTaskText string
@@ -502,6 +510,10 @@ func (a *AIAgent) onWaitClockFired() {
 	a.submitMu.Lock()
 	defer a.submitMu.Unlock()
 
+	if a.deferWaitClockCheckInForSpeech() {
+		a.logger.Debug("ai agent: wait clock check-in deferred, the participant is speaking")
+		return
+	}
 	if !a.canSpeakBackgroundPrompt(waitClockContextSource) {
 		return
 	}
@@ -512,11 +524,33 @@ func (a *AIAgent) onWaitClockFired() {
 	if !a.canSpeakBackgroundPrompt(waitClockContextSource) {
 		return
 	}
-	if err := a.SendProactiveContext(checkIn.prompt, waitClockContextSource); err != nil {
+	if err := a.sendProactiveContext(checkIn.prompt, waitClockContextSource, "background:"+waitClockContextSource); err != nil {
 		a.logger.WithError(err).Debug("ai agent: failed to send the wait clock check-in")
 		return
 	}
 	a.commitWaitClockCheckIn(checkIn)
+}
+
+// deferWaitClockCheckInForSpeech pushes a due check-in out while participant speech frames arrived within the
+// grace window, so the prompt does not start a generation the participant interrupts. The escalation stays
+// unspent and the armed wait is kept, so a silent participant is paced exactly as before.
+func (a *AIAgent) deferWaitClockCheckInForSpeech() bool {
+	last := a.lastParticipantSpeechAt.Load()
+	if last == 0 || time.Since(time.UnixMilli(last)) >= waitClockParticipantSpeechGrace {
+		return false
+	}
+
+	wc := &a.waitClock
+	wc.mu.Lock()
+	defer wc.mu.Unlock()
+	if wc.speechDeferrals >= maxWaitClockSpeechDeferrals {
+		return false
+	}
+	wc.speechDeferrals++
+	a.stopWaitClockTimerLocked()
+	// armedAt and armedDuration stay, so the retry reports the wait the clock was armed with.
+	wc.timer = time.AfterFunc(waitClockParticipantSpeechGrace, a.onWaitClockFired)
+	return true
 }
 
 // waitClockCheckInStep is the escalation a check-in stands for.
@@ -612,6 +646,8 @@ func (a *AIAgent) commitWaitClockCheckIn(checkIn waitClockCheckIn) {
 	// The clock has fired, so no countdown is pacing the turn any more — also true
 	// when this was the fallback of a countdown the browser never closed.
 	wc.countdownUntil = time.Time{}
+	// The check-in really spoke, so the next window gets its own deferral budget.
+	wc.speechDeferrals = 0
 	if wc.activitySeq != checkIn.activitySeq {
 		a.logger.Debug("ai agent: newer activity outpaced the wait clock check-in, its idle slot stays unused")
 		return
@@ -676,6 +712,7 @@ func (a *AIAgent) onWaitClockUserSpeech() {
 	wc.greetingWindow = false
 	wc.activitySeq++
 	wc.consecutiveIdle = 0
+	wc.speechDeferrals = 0
 	if wc.activeTaskText != "" {
 		wc.participantSpokeSinceItem = true
 	}
@@ -821,7 +858,13 @@ func (a *AIAgent) sendBackgroundPrompt(prompt, source string, opening bool) (boo
 		a.logger.WithField("source", source).Debug("ai agent: opening greeting abandoned, the conversation already started")
 		return false, nil
 	}
-	return true, a.SendProactiveContext(prompt, source)
+	// The greeting and the clock's own prompts report as background, so the cost log
+	// tells them apart from the notes the host injects.
+	trigger := "background:" + sourceLabel(source)
+	if opening {
+		trigger = "background:greeting"
+	}
+	return true, a.sendProactiveContext(prompt, source, trigger)
 }
 
 // stopWaitClockTimers releases both timers when the session ends.

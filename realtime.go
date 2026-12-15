@@ -111,9 +111,14 @@ type RealtimeEvent struct {
 	// Per-modality detail of the counts above, so each rate applies to the
 	// tokens it belongs to. ImageInputTokens covers image and video input, and
 	// TextOutputTokens includes the thinking tokens, which are billed as output.
-	TextInputTokens        uint32
-	AudioInputTokens       uint32
-	ImageInputTokens       uint32
+	TextInputTokens  uint32
+	AudioInputTokens uint32
+	ImageInputTokens uint32
+	// ToolUsePromptTokens is the subset of InputTokens the provider billed for
+	// tool results. It sits beside the prompt the provider reports and is
+	// already part of InputTokens, so it is a diagnostic only and must never be
+	// added to the input a second time.
+	ToolUsePromptTokens    uint32
 	CachedTextInputTokens  uint32
 	CachedAudioInputTokens uint32
 	CachedImageInputTokens uint32
@@ -254,4 +259,14 @@ type RealtimeSession interface {
 
 	// Close terminates the session and releases all resources.
 	Close() error
+}
+
+// ToolResultResumption is optionally implemented by a RealtimeSession that
+// schedules a tool result itself, so the caller can label the cost log with the
+// result that really opened a generation. A session that does not implement it
+// is assumed to resume generation after every tool result.
+type ToolResultResumption interface {
+	// TakeToolResultResumed reports whether the last SendToolResult for callID
+	// opened a generation, and forgets the call.
+	TakeToolResultResumed(callID string) bool
 }

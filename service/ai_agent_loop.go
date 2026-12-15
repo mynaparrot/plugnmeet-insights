@@ -18,6 +18,9 @@ func (a *AIAgent) pushAudio(userID string, sample mediasdk.PCM16Sample) {
 	if !a.canAcceptParticipantAudio() {
 		return
 	}
+	if isSpeechFrame(sample) {
+		a.lastParticipantSpeechAt.Store(time.Now().UnixMilli())
+	}
 	a.speech.add(userID, sample)
 	select {
 	case a.inAudio <- sample:
@@ -73,7 +76,25 @@ func (a *AIAgent) readEventLoop(loop *aiAgentLoop) {
 	}
 }
 
+// marksTurnActivity reports whether the event belongs to a model turn, so a
+// usage report that follows it names the current turn instead of the previous
+// one.
+func marksTurnActivity(eventType insights.RealtimeEventType) bool {
+	switch eventType {
+	case insights.RealtimeEventThinking,
+		insights.RealtimeEventAudioDelta,
+		insights.RealtimeEventTranscriptUser,
+		insights.RealtimeEventTranscriptAgent,
+		insights.RealtimeEventInterrupted:
+		return true
+	}
+	return false
+}
+
 func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.RealtimeEvent) {
+	if marksTurnActivity(ev.Type) {
+		a.usageTurn.Store(a.turnSeq.Load() + 1)
+	}
 	switch ev.Type {
 	case insights.RealtimeEventAudioDelta:
 		if a.paused.Load() || len(ev.AudioPCM24k) == 0 {
@@ -97,6 +118,9 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		// The provider reports the participant's speech start as a barge-in, well before STT finalizes: the lesson is
 		// paced from here and no background prompt may speak over them.
 		a.noteParticipantSpeechStarted()
+		// A barge-in is a cause of a generation, but it must not relabel an
+		// explicit cause that is still waiting to be billed.
+		a.noteGenerationTriggerIfEmpty("participant_speech")
 		// Barge-in: every queued millisecond is a UX bug.
 		if a.publisher != nil {
 			a.publisher.Flush()
@@ -108,6 +132,7 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		}
 
 	case insights.RealtimeEventTranscriptUser:
+		a.noteGenerationTriggerIfEmpty("participant_speech")
 		a.recordUserTranscript(ev)
 
 	case insights.RealtimeEventTranscriptAgent:
@@ -121,6 +146,15 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		}
 
 	case insights.RealtimeEventTurnComplete:
+		// The turn is over. A provider that delivers TurnComplete before its
+		// same-message UsageMetadata still owns this turn's report; one that
+		// already reported its usage before TurnComplete is done with the turn.
+		turn := a.turnSeq.Add(1)
+		if a.lastBilledTurn.Load() >= turn {
+			a.usageTurn.Store(turn + 1)
+		} else {
+			a.usageTurn.Store(turn)
+		}
 		// Defensive: a provider that completes the turn without closing the speech segment with THINKING must not keep
 		// background prompts switched off.
 		a.participantAudioActive.Store(false)
@@ -142,7 +176,7 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 			return
 		}
 		if inject, anchor := a.guard.OnTurnComplete(); inject {
-			if err := a.sendContextText(anchor); err != nil {
+			if err := a.sendContextText("topic_anchor", anchor); err != nil {
 				a.logger.WithError(err).Debug("ai agent: failed to inject the topic anchor")
 			}
 		}
@@ -287,10 +321,15 @@ func (a *AIAgent) redial() {
 		a.readEventLoop(loop)
 	}()
 
+	// The dialled session resends the same envelope, so the cost log repeats it.
+	a.logStaticEnvelope()
+
 	// The participant keeps talking after the provider reconnected, so the new
 	// socket opens with the conversation so far. The system instruction is left
 	// untouched, so its cached prefix and the tools still hit the cache.
 	if handoff := a.buildReconnectHandoff(); handoff != "" {
+		a.noteGenerationTrigger("reconnect")
+		a.logContextInjected("reconnect_handoff", len(handoff), false, 0)
 		if err := session.SendContextText("user", handoff, false); err != nil {
 			a.logger.WithError(err).Debug("ai agent: failed to inject the reconnect handoff")
 		} else if guide := a.knowledgeSourceGuide(a.ctx); guide != "" {
@@ -322,7 +361,7 @@ func (a *AIAgent) currentSession() insights.RealtimeSession {
 	return a.session
 }
 
-func (a *AIAgent) sendContextText(text string) error {
+func (a *AIAgent) sendContextText(source, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
@@ -330,6 +369,7 @@ func (a *AIAgent) sendContextText(text string) error {
 	if session == nil {
 		return errors.New("ai agent: no active session")
 	}
+	a.logContextInjected(source, len(text), false, 0)
 	return session.SendContextText("user", text, false)
 }
 

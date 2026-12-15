@@ -61,14 +61,23 @@ func (a *AIAgent) SendContext(text, source string) error {
 	if frame == "" {
 		return nil
 	}
-	return a.sendContextText(frame)
+	return a.sendContextText(source, frame)
 }
 
 // SendProactiveContext injects a server-side event and asks the provider to respond immediately.
 func (a *AIAgent) SendProactiveContext(text, source string) error {
+	return a.sendProactiveContext(text, source, "")
+}
+
+// sendProactiveContext carries the cost-log trigger of the caller: an empty
+// trigger falls back to the proactive source.
+func (a *AIAgent) sendProactiveContext(text, source, trigger string) error {
 	frame := systemContextFrame(text, source)
 	if frame == "" {
 		return nil
+	}
+	if trigger == "" {
+		trigger = "proactive:" + sourceLabel(source)
 	}
 	// A burst of server notes must not force a model turn each: the rest still reaches the record,
 	// just without asking for a reply.
@@ -84,6 +93,8 @@ func (a *AIAgent) SendProactiveContext(text, source string) error {
 	if source != waitClockContextSource {
 		a.onWaitClockExternalActivity()
 	}
+	a.noteGenerationTrigger(trigger)
+	a.logContextInjected(source, len(frame), true, 0)
 	if err := session.SendContextText("user", frame, true); err != nil {
 		return err
 	}
@@ -132,6 +143,7 @@ func (a *AIAgent) HandleWhiteboardScene(msg *plugnmeet.AIAgentWhiteboardSceneMsg
 	}
 	caption := WrapUntrustedCanvasContext(msg.GetReason(), msg.GetSceneGraphJson(), nil)
 	if !hasImage {
+		a.logContextInjected("whiteboard_scene", len(caption), false, 0)
 		return session.SendContextText("user", caption, false)
 	}
 	if !hasSceneGraph {
@@ -139,6 +151,7 @@ func (a *AIAgent) HandleWhiteboardScene(msg *plugnmeet.AIAgentWhiteboardSceneMsg
 		// would have to guess ids and coordinates from pixels.
 		caption += "\n\nNote: this snapshot arrived without element metadata, so element ids, text, and exact coordinates are unknown. Do not guess coordinates; call whiteboard_capture_snapshot with include_image=false first."
 	}
+	a.logContextInjected("whiteboard_scene", len(caption), false, len(msg.GetWebpImage()))
 	return session.SendImage("image/webp", msg.GetWebpImage(), caption)
 }
 
@@ -164,7 +177,10 @@ func (a *AIAgent) HandleParticipantChatMessage(userID, userName, text string) er
 	// The message is submitted under the submission mutex, and its turn starts before the mutex is released, so a
 	// background prompt either got there first or sees the agent busy and never answers over the participant.
 	a.submitMu.Lock()
-	if err := session.SendContextText("user", WrapUntrustedParticipantChatMessage(userID, userName, text), true); err != nil {
+	frame := WrapUntrustedParticipantChatMessage(userID, userName, text)
+	a.noteGenerationTrigger("participant_chat")
+	a.logContextInjected("participant_chat", len(frame), true, 0)
+	if err := session.SendContextText("user", frame, true); err != nil {
 		// The message never reached the model, so the turn stays with nobody: no state change, no transcript
 		// entry, and the participant may try again once the interval passed.
 		a.submitMu.Unlock()
@@ -258,9 +274,29 @@ func (a *AIAgent) sendToolResult(session insights.RealtimeSession, callID, toolN
 		a.logger.WithFields(logrus.Fields{"callId": callID, "tool": toolName}).Warn("ai agent: cannot send tool result, no active session")
 		return
 	}
-	if err := session.SendToolResult(callID, toolName, res.OutputJSON, res.IsError); err != nil {
+	err := session.SendToolResult(callID, toolName, res.OutputJSON, res.IsError)
+	if err != nil {
 		a.logger.WithError(err).WithFields(logrus.Fields{"callId": callID, "tool": toolName}).Warn("ai agent: failed to send the tool result")
 	}
+	resumed := err == nil
+	if r, ok := session.(insights.ToolResultResumption); ok {
+		resumed = r.TakeToolResultResumed(callID) && resumed
+	}
+	if resumed {
+		// Only a result that actually opens a generation names it: a silent
+		// result claims no cause, and a resuming one waits behind a pending cause
+		// instead of relabelling the generation that requested the tool.
+		a.noteGenerationTrigger(toolResultTrigger(toolName, res.IsError))
+	}
+}
+
+// toolResultTrigger names the generation a tool result opens.
+func toolResultTrigger(toolName string, isError bool) string {
+	trigger := "tool_result:" + toolName
+	if isError {
+		trigger += ":error"
+	}
+	return trigger
 }
 
 // reportOffTopicTool declares the silent sentinel tool. The event loop already

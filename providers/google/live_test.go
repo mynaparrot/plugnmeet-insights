@@ -550,6 +550,9 @@ func TestTranslateUsageMetadata(t *testing.T) {
 	if ev.InputTokens != 108 || ev.OutputTokens != 25 || ev.CachedInputTokens != 40 {
 		t.Errorf("totals = (%d, %d, %d), want (108, 25, 40)", ev.InputTokens, ev.OutputTokens, ev.CachedInputTokens)
 	}
+	if ev.ToolUsePromptTokens != 8 {
+		t.Errorf("tool use prompt tokens = %d, want 8", ev.ToolUsePromptTokens)
+	}
 	if ev.TextInputTokens != 68 || ev.AudioInputTokens != 25 || ev.ImageInputTokens != 15 {
 		t.Errorf("input split = (%d, %d, %d), want (68, 25, 15)",
 			ev.TextInputTokens, ev.AudioInputTokens, ev.ImageInputTokens)
@@ -570,6 +573,319 @@ func TestTranslateUsageMetadata(t *testing.T) {
 	}
 	if text.AudioInputTokens != 0 || text.ImageInputTokens != 0 || text.ThinkingOutputTokens != 0 {
 		t.Errorf("a text turn must not report audio, image or thinking tokens: %+v", text)
+	}
+}
+
+// Gemini attaches the same usageMetadata to more than one message of one
+// generation, so the same counts must be billed once per turn.
+func TestTranslateServerMessageDropsRepeatedUsageInOneTurn(t *testing.T) {
+	countUsage := func(events []insights.RealtimeEvent) int {
+		n := 0
+		for _, ev := range events {
+			if ev.Type == insights.RealtimeEventUsage {
+				n++
+			}
+		}
+		return n
+	}
+
+	var tr liveTranscripts
+	usage := func() *genai.UsageMetadata {
+		return &genai.UsageMetadata{PromptTokenCount: 11, ResponseTokenCount: 7}
+	}
+
+	first := translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)
+	if got := countUsage(first); got != 1 {
+		t.Fatalf("first usage events = %d, want 1", got)
+	}
+	repeat := translateServerMessageWithState(&genai.LiveServerMessage{
+		ServerContent: &genai.LiveServerContent{TurnComplete: true},
+		UsageMetadata: usage(),
+	}, &tr)
+	if got := countUsage(repeat); got != 0 {
+		t.Fatalf("a repeated usage report must be billed once, got %d events", got)
+	}
+
+	// The next turn bills its own report again, even with the same counts.
+	next := translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)
+	if got := countUsage(next); got != 1 {
+		t.Fatalf("next turn usage events = %d, want 1", got)
+	}
+}
+
+// A DISTINCT report inside one turn is a cumulative or corrected update, so it
+// must reach the accounting: only a report that bills the very same counters is
+// a duplicate.
+func TestTranslateServerMessageKeepsDistinctUsageInOneTurn(t *testing.T) {
+	var tr liveTranscripts
+	usageEvents := func(events []insights.RealtimeEvent) []insights.RealtimeEvent {
+		var out []insights.RealtimeEvent
+		for _, ev := range events {
+			if ev.Type == insights.RealtimeEventUsage {
+				out = append(out, ev)
+			}
+		}
+		return out
+	}
+
+	first := usageEvents(translateServerMessageWithState(&genai.LiveServerMessage{
+		UsageMetadata: &genai.UsageMetadata{PromptTokenCount: 100, ResponseTokenCount: 10},
+	}, &tr))
+	// The same generation updates its response count and adds tool use tokens.
+	second := usageEvents(translateServerMessageWithState(&genai.LiveServerMessage{
+		UsageMetadata: &genai.UsageMetadata{PromptTokenCount: 100, ResponseTokenCount: 25, ToolUsePromptTokenCount: 12},
+	}, &tr))
+	// A cumulative prompt update is a new report too.
+	third := usageEvents(translateServerMessageWithState(&genai.LiveServerMessage{
+		UsageMetadata: &genai.UsageMetadata{PromptTokenCount: 140, ResponseTokenCount: 25, ToolUsePromptTokenCount: 12},
+	}, &tr))
+
+	if len(first) != 1 || len(second) != 1 || len(third) != 1 {
+		t.Fatalf("usage events = %d/%d/%d, want one per distinct report", len(first), len(second), len(third))
+	}
+	if second[0].OutputTokens != 25 || third[0].InputTokens != 152 {
+		t.Errorf("distinct reports = %+v / %+v", second[0], third[0])
+	}
+}
+
+// Gemini repeats one report in a different message shape (extra zero modality
+// details, another order), which must still count as the same billing.
+func TestTranslateServerMessageDropsSameCountsInAnotherShape(t *testing.T) {
+	var tr liveTranscripts
+	countUsage := func(events []insights.RealtimeEvent) int {
+		n := 0
+		for _, ev := range events {
+			if ev.Type == insights.RealtimeEventUsage {
+				n++
+			}
+		}
+		return n
+	}
+
+	um := &genai.UsageMetadata{
+		PromptTokenCount:   100,
+		ResponseTokenCount: 20,
+		PromptTokensDetails: []*genai.ModalityTokenCount{
+			{Modality: genai.MediaModalityAudio, TokenCount: 30},
+		},
+	}
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: um}, &tr)); got != 1 {
+		t.Fatalf("first usage events = %d, want 1", got)
+	}
+
+	// The same counts, reported again with the details split into another order
+	// and one zero entry: the billed numbers did not change.
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{
+		UsageMetadata: &genai.UsageMetadata{
+			PromptTokenCount:   100,
+			ResponseTokenCount: 20,
+			PromptTokensDetails: []*genai.ModalityTokenCount{
+				{Modality: genai.MediaModalityText, TokenCount: 0},
+				{Modality: genai.MediaModalityAudio, TokenCount: 30},
+			},
+		},
+	}, &tr)); got != 0 {
+		t.Fatalf("a repeated report in another shape billed %d events, want 0", got)
+	}
+}
+
+// A report that only corrects one modality's cache-write counter is not a
+// repeat: every billable counter the event carries must take part in the
+// duplicate check. Gemini leaves the per-modality cache writes at zero today,
+// but a future correction must not be dropped silently.
+func TestUsageEventEmitsModalityOnlyCacheWriteCorrection(t *testing.T) {
+	um := &genai.UsageMetadata{PromptTokenCount: 100, ResponseTokenCount: 20, CachedContentTokenCount: 40}
+	corrections := map[string]func(ev *insights.RealtimeEvent){
+		"text":  func(ev *insights.RealtimeEvent) { ev.CacheWriteTextInputTokens = 25 },
+		"audio": func(ev *insights.RealtimeEvent) { ev.CacheWriteAudioInputTokens = 25 },
+		"image": func(ev *insights.RealtimeEvent) { ev.CacheWriteImageInputTokens = 25 },
+	}
+	for name, correct := range corrections {
+		tr := liveTranscripts{}
+		// The report already billed in this turn, before the modality detail
+		// arrived.
+		previous := translateUsageMetadata(um)
+		correct(&previous)
+		tr.lastUsage = &previous
+
+		if _, ok := tr.usageEvent(um); !ok {
+			t.Errorf("a %s cache-write correction was dropped as a duplicate", name)
+		}
+	}
+}
+
+// The dedup state must be a copy: a provider that reuses its usage struct must
+// still see its updated counts billed.
+func TestTranslateServerMessageUsageStateIsCopied(t *testing.T) {
+	var tr liveTranscripts
+	um := &genai.UsageMetadata{PromptTokenCount: 100, ResponseTokenCount: 20}
+	if events := translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: um}, &tr); len(events) != 1 {
+		t.Fatalf("first usage events = %d, want 1", len(events))
+	}
+
+	// The provider reuses the same struct for the next report of the turn.
+	um.ResponseTokenCount = 45
+	events := translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: um}, &tr)
+	if len(events) != 1 || events[0].Type != insights.RealtimeEventUsage || events[0].OutputTokens != 45 {
+		t.Fatalf("updated usage events = %+v, want the new count billed", events)
+	}
+}
+
+// The silent turn of a model that stays waiting ends the same way, so the next
+// generation bills its own report even with the same counters.
+func TestTranslateServerMessageResetsUsageOnWaitingForInput(t *testing.T) {
+	var tr liveTranscripts
+	usage := func() *genai.UsageMetadata {
+		return &genai.UsageMetadata{PromptTokenCount: 11, ResponseTokenCount: 0}
+	}
+	countUsage := func(events []insights.RealtimeEvent) int {
+		n := 0
+		for _, ev := range events {
+			if ev.Type == insights.RealtimeEventUsage {
+				n++
+			}
+		}
+		return n
+	}
+
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)); got != 1 {
+		t.Fatalf("first usage events = %d, want 1", got)
+	}
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{
+		ServerContent: &genai.LiveServerContent{WaitingForInput: true},
+		UsageMetadata: usage(),
+	}, &tr)); got != 0 {
+		t.Fatalf("the report of the silent turn billed %d events, want 0", got)
+	}
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)); got != 1 {
+		t.Fatalf("usage after the silent turn billed %d events, want 1", got)
+	}
+}
+
+// A barge-in ends the generation the same way a completed turn does, so the
+// next generation bills its own report again.
+func TestTranslateServerMessageResetsUsageOnInterruption(t *testing.T) {
+	var tr liveTranscripts
+	usage := func() *genai.UsageMetadata {
+		return &genai.UsageMetadata{PromptTokenCount: 11, ResponseTokenCount: 7}
+	}
+	countUsage := func(events []insights.RealtimeEvent) int {
+		n := 0
+		for _, ev := range events {
+			if ev.Type == insights.RealtimeEventUsage {
+				n++
+			}
+		}
+		return n
+	}
+
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)); got != 1 {
+		t.Fatalf("first usage events = %d, want 1", got)
+	}
+	interrupted := translateServerMessageWithState(&genai.LiveServerMessage{
+		ServerContent: &genai.LiveServerContent{Interrupted: true},
+		UsageMetadata: usage(),
+	}, &tr)
+	if got := countUsage(interrupted); got != 0 {
+		t.Fatalf("the report closing the interrupted turn billed %d events, want 0", got)
+	}
+	// The participant spoke over the reply, so the next generation is billed in
+	// full even when it reports the same counters.
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)); got != 1 {
+		t.Fatalf("usage after the interruption billed %d events, want 1", got)
+	}
+}
+
+// GenerationComplete ends only the generation, not the turn, so it must not
+// reset the duplicate tracking: a repeated report stays a duplicate.
+func TestTranslateServerMessageKeepsUsageDedupAcrossGenerationComplete(t *testing.T) {
+	var tr liveTranscripts
+	usage := func() *genai.UsageMetadata {
+		return &genai.UsageMetadata{PromptTokenCount: 11, ResponseTokenCount: 7}
+	}
+	countUsage := func(events []insights.RealtimeEvent) int {
+		n := 0
+		for _, ev := range events {
+			if ev.Type == insights.RealtimeEventUsage {
+				n++
+			}
+		}
+		return n
+	}
+
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)); got != 1 {
+		t.Fatalf("first usage events = %d, want 1", got)
+	}
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{
+		ServerContent: &genai.LiveServerContent{GenerationComplete: true},
+		UsageMetadata: usage(),
+	}, &tr)); got != 0 {
+		t.Fatalf("a repeated report after GenerationComplete billed %d events, want 0", got)
+	}
+	if got := countUsage(translateServerMessageWithState(&genai.LiveServerMessage{UsageMetadata: usage()}, &tr)); got != 0 {
+		t.Fatalf("GenerationComplete must not reset the dedup state, got %d events", got)
+	}
+}
+
+// Same-message ordering observed from Gemini: TurnComplete is delivered before
+// UsageMetadata, so the service turn correlation must account for it.
+func TestTranslateServerMessageTurnCompletePrecedesSameMessageUsage(t *testing.T) {
+	events := translateServerMessage(&genai.LiveServerMessage{
+		ServerContent: &genai.LiveServerContent{TurnComplete: true},
+		UsageMetadata: &genai.UsageMetadata{PromptTokenCount: 5, ResponseTokenCount: 2},
+	})
+	turnIdx, usageIdx := -1, -1
+	for i, ev := range events {
+		switch ev.Type {
+		case insights.RealtimeEventTurnComplete:
+			turnIdx = i
+		case insights.RealtimeEventUsage:
+			usageIdx = i
+		}
+	}
+	if turnIdx < 0 || usageIdx < 0 || turnIdx > usageIdx {
+		t.Fatalf("event order = %v, want TurnComplete before its same-message usage", events)
+	}
+}
+
+// The resumption flag follows the scheduling the session already chose, without
+// changing it: a silent result claims no generation and a resuming one does.
+func TestLiveSessionTakeToolResultResumedFollowsScheduling(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	// The model spoke before calling the write tool, so its result stays silent.
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent("whiteboard_write_content"))
+	if err := s.SendToolResult("call-whiteboard_write_content", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingSilent {
+		t.Fatalf("narrated write scheduling = %s, want silent", got)
+	}
+	if s.TakeToolResultResumed("call-whiteboard_write_content") {
+		t.Error("a silent result must not report a resumed generation")
+	}
+
+	// A read tool feeds the answer, so its result resumes generation.
+	s.translateMessage(toolCallEvent("get_poll_results"))
+	if err := s.SendToolResult("call-get_poll_results", "get_poll_results", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("read tool scheduling = %s, want when_idle", got)
+	}
+	if !s.TakeToolResultResumed("call-get_poll_results") {
+		t.Error("a resuming result must report the generation it opened")
+	}
+
+	// A failed call resumes so the model can recover out loud.
+	s.translateMessage(toolCallEvent("whiteboard_write_content"))
+	if err := s.SendToolResult("call-whiteboard_write_content", "whiteboard_write_content", `{"error":"boom"}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if !s.TakeToolResultResumed("call-whiteboard_write_content") {
+		t.Error("a failed result must report the generation it opened")
 	}
 }
 
@@ -673,6 +989,9 @@ func TestLiveSessionSend(t *testing.T) {
 		t.Fatal("a passive context must not complete the turn")
 	}
 
+	s.translateMessage(&genai.LiveServerMessage{ToolCall: &genai.LiveServerToolCall{
+		FunctionCalls: []*genai.FunctionCall{{ID: "call-1", Name: "get_poll_results"}},
+	}})
 	if err := s.SendToolResult("call-1", "get_poll_results", `{"votes":3}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
@@ -967,6 +1286,65 @@ func TestToolResponseScheduling(t *testing.T) {
 	}
 }
 
+func TestToolResponseSchedulingInvisibleTools(t *testing.T) {
+	const (
+		silent   = genai.FunctionResponseSchedulingSilent
+		whenIdle = genai.FunctionResponseSchedulingWhenIdle
+	)
+
+	// An invisible tool leaves nothing in the room to explain, so its
+	// successful result stays silent even when the turn did not narrate it.
+	for _, name := range []string{"manage_user_wait_clock", "report_off_topic_attempt"} {
+		if !insights.IsInvisibleTool(name) {
+			t.Fatalf("%s must be an invisible tool", name)
+		}
+		if got := toolResponseScheduling(name, false, false, true); got != silent {
+			t.Errorf("%s: unnarrated invisible scheduling = %s, want %s", name, got, silent)
+		}
+		// A failure still has to recover out loud.
+		if got := toolResponseScheduling(name, true, false, true); got != whenIdle {
+			t.Errorf("%s: failed invisible scheduling = %s, want %s", name, got, whenIdle)
+		}
+	}
+}
+
+func TestLiveSessionInvisibleToolResumption(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	// The model calls the wait clock without speaking, so the call is
+	// registered and unnarrated.
+	s.translateMessage(toolCallEvent("manage_user_wait_clock"))
+	s.toolMu.Lock()
+	_, unnarrated := s.unnarrated["call-manage_user_wait_clock"]
+	s.toolMu.Unlock()
+	if !unnarrated {
+		t.Fatal("the wait-clock call must be registered as unnarrated")
+	}
+
+	if err := s.SendToolResult("call-manage_user_wait_clock", "manage_user_wait_clock", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingSilent {
+		t.Errorf("unnarrated invisible scheduling = %s, want silent", got)
+	}
+	if s.TakeToolResultResumed("call-manage_user_wait_clock") {
+		t.Error("a silent invisible result must not report a resumed generation")
+	}
+
+	// A failure of an invisible tool resumes so the model can recover.
+	s.translateMessage(toolCallEvent("manage_user_wait_clock"))
+	if err := s.SendToolResult("call-manage_user_wait_clock", "manage_user_wait_clock", `{"error":"boom"}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Errorf("failed invisible scheduling = %s, want when_idle", got)
+	}
+	if !s.TakeToolResultResumed("call-manage_user_wait_clock") {
+		t.Error("a failed invisible result must report the generation it opened")
+	}
+}
+
 func TestLiveSessionProgressOnlyTurnResumes(t *testing.T) {
 	// Gemini praises the finished sentence, then only records progress: nothing
 	// visible explains that result, so it must resume generation with the next
@@ -1032,6 +1410,11 @@ func TestLiveSessionSendToolResultScheduling(t *testing.T) {
 		{"call-3", "create_quiz", true},
 	}
 	for _, r := range results {
+		// The call belongs to a turn that already explained the action.
+		s.trackNarration([]insights.RealtimeEvent{
+			{Type: insights.RealtimeEventTranscriptAgent, Text: "here it is"},
+			{Type: insights.RealtimeEventToolCall, CallID: r.callID, ToolName: r.toolName},
+		})
 		if err := s.SendToolResult(r.callID, r.toolName, `{"ok":true}`, r.isError); err != nil {
 			t.Fatalf("SendToolResult(%s): %v", r.toolName, err)
 		}
@@ -1357,6 +1740,179 @@ func TestLiveSessionCancelledToolCallDoesNotBlockScheduling(t *testing.T) {
 	}
 	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
 		t.Fatalf("a cancelled call must not keep the session pending: %s", got)
+	}
+}
+
+// A call the provider cancelled can no longer be answered, so a late result is
+// dropped instead of restarting a turn that is over.
+func TestLiveSessionSkipsToolResultForCancelledCall(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent("whiteboard_draw_diagram"))
+	s.translateMessage(&genai.LiveServerMessage{
+		ToolCallCancellation: &genai.LiveServerToolCallCancellation{IDs: []string{"call-whiteboard_draw_diagram"}},
+	})
+
+	if err := s.SendToolResult("call-whiteboard_draw_diagram", "whiteboard_draw_diagram", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if len(conn.tools) != 0 {
+		t.Fatalf("a cancelled call must not be answered: %+v", conn.tools)
+	}
+	select {
+	case ev := <-s.Events():
+		t.Fatalf("a skipped result must not emit thinking or close the turn: %+v", ev)
+	default:
+	}
+	if s.TakeToolResultResumed("call-whiteboard_draw_diagram") {
+		t.Fatal("a skipped result must not report the generation it opened")
+	}
+}
+
+func TestLiveSessionSkipsToolResultForUnknownCall(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	if err := s.SendToolResult("call-unknown", "get_poll_results", `{"votes":3}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if len(conn.tools) != 0 {
+		t.Fatalf("a result for an unknown call must not be answered: %+v", conn.tools)
+	}
+	select {
+	case ev := <-s.Events():
+		t.Fatalf("a skipped result must not emit thinking or close the turn: %+v", ev)
+	default:
+	}
+	if s.TakeToolResultResumed("call-unknown") {
+		t.Fatal("a skipped result must not report the generation it opened")
+	}
+}
+
+// A duplicate result is dropped, but it must not clear the resumption recorded
+// for the genuine result that was just sent.
+func TestLiveSessionDuplicateResultKeepsRecordedResumption(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent("get_poll_results"))
+	if err := s.SendToolResult("call-get_poll_results", "get_poll_results", `{"votes":3}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if err := s.SendToolResult("call-get_poll_results", "get_poll_results", `{"votes":3}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if len(conn.tools) != 1 {
+		t.Fatalf("a duplicate result must not reach the provider: %+v", conn.tools)
+	}
+	if !s.TakeToolResultResumed("call-get_poll_results") {
+		t.Fatal("a skipped duplicate must not clear the genuine resumption")
+	}
+}
+
+func TestLiveSessionDuplicateToolResultDoesNotDisturbSiblings(t *testing.T) {
+	const first = "whiteboard_draw_diagram"
+	const second = "set_workspace_lock"
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent(first, second))
+	if err := s.SendToolResult("call-"+first, first, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	// The sibling is still running, so the first result stays silent.
+	select {
+	case ev := <-s.Events():
+		t.Fatalf("an unsettled sibling must stay silent: %+v", ev)
+	default:
+	}
+
+	if err := s.SendToolResult("call-"+first, first, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if len(conn.tools) != 1 {
+		t.Fatalf("a duplicate result must not reach the provider: %+v", conn.tools)
+	}
+	select {
+	case ev := <-s.Events():
+		t.Fatalf("a duplicate result must not emit an event: %+v", ev)
+	default:
+	}
+
+	if err := s.SendToolResult("call-"+second, second, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if len(conn.tools) != 2 {
+		t.Fatalf("the genuine sibling must still be answered: %+v", conn.tools)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("the genuine sibling must still resume generation: %s", got)
+	}
+	if ev := <-s.Events(); ev.Type != insights.RealtimeEventThinking {
+		t.Fatalf("expected the settling result to claim its turn: %+v", ev)
+	}
+	select {
+	case extra := <-s.Events():
+		t.Fatalf("unexpected second status event: %+v", extra)
+	default:
+	}
+}
+
+// A stale success after a genuine failure must not consume retryPendingTool:
+// the real retry still resumes generation for the postponed lesson step.
+func TestLiveSessionStaleSuccessAfterErrorKeepsRetryPending(t *testing.T) {
+	const tool = "whiteboard_draw_diagram"
+	turnComplete := &genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}}
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(spokenEvent())
+	s.translateMessage(toolCallEvent(tool))
+	s.translateMessage(turnComplete)
+	if err := s.SendToolResult("call-"+tool, tool, `{"ok":false}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("the failure must resume generation, got %s", got)
+	}
+	if ev := <-s.Events(); ev.Type != insights.RealtimeEventThinking {
+		t.Fatalf("the failure must claim its turn: %+v", ev)
+	}
+	if !s.TakeToolResultResumed("call-" + tool) {
+		t.Fatal("a pending error must report the generation it opened")
+	}
+
+	if err := s.SendToolResult("call-stale-"+tool, tool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if len(conn.tools) != 1 {
+		t.Fatalf("a stale result must not reach the provider: %+v", conn.tools)
+	}
+	select {
+	case ev := <-s.Events():
+		t.Fatalf("a stale result must not emit an event: %+v", ev)
+	default:
+	}
+	s.toolMu.Lock()
+	retryPending := s.retryPendingTool
+	s.toolMu.Unlock()
+	if retryPending != tool {
+		t.Fatalf("retryPendingTool = %q, want %q after a stale result", retryPending, tool)
+	}
+
+	s.translateMessage(toolCallEvent(tool))
+	if err := s.SendToolResult("call-"+tool, tool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if len(conn.tools) != 2 {
+		t.Fatalf("the genuine retry must be answered: %+v", conn.tools)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("the genuine retry must continue the lesson, got %s", got)
+	}
+	if !s.TakeToolResultResumed("call-" + tool) {
+		t.Fatal("the genuine retry must report the generation it opened")
 	}
 }
 

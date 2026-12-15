@@ -754,7 +754,9 @@ func TestRealtimeAgentSessionSendToolResult(t *testing.T) {
 	conn := &fakeRealtimeAgentConn{}
 	s := newTestRealtimeAgentSession(conn)
 
-	if err := s.SendToolResult("call-1", "get_poll_results", `{"votes":3}`, false); err != nil {
+	// Each result answers the call of the response the provider just finished.
+	realtimeToolTurn(t, s, true, "get_poll_results")
+	if err := s.SendToolResult("call_1", "get_poll_results", `{"votes":3}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
 
@@ -763,14 +765,15 @@ func TestRealtimeAgentSessionSendToolResult(t *testing.T) {
 		t.Fatalf("tool result must be followed by a response.create: %+v", events)
 	}
 	output := events[0].OfConversationItemCreate.Item.OfFunctionCallOutput
-	if output == nil || output.CallID != "call-1" || output.Output != `{"votes":3}` {
+	if output == nil || output.CallID != "call_1" || output.Output != `{"votes":3}` {
 		t.Fatalf("unexpected function call output: %+v", output)
 	}
 	if events[1].OfResponseCreate == nil {
 		t.Fatalf("response.create not sent: %+v", events[1])
 	}
 
-	if err := s.SendToolResult("call-2", "get_poll_results", "delegate rejected", true); err != nil {
+	realtimeToolTurn(t, s, true, "get_poll_results")
+	if err := s.SendToolResult("call_1", "get_poll_results", "delegate rejected", true); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
 	events = conn.sentEvents()
@@ -779,12 +782,100 @@ func TestRealtimeAgentSessionSendToolResult(t *testing.T) {
 		t.Fatalf("failed tool results must be wrapped: %+v", failed)
 	}
 
-	if err := s.SendToolResult("call-3", "get_poll_results", "", false); err != nil {
+	realtimeToolTurn(t, s, true, "get_poll_results")
+	if err := s.SendToolResult("call_1", "get_poll_results", "", false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
 	if events := conn.sentEvents(); events[4].OfConversationItemCreate.Item.OfFunctionCallOutput.Output != "{}" {
 		t.Fatalf("empty results must default to {}: %+v", events[4])
 	}
+}
+
+// The resumption flag follows the scheduling the session already chose: a
+// resuming result reports one generation, a silent settle none, and the reading
+// clears it.
+func TestRealtimeAgentSessionTakeToolResultResumedFollowsScheduling(t *testing.T) {
+	t.Run("resuming result is reported once", func(t *testing.T) {
+		conn := &fakeRealtimeAgentConn{}
+		s := newTestRealtimeAgentSession(conn)
+
+		realtimeToolTurn(t, s, true, "evaluate_speech")
+		if err := s.SendToolResult("call_1", "evaluate_speech", `{"score":4}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		sent := conn.sentEvents()
+		if len(sent) != 2 || sent[0].OfConversationItemCreate == nil || sent[1].OfResponseCreate == nil {
+			t.Fatalf("a read result must resume with response.create: %+v", sent)
+		}
+		if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+			t.Fatalf("a resuming result must not close the turn: %+v", events)
+		}
+		if !s.TakeToolResultResumed("call_1") {
+			t.Fatal("a resuming result must report its generation")
+		}
+		if s.TakeToolResultResumed("call_1") {
+			t.Fatal("the resumption must be reported only once")
+		}
+	})
+
+	t.Run("silent settle is not resumption", func(t *testing.T) {
+		conn := &fakeRealtimeAgentConn{}
+		s := newTestRealtimeAgentSession(conn)
+
+		realtimeToolTurn(t, s, true, "whiteboard_write_content")
+		if err := s.SendToolResult("call_1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		sent := conn.sentEvents()
+		if len(sent) != 1 || sent[0].OfConversationItemCreate == nil {
+			t.Fatalf("a narrated action settles silently: %+v", sent)
+		}
+		if s.TakeToolResultResumed("call_1") {
+			t.Fatal("a silent settle must not report a generation")
+		}
+		if events := drainRealtimeEvents(t, s.Events()); len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+			t.Fatalf("the silent settle must close the turn: %+v", events)
+		}
+	})
+
+	t.Run("unsettled result waits for its siblings", func(t *testing.T) {
+		conn := &fakeRealtimeAgentConn{}
+		s := newTestRealtimeAgentSession(conn)
+
+		realtimeToolTurn(t, s, true, "evaluate_speech", "get_poll_results")
+		if err := s.SendToolResult("call_1", "evaluate_speech", `{"score":4}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		if sent := conn.sentEvents(); len(sent) != 1 || sent[0].OfConversationItemCreate == nil {
+			t.Fatalf("an unanswered sibling must withhold response.create: %+v", sent)
+		}
+		if s.TakeToolResultResumed("call_1") {
+			t.Fatal("an unsettled result must not report a generation")
+		}
+
+		if err := s.SendToolResult("call_2", "get_poll_results", `{"ok":true}`, false); err != nil {
+			t.Fatalf("SendToolResult: %v", err)
+		}
+		if sent := conn.sentEvents(); len(sent) != 3 || sent[2].OfResponseCreate == nil {
+			t.Fatalf("the settled batch must resume: %+v", sent)
+		}
+		if !s.TakeToolResultResumed("call_2") {
+			t.Fatal("the settled result must report its generation")
+		}
+	})
+
+	t.Run("send error does not claim resumption", func(t *testing.T) {
+		conn := &fakeRealtimeAgentConn{writeFail: errors.New("socket is broken")}
+		s := newTestRealtimeAgentSession(conn)
+
+		realtimeToolTurn(t, s, true, "evaluate_speech")
+		if err := s.SendToolResult("call_1", "evaluate_speech", `{"score":4}`, false); err == nil {
+			t.Fatal("send errors must be reported")
+		}
+		if s.TakeToolResultResumed("call_1") {
+			t.Fatal("a failed send must not report a generation")
+		}
+	})
 }
 
 func realtimeToolCallEvent(callID, name string) realtime.RealtimeServerEventUnion {
@@ -861,6 +952,9 @@ func TestRealtimeAgentSessionNarratedWaitClockClosesTurnSilently(t *testing.T) {
 	// of the closed batch and report the same turn complete again.
 	if err := s.SendToolResult("stale_call", "manage_user_wait_clock", `{"ok":true}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 1 {
+		t.Fatalf("a stale result must not reach the socket: %+v", sent)
 	}
 	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
 		t.Fatalf("a stale result must not close the turn again: %+v", events)
@@ -1287,11 +1381,12 @@ func TestRealtimeAgentSessionSendToolResultWaitsForActiveResponse(t *testing.T) 
 	conn := &fakeRealtimeAgentConn{}
 	s := newTestRealtimeAgentSession(conn)
 
+	realtimeToolTurn(t, s, false, "whiteboard_write_content")
 	s.handleServerMessage(realtime.RealtimeServerEventUnion{
 		Type:                   "response.created",
 		OfResponseCreatedEvent: realtime.ResponseCreatedEvent{Response: realtime.RealtimeResponse{}},
 	})
-	if err := s.SendToolResult("call-1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+	if err := s.SendToolResult("call_1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
 	if sent := conn.sentEvents(); len(sent) != 0 {
@@ -1310,7 +1405,7 @@ func TestRealtimeAgentSessionSendToolResultWaitsForActiveResponse(t *testing.T) 
 		t.Fatalf("expected the deferred output and its response.create: %+v", sent)
 	}
 	output := sent[0].OfConversationItemCreate.Item.OfFunctionCallOutput
-	if output == nil || output.CallID != "call-1" {
+	if output == nil || output.CallID != "call_1" {
 		t.Fatalf("unexpected deferred function call output: %+v", sent[0])
 	}
 	if sent[1].OfResponseCreate == nil {
@@ -1318,8 +1413,9 @@ func TestRealtimeAgentSessionSendToolResultWaitsForActiveResponse(t *testing.T) 
 	}
 }
 
-// A failed response abandons its tool turn, so a later tool result must not be
-// blocked by calls that can never be answered.
+// A failed response abandons its tool turn: its calls can never be answered, so
+// a late result is dropped instead of resuming a turn that is over, and the next
+// turn must not be blocked by them.
 func TestRealtimeAgentSessionFailedResponseResetsToolTurn(t *testing.T) {
 	conn := &fakeRealtimeAgentConn{}
 	s := newTestRealtimeAgentSession(conn)
@@ -1348,9 +1444,74 @@ func TestRealtimeAgentSessionFailedResponseResetsToolTurn(t *testing.T) {
 	if err := s.SendToolResult("call_1", "whiteboard_manage_board", `{"ok":true}`, false); err != nil {
 		t.Fatalf("SendToolResult: %v", err)
 	}
+	if events := conn.sentEvents(); len(events) != 0 {
+		t.Fatalf("a stale result for a dropped tool turn must be skipped: %+v", events)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("a skipped result must not emit events: %+v", events)
+	}
+	if s.TakeToolResultResumed("call_1") {
+		t.Fatal("a skipped result must not report a resumed generation")
+	}
+
+	// The dropped turn must not block a call the session really waits on.
+	realtimeToolTurn(t, s, false, "whiteboard_manage_board")
+	if err := s.SendToolResult("call_1", "whiteboard_manage_board", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
 	events := conn.sentEvents()
 	if len(events) != 2 || events[1].OfResponseCreate == nil {
-		t.Fatalf("a dropped tool turn must not block the next result: %+v", events)
+		t.Fatalf("the next tool turn must resume the conversation: %+v", events)
+	}
+}
+
+// A result for a call the session never waited on must not reach the socket: the
+// server rejects an output for an unknown call, which would end the session.
+func TestRealtimeAgentSessionSkipsResultForUnknownCall(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	if err := s.SendToolResult("call_gone", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("a result for an unknown call must be skipped: %+v", sent)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("a skipped result must not close a turn: %+v", events)
+	}
+	if s.TakeToolResultResumed("call_gone") {
+		t.Fatal("a skipped result must not report a resumed generation")
+	}
+}
+
+// A stale result must not mutate the classification of the live batch: its
+// error or read category would turn the genuine silent settle into a second
+// answer.
+func TestRealtimeAgentSessionStaleResultKeepsBatchClassification(t *testing.T) {
+	conn := &fakeRealtimeAgentConn{}
+	s := newTestRealtimeAgentSession(conn)
+
+	realtimeToolTurn(t, s, true, "whiteboard_write_content")
+	if err := s.SendToolResult("call_gone", "evaluate_speech", "stale failure", true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("a stale result must not reach the socket: %+v", sent)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("a skipped result must not emit events: %+v", events)
+	}
+
+	if err := s.SendToolResult("call_1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 1 || sent[0].OfConversationItemCreate == nil {
+		t.Fatalf("the genuine batch must still settle silently: %+v", sent)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+		t.Fatalf("the genuine batch must still close the turn once: %+v", events)
 	}
 }
 

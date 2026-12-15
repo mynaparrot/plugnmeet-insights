@@ -267,6 +267,8 @@ type liveSession struct {
 	queuedToolCalls []insights.RealtimeEvent
 	// pendingToolCalls holds the call ids that still miss a function_call_output.
 	pendingToolCalls map[string]struct{}
+	// resumedCalls reports per answered call whether its result resumed the conversation.
+	resumedCalls map[string]bool
 	// deferredEvents holds context that arrived during a tool turn; it goes out
 	// right before the response.create that resumes the conversation.
 	deferredEvents []live.ClientEventUnionParam
@@ -292,6 +294,7 @@ func newLiveSession(conn liveConn, logger *logrus.Entry) (*liveSession, error) {
 		events:           make(chan insights.RealtimeEvent, liveEventBuffer),
 		done:             make(chan struct{}),
 		pendingToolCalls: make(map[string]struct{}),
+		resumedCalls:     make(map[string]bool),
 	}
 
 	grouper, err := live.NewTranscriptGrouper(live.TranscriptGrouperOptions{OnUpdate: s.onTranscriptUpdate})
@@ -414,11 +417,21 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		return errors.New("openai: live tool result requires a call id")
 	}
 
+	s.toolMu.Lock()
+	if _, pending := s.pendingToolCalls[callID]; !pending {
+		// The call is stale: its response failed or the turn was already
+		// answered, so a late output would resume a finished turn.
+		s.toolMu.Unlock()
+		s.logger.WithFields(logrus.Fields{
+			"callId": callID,
+			"tool":   toolName,
+		}).Warn("openai live: skipping tool result for a call that is not pending")
+		return nil
+	}
+	delete(s.pendingToolCalls, callID)
+
 	item := responses.ResponseInputItemFunctionCallOutputParam{CallID: param.NewOpt(callID)}
 	item.Output.OfString = param.NewOpt(formatToolOutputJSON(resultJSON, isError))
-
-	s.toolMu.Lock()
-	delete(s.pendingToolCalls, callID)
 	// A response that asked for several tools still waits for the others: a
 	// response.create sent now is rejected with function_call_outputs_required.
 	settled := len(s.pendingToolCalls) == 0
@@ -449,7 +462,33 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		events = append(events, live.ClientEventUnionParam{OfResponseCreate: &live.ResponseCreateEventParam{}})
 	}
 
-	return s.send(events...)
+	// A settled batch always resumes: either the response.create above or a
+	// deferred commentary append already asks the model to answer.
+	err := s.send(events...)
+	s.recordToolResultResumed(callID, settled && err == nil)
+	return err
+}
+
+// recordToolResultResumed remembers, per call, whether the result resumed the
+// conversation so the caller can label the generation it bills.
+func (s *liveSession) recordToolResultResumed(callID string, resumed bool) {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	if s.resumedCalls == nil {
+		s.resumedCalls = make(map[string]bool)
+	}
+	s.resumedCalls[callID] = resumed
+}
+
+// TakeToolResultResumed reports whether the result of callID resumed generation.
+func (s *liveSession) TakeToolResultResumed(callID string) bool {
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	resumed := s.resumedCalls[callID]
+	delete(s.resumedCalls, callID)
+	return resumed
 }
 
 // needsResponseCreate reports whether no event of the batch already asks the

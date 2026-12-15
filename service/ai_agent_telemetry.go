@@ -287,6 +287,7 @@ func (a *AIAgent) summarizeConversation() {
 	}
 	a.stateMu.Unlock()
 
+	a.logRollingSummaryUsage(promptTokens, completionTokens)
 	if err != nil {
 		a.logger.WithError(err).Debug("ai agent: the rolling summary failed")
 		return
@@ -824,7 +825,11 @@ func (a *AIAgent) recordUsage(ev insights.RealtimeEvent) {
 	a.state.delegationThinkingOutputTokens += uint64(ev.DelegationThinkingOutputTokens)
 	a.state.audioMillis += ev.AudioMillis
 	audioMillis := a.state.audioMillis
+	cumulativePrompt := a.state.inputTokens + a.state.delegationInputTokens
 	a.stateMu.Unlock()
+
+	// One line per billed generation: the prompt it was charged for and what triggered it.
+	a.logGenerationUsage(ev, cumulativePrompt)
 
 	// Each turn's usage reaches Redis at once, so the live cost stays current.
 	a.persistTelemetry("")
