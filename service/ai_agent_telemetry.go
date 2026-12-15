@@ -830,6 +830,9 @@ func (a *AIAgent) recordUsage(ev insights.RealtimeEvent) {
 
 	// One line per billed generation: the prompt it was charged for and what triggered it.
 	a.logGenerationUsage(ev, cumulativePrompt)
+	// The anchor rides the usage report: just before the window compresses and
+	// once right after a compression.
+	a.maybeInjectSessionState(ev.InputTokens)
 
 	// Each turn's usage reaches Redis at once, so the live cost stays current.
 	a.persistTelemetry("")

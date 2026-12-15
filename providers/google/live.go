@@ -22,11 +22,17 @@ const (
 	liveEventBuffer   = 256
 
 	// TriggerTokens and TargetTokens cover the full Live context, including the
-	// ~10k–13k static system instruction and tool declarations, so TargetTokens
-	// must stay well above that static baseline to retain recent turns.
-	defaultLiveContextCompressionTriggerTokens int64 = 28000
-	defaultLiveContextCompressionTargetTokens  int64 = 20000
+	// ~17.5k static envelope (system instruction and tool declarations), so
+	// TargetTokens must stay well above that static baseline to retain recent turns.
+	defaultLiveContextCompressionTriggerTokens int64 = 36000
+	defaultLiveContextCompressionTargetTokens  int64 = 28000
 )
+
+// LiveContextCompressionTriggerTokens returns the token count at which a Live
+// session compresses its context window.
+func LiveContextCompressionTriggerTokens() int64 {
+	return defaultLiveContextCompressionTriggerTokens
+}
 
 var errLiveSessionClosed = errors.New("google: live session is closed")
 
@@ -502,7 +508,7 @@ func (s *liveSession) trackTurnActivity(msg *genai.LiveServerMessage) {
 			turnEnded = true
 		}
 	}
-	var deferred []genai.LiveClientContentInput
+	var deferred []deferredContent
 	if turnEnded && len(s.pendingCalls) == 0 && len(s.deferredContents) > 0 {
 		deferred = s.deferredContents
 		s.deferredContents = nil
@@ -524,7 +530,7 @@ func (s *liveSession) clearTurnActive() {
 
 // popDeferredContents returns the passive context held back while the model was
 // busy, or nil when it still has to wait.
-func (s *liveSession) popDeferredContents() []genai.LiveClientContentInput {
+func (s *liveSession) popDeferredContents() []deferredContent {
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
 
@@ -536,12 +542,39 @@ func (s *liveSession) popDeferredContents() []genai.LiveClientContentInput {
 	return deferred
 }
 
+// takeCapturePrelude removes the passive context deferred while callID was the
+// pending whiteboard capture call, so its result can send that prelude ahead of
+// the response. Context deferred for another reason or another call stays
+// behind: it belongs to a different turn.
+func (s *liveSession) takeCapturePrelude(callID string) []deferredContent {
+	if callID == "" {
+		return nil
+	}
+
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	var kept, prelude []deferredContent
+	for _, entry := range s.deferredContents {
+		if entry.captureCall == callID {
+			prelude = append(prelude, entry)
+			continue
+		}
+		kept = append(kept, entry)
+	}
+	if len(prelude) == 0 {
+		return nil
+	}
+	s.deferredContents = kept
+	return prelude
+}
+
 // sendDeferredContents releases the context held back during the turn. It must
 // be called without toolMu, so the write never runs under the state lock.
-func (s *liveSession) sendDeferredContents(deferred []genai.LiveClientContentInput) {
-	for _, content := range deferred {
+func (s *liveSession) sendDeferredContents(deferred []deferredContent) {
+	for _, entry := range deferred {
 		if err := s.send(func() error {
-			return s.conn.SendClientContent(content)
+			return s.conn.SendClientContent(entry.content)
 		}); err != nil {
 			s.logger.WithError(err).Debug("gemini live: could not flush the context deferred during the turn")
 		}
@@ -627,6 +660,14 @@ func completionTokenCount(um *genai.GenerateContentResponseUsageMetadata) uint32
 
 var _ insights.RealtimeSession = (*liveSession)(nil)
 
+// deferredContent is one passive context item held back until the turn or tool
+// call it interrupted has finished. captureCall names the pending whiteboard
+// capture call whose result resumes the generation this item belongs to.
+type deferredContent struct {
+	content     genai.LiveClientContentInput
+	captureCall string
+}
+
 // liveSession implements insights.RealtimeSession on top of a Gemini Live socket.
 type liveSession struct {
 	conn   liveConn
@@ -655,6 +696,9 @@ type liveSession struct {
 	pendingCalls map[string]struct{}
 	// turnCalls holds the calls issued by the turn being translated.
 	turnCalls map[string]struct{}
+	// captureCalls holds the pending whiteboard capture calls, whose result
+	// releases the passive context deferred during it ahead of the response.
+	captureCalls map[string]struct{}
 	// unnarrated holds the calls whose turn produced no speech yet.
 	unnarrated map[string]struct{}
 	// turnNarrated reports whether the turn being translated already spoke.
@@ -674,7 +718,7 @@ type liveSession struct {
 	turnActive bool
 	// deferredContents holds the passive context that arrived during a turn or
 	// a tool call; it goes out once no turn and no call is running any more.
-	deferredContents []genai.LiveClientContentInput
+	deferredContents []deferredContent
 	// resumedCalls reports per answered call whether its result opened a turn.
 	resumedCalls map[string]bool
 }
@@ -687,6 +731,7 @@ func newLiveSession(conn liveConn, logger *logrus.Entry) *liveSession {
 		done:         make(chan struct{}),
 		pendingCalls: make(map[string]struct{}),
 		turnCalls:    make(map[string]struct{}),
+		captureCalls: make(map[string]struct{}),
 		unnarrated:   make(map[string]struct{}),
 		soloProgress: make(map[string]struct{}),
 		resumedCalls: make(map[string]bool),
@@ -714,6 +759,9 @@ func (s *liveSession) trackNarration(events []insights.RealtimeEvent) {
 			s.turnActive = true
 			s.pendingCalls[ev.CallID] = struct{}{}
 			s.turnCalls[ev.CallID] = struct{}{}
+			if insights.IsCaptureSnapshotTool(ev.ToolName) {
+				s.captureCalls[ev.CallID] = struct{}{}
+			}
 			if insights.IsBookkeepingTool(ev.ToolName) {
 				// The turn may have spoken, but only saved progress: its result
 				// carries the next step of the lesson.
@@ -776,10 +824,11 @@ func (s *liveSession) forgetToolCalls(ids []string) {
 	for _, id := range ids {
 		delete(s.pendingCalls, id)
 		delete(s.turnCalls, id)
+		delete(s.captureCalls, id)
 		delete(s.unnarrated, id)
 		delete(s.soloProgress, id)
 	}
-	var deferred []genai.LiveClientContentInput
+	var deferred []deferredContent
 	if len(s.pendingCalls) == 0 && !s.turnActive && len(s.deferredContents) > 0 {
 		deferred = s.deferredContents
 		s.deferredContents = nil
@@ -823,6 +872,7 @@ func (s *liveSession) settleToolCall(callID, toolName string, isError bool) (sch
 	}
 	delete(s.pendingCalls, callID)
 	delete(s.turnCalls, callID)
+	delete(s.captureCalls, callID)
 	settled = len(s.pendingCalls) == 0
 
 	_, unnarrated := s.unnarrated[callID]
@@ -893,6 +943,8 @@ func (s *liveSession) SendImage(mimeType string, data []byte, caption string) er
 //
 // A passive context would interrupt the reply the model is composing, so it
 // waits while a turn or a tool call is active and goes out once that turn ends.
+// The one exception is a whiteboard capture call: context deferred while it is
+// pending is its prelude and goes out ahead of the capture result.
 func (s *liveSession) SendContextText(role, text string, triggerResponse bool) error {
 	if text == "" {
 		return nil
@@ -914,8 +966,17 @@ func (s *liveSession) SendContextText(role, text string, triggerResponse bool) e
 	s.toolMu.Lock()
 	if s.turnActive || len(s.pendingCalls) > 0 {
 		// The model is still answering or waiting on a tool: sending now would
-		// make it interrupt its own reply.
-		s.deferredContents = append(s.deferredContents, content)
+		// make it interrupt its own reply. Context that arrives while exactly
+		// one whiteboard capture call is pending is that capture's prelude: its
+		// result releases it ahead of the response so the resumed generation
+		// sees the snapshot it describes.
+		entry := deferredContent{content: content}
+		if len(s.captureCalls) == 1 {
+			for id := range s.captureCalls {
+				entry.captureCall = id
+			}
+		}
+		s.deferredContents = append(s.deferredContents, entry)
 		s.toolMu.Unlock()
 		return nil
 	}
@@ -977,7 +1038,22 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		"scheduling": scheduling,
 	}).Debug("gemini live: sending tool result")
 
+	var prelude []deferredContent
+	if insights.IsCaptureSnapshotTool(toolName) {
+		// The capture's passive prelude (session state anchor and image caption)
+		// arrived while the call was pending. Its result resumes the generation
+		// that has to see that snapshot, so the prelude goes out first: held
+		// back to the answer's TurnComplete it would miss the generation it
+		// describes.
+		prelude = s.takeCapturePrelude(callID)
+	}
+
 	err := s.send(func() error {
+		for _, entry := range prelude {
+			if err := s.conn.SendClientContent(entry.content); err != nil {
+				return err
+			}
+		}
 		return s.conn.SendToolResponse(genai.LiveToolResponseInput{
 			FunctionResponses: []*genai.FunctionResponse{{
 				ID:         callID,

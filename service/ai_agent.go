@@ -25,6 +25,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights/mcp"
 	insightsmedia "github.com/mynaparrot/plugnmeet-insights/media"
 	avatarservice "github.com/mynaparrot/plugnmeet-insights/providers/avatar"
+	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 )
 
 const (
@@ -377,6 +378,13 @@ type AIAgent struct {
 	// Its turn-complete is silent and must not advance the anchor cadence.
 	toolTurn atomic.Bool
 
+	// captureMu guards the reconciliation between a whiteboard_capture_snapshot
+	// tool call and the whiteboard_scene snapshot the client sends beside it.
+	captureMu            sync.Mutex
+	captureCalls         map[string]struct{}
+	pendingCaptureScenes []*plugnmeet.AIAgentWhiteboardSceneMsg
+	captureOutcomes      []captureToolOutcome
+
 	// participantAudioActive marks participant speech the provider reported but has not closed yet. Speech start
 	// arrives as a barge-in, long before the final transcript, so a background prompt must already give way there.
 	participantAudioActive atomic.Bool
@@ -402,6 +410,22 @@ type AIAgent struct {
 	lastBilledTurn atomic.Uint64
 	// costDiag turns the verbose cost diagnostics on; see CostDiagEnabled.
 	costDiag bool
+	// contextCompressionTrigger is the token count at which Gemini Live
+	// compresses its context window; zero disables the passive session-state
+	// anchor on every other provider.
+	contextCompressionTrigger int64
+	// contextStateMu guards the passive session-state anchor bookkeeping. The
+	// pre-compression and pre-payload dedup state is separate from the
+	// post-compression repair, so a repair anchor can never suppress a fresh
+	// pre-payload anchor.
+	contextStateMu         sync.Mutex
+	lastPromptTokens       uint32
+	lastPromptTokensSet    bool
+	promptReportSeq        uint64
+	preAnchorSent          bool
+	prePayloadAnchorSet    bool
+	prePayloadAnchorSeq    uint64
+	prePayloadAnchorTokens uint32
 	// usageBaseline is the usage the session inherited from the earlier session
 	// of the room, taken when its state was seeded, so the session delta reports
 	// only what this session added. It is written once while the agent is built,
@@ -550,6 +574,9 @@ type aiAgentCoreArgs struct {
 	// SessionOptions is the provider session options whose tool list is filled
 	// once every tool is registered; nil when no provider session is opened.
 	SessionOptions *insights.RealtimeSessionOptions
+	// ProviderType is the realtime provider of the session, so provider-specific
+	// context behavior (the Gemini Live compression anchor) stays off elsewhere.
+	ProviderType insights.ProviderType
 }
 
 // newAIAgentSpeechEvalProvider builds the provider that serves evaluate_speech,
@@ -748,6 +775,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		EstimateCost:      args.EstimateCost,
 		CostDiag:          insights.CostDiagEnabled(args.ServiceConfig),
 		SessionOptions:    opts,
+		ProviderType:      args.ServiceConfig.Provider,
 	})
 	if err != nil {
 		return nil, err
@@ -762,7 +790,10 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	payload.AgentName = &displayName
 
 	// Step 1: the agent joins LiveKit first, so its identity is registered before anything else is dialed.
-	roomAgent, err := newRoomAgent(&RoomAgentArgs{
+	// The room agent is published on the agent before it connects, so a track
+	// callback that fires while the room is still joining already finds the
+	// agent it belongs to.
+	if err := agent.attachRoomAgent(&RoomAgentArgs{
 		Ctx:             agent.ctx,
 		AppConf:         args.AppConf,
 		NatsConn:        args.NatsConn,
@@ -774,11 +805,11 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		Logger:          log,
 		Payload:         payload,
 		AgentUserId:     agent.agentUserId,
-	}, &aiAgentAudioTask{sink: agent.pushAudio})
-	if err != nil {
+	}); err != nil {
 		agent.close()
 		return nil, fmt.Errorf("ai agent: failed to join the room: %w", err)
 	}
+	roomAgent := agent.roomAgent
 
 	// Step 2: open the voice path. With an avatar this dials the avatar provider immediately, so the avatar worker boots
 	// and joins the same room while the realtime session is still being opened.
@@ -800,7 +831,6 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	agent.session = session
 
 	// Step 4: wire the runtime and start the loops.
-	agent.roomAgent = roomAgent
 	agent.publisher = publisher
 	// Published before the knowledge warmup so a participant_ready that arrives
 	// while it runs still finds the agent in this process.
@@ -815,6 +845,24 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	}()
 
 	return agent, nil
+}
+
+// attachRoomAgent builds the room agent of this AI agent and connects it to the
+// room. It is published before the join, so a track callback or audio pipeline
+// that starts while the room is still connecting already finds the session it
+// belongs to: with the room attached, canAcceptParticipantAudio keeps
+// participants' microphone frames away from the provider until the opening
+// greeting prompt is sent, instead of mistaking the startup window for an agent
+// built without a room. A failed join leaves the room unjoined, so the room
+// agent's cancelled context is all the cleanup there is.
+func (a *AIAgent) attachRoomAgent(args *RoomAgentArgs) error {
+	roomAgent, err := prepareRoomAgent(args, &aiAgentAudioTask{sink: a.pushAudio})
+	if err != nil {
+		return err
+	}
+	a.roomAgent = roomAgent
+
+	return roomAgent.connect()
 }
 
 // prepareKnowledge warms the configured knowledge sources before the agent starts
@@ -1091,6 +1139,11 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 	if args.SessionOptions != nil {
 		args.SessionOptions.Tools = registry.Specs()
 		agent.cacheStaticEnvelope(args.SessionOptions)
+	}
+	// Only Gemini Live compresses its sliding context window, so the passive
+	// session-state anchor stays off for every other provider.
+	if args.ProviderType == insights.ProviderGoogle {
+		agent.contextCompressionTrigger = google.LiveContextCompressionTriggerTokens()
 	}
 	agent.executor = mcp.NewExecutor(mcp.ExecutorOptions{
 		Registry:    registry,

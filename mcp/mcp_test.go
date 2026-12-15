@@ -1613,9 +1613,9 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 	if !strings.Contains(content.Spec.Description, "comparison_table") {
 		t.Errorf("whiteboard_write_content must describe the comparison table: %s", content.Spec.Description)
 	}
-	for _, want := range []string{"best-effort scene coordinates", "for collisions or bounds", "prose blocks in one call stack vertically", "cards_per_row", "card_rows in the result reports"} {
+	for _, want := range []string{"prose blocks in one call stack vertically", "cards_per_row", "card_rows in the result reports", whiteboardCoordinatePointer, whiteboardLayoutPointer} {
 		if !strings.Contains(content.Spec.Description, want) {
-			t.Errorf("whiteboard_write_content must explain prose stacking, card rows and x/y relocation, %q missing: %s", want, content.Spec.Description)
+			t.Errorf("whiteboard_write_content must explain prose stacking and card rows and point at the shared rules, %q missing: %s", want, content.Spec.Description)
 		}
 	}
 	cardRows, _ := props["cards_per_row"].(map[string]any)
@@ -1624,8 +1624,8 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 	}
 	for _, key := range []string{"x", "y"} {
 		prop, _ := props[key].(map[string]any)
-		if got, _ := prop["description"].(string); !strings.Contains(got, "best-effort scene coordinate") {
-			t.Errorf("%s must describe best-effort scene coordinates: %v", key, prop)
+		if got, _ := prop["description"].(string); got != whiteboardCoordinatePointer {
+			t.Errorf("%s must point at the shared coordinate rule: %v", key, prop)
 		}
 	}
 
@@ -1697,14 +1697,8 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 	if !strings.Contains(shapes.Spec.Description, "never marker circles, ellipses, extra shapes") {
 		t.Errorf("whiteboard_draw_shapes must forbid marker shapes for vertices: %s", shapes.Spec.Description)
 	}
-	for _, want := range []string{
-		"circle is an ellipse with one diameter",
-		"signed width/height deltas",
-		"0 draws a true horizontal or vertical stroke",
-	} {
-		if !strings.Contains(shapes.Spec.Description, want) {
-			t.Errorf("whiteboard_draw_shapes must explain %q: %s", want, shapes.Spec.Description)
-		}
+	if !strings.Contains(shapes.Spec.Description, "circle is an ellipse with one diameter") {
+		t.Errorf("whiteboard_draw_shapes must explain the circle: %s", shapes.Spec.Description)
 	}
 
 	// A circle is a shape of its own, and a line's width/height are signed
@@ -1752,8 +1746,8 @@ func TestWhiteboardSchemasGuideMermaidFirst(t *testing.T) {
 		if got := fmt.Sprint(size["maximum"]); got != "2000" {
 			t.Errorf("%s maximum = %v, want 2000", prop, size["maximum"])
 		}
-		if got, _ := size["description"].(string); !strings.Contains(got, "signed") {
-			t.Errorf("%s must explain signed deltas: %v", prop, size)
+		if got, _ := size["description"].(string); got != whiteboardShapeSizePointer {
+			t.Errorf("%s must point at the shared shape size rule: %v", prop, size)
 		}
 	}
 

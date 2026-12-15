@@ -91,6 +91,21 @@ func (a *AIAgent) logContextSkipped(source, reason string) {
 	}).Debug("ai agent: context skipped")
 }
 
+// logToolResultCompacted reports the raw and provider-facing sizes of a capture
+// result so live savings are measurable without logging the payload itself.
+func (a *AIAgent) logToolResultCompacted(toolName string, rawChars, providerChars int, compacted bool) {
+	if !a.costDiag {
+		return
+	}
+	a.logger.WithFields(logrus.Fields{
+		"tool":           toolName,
+		"raw_chars":      rawChars,
+		"provider_chars": providerChars,
+		"saved_chars":    rawChars - providerChars,
+		"compacted":      compacted,
+	}).Debug("ai agent: tool result compacted")
+}
+
 // cacheStaticEnvelope sizes the instruction and the provider-facing tool specs
 // once, so every dial can report them.
 func (a *AIAgent) cacheStaticEnvelope(opts *insights.RealtimeSessionOptions) {

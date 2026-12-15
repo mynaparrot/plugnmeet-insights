@@ -300,6 +300,10 @@ func (a *AIAgent) redial() {
 	a.wg.Add(1)
 	a.sessionMu.Unlock()
 
+	// A new provider session starts with its own prompt baseline, so a prompt
+	// count from the old socket cannot look like a compression drop.
+	a.resetSessionStateAnchor()
+
 	// The abort above returns before this point: a redial that lost the race with
 	// Stop must not retire the running loop or install the abandoned session.
 	a.loopMu.Lock()

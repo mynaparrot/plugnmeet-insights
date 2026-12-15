@@ -45,14 +45,25 @@ const WriteToolHint = "done: this action is already visible to the participant. 
 // explain the failure and keep going with the current task.
 const ErrorToolHint = "failed: retry this same tool once with corrected arguments, or briefly explain the failure and continue the current task. Do not greet, introduce yourself, restart the session, or change topic."
 
+// captureSnapshotTool reads the whiteboard scene and its optional image.
+const captureSnapshotTool = "whiteboard_capture_snapshot"
+
 // readOnlyTools hold the tools that return a payload the model needs in order to answer.
 var readOnlyTools = map[string]struct{}{
-	"notepad_read":                {},
-	"whiteboard_capture_snapshot": {},
-	"get_poll_results":            {},
-	"get_room_info":               {},
-	"fetch_external_knowledge":    {},
-	"evaluate_speech":             {},
+	"notepad_read":             {},
+	captureSnapshotTool:        {},
+	"get_poll_results":         {},
+	"get_room_info":            {},
+	"fetch_external_knowledge": {},
+	"evaluate_speech":          {},
+}
+
+// IsCaptureSnapshotTool reports whether a tool returns a whiteboard capture
+// snapshot. Its result resumes the generation that has to see the snapshot's
+// prelude (session state anchor and image caption), which arrives while the
+// call is pending.
+func IsCaptureSnapshotTool(toolName string) bool {
+	return toolName == captureSnapshotTool
 }
 
 // IsReadOnlyTool reports whether a tool only reads state, so the model must wait

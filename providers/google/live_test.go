@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -146,15 +147,15 @@ func TestCreateRealtimeSessionSendsContextWindowCompression(t *testing.T) {
 		if !ok {
 			t.Fatalf("setup compression = %v, want an object", setupMessage["contextWindowCompression"])
 		}
-		if got := compression["triggerTokens"]; got != "28000" {
-			t.Errorf("setup trigger tokens = %v, want %q", got, "28000")
+		if got := compression["triggerTokens"]; got != "36000" {
+			t.Errorf("setup trigger tokens = %v, want %q", got, "36000")
 		}
 		sliding, ok := compression["slidingWindow"].(map[string]any)
 		if !ok {
 			t.Fatalf("setup sliding window = %v, want an object", compression["slidingWindow"])
 		}
-		if got := sliding["targetTokens"]; got != "20000" {
-			t.Errorf("setup target tokens = %v, want %q", got, "20000")
+		if got := sliding["targetTokens"]; got != "28000" {
+			t.Errorf("setup target tokens = %v, want %q", got, "28000")
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("no Live setup message was sent")
@@ -177,6 +178,9 @@ type fakeConn struct {
 	block     chan struct{}
 	closed    bool
 	writeFail error
+	// wire records every write in one global order, so a test can prove where a
+	// content, image or tool response reached the socket.
+	wire []string
 	// onToolResponse runs while a tool response is being written, so a test can
 	// inspect the session state the write sees.
 	onToolResponse func()
@@ -189,6 +193,7 @@ func (c *fakeConn) SendRealtimeInput(in genai.LiveRealtimeInput) error {
 		return c.writeFail
 	}
 	c.realtime = append(c.realtime, in)
+	c.wire = append(c.wire, "realtime:"+realtimeInputKind(in))
 	return nil
 }
 
@@ -199,6 +204,7 @@ func (c *fakeConn) SendClientContent(in genai.LiveClientContentInput) error {
 		return c.writeFail
 	}
 	c.contents = append(c.contents, in)
+	c.wire = append(c.wire, "content:"+liveContentText(in))
 	return nil
 }
 
@@ -209,6 +215,7 @@ func (c *fakeConn) SendToolResponse(in genai.LiveToolResponseInput) error {
 		return c.writeFail
 	}
 	c.tools = append(c.tools, in)
+	c.wire = append(c.wire, "tool:"+liveToolResponseName(in))
 	hook := c.onToolResponse
 	c.mu.Unlock()
 
@@ -216,6 +223,49 @@ func (c *fakeConn) SendToolResponse(in genai.LiveToolResponseInput) error {
 		hook()
 	}
 	return nil
+}
+
+// wireLog returns a copy of the global write order.
+func (c *fakeConn) wireLog() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.wire...)
+}
+
+func realtimeInputKind(in genai.LiveRealtimeInput) string {
+	switch {
+	case in.Video != nil:
+		return "image"
+	case in.Audio != nil:
+		return "audio"
+	case in.Text != "":
+		return "text"
+	default:
+		return "other"
+	}
+}
+
+func liveContentText(in genai.LiveClientContentInput) string {
+	if len(in.Turns) == 0 || in.Turns[0] == nil || len(in.Turns[0].Parts) == 0 || in.Turns[0].Parts[0] == nil {
+		return ""
+	}
+	return in.Turns[0].Parts[0].Text
+}
+
+func liveToolResponseName(in genai.LiveToolResponseInput) string {
+	if len(in.FunctionResponses) == 0 || in.FunctionResponses[0] == nil {
+		return ""
+	}
+	return in.FunctionResponses[0].Name
+}
+
+func assertWire(t *testing.T, conn *fakeConn, want ...string) {
+	t.Helper()
+	got := conn.wireLog()
+	if slices.Equal(got, want) {
+		return
+	}
+	t.Fatalf("wire = %q, want %q", got, want)
 }
 
 func (c *fakeConn) Receive() (*genai.LiveServerMessage, error) {
@@ -272,7 +322,7 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if cfg.InputAudioTranscription == nil || cfg.OutputAudioTranscription == nil {
 		t.Fatal("transcriptions must be enabled")
 	}
-	assertLiveCompression(t, cfg, 28000, 20000)
+	assertLiveCompression(t, cfg, 36000, 28000)
 	if cfg.RealtimeInputConfig == nil || cfg.RealtimeInputConfig.AutomaticActivityDetection == nil {
 		t.Fatalf("automatic activity detection not configured: %+v", cfg.RealtimeInputConfig)
 	}
@@ -333,7 +383,7 @@ func TestBuildLiveConnectConfigMinimal(t *testing.T) {
 	if len(cfg.Tools) != 0 {
 		t.Fatal("empty options must not declare tools")
 	}
-	assertLiveCompression(t, cfg, 28000, 20000)
+	assertLiveCompression(t, cfg, 36000, 28000)
 
 	// A spoken language without a voice still has no Live API counterpart.
 	spoken := buildLiveConnectConfig(&insights.RealtimeSessionOptions{SpokenLang: "es-MX"})
@@ -1139,6 +1189,152 @@ func TestLiveSessionDeferredContextSurvivesToolCalls(t *testing.T) {
 			t.Fatalf("the follow-up turn must flush the deferred context: %+v", conn.contents)
 		}
 	})
+}
+
+// The whiteboard capture result resumes the generation that has to see the
+// snapshot it describes. Its passive prelude (session state anchor and image
+// caption) arrived while the call was pending, so the result releases that
+// prelude ahead of the response: left for the answer's TurnComplete it would
+// never reach the visual answer it belongs to.
+func TestLiveSessionCaptureResultReleasesPreludeBeforeResponse(t *testing.T) {
+	const captureTool = "whiteboard_capture_snapshot"
+	const anchor = "[SYSTEM CONTEXT — session_state]\nanchor before the capture"
+	const caption = "the attached image is the whiteboard just described"
+
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent(captureTool))
+	// The service sends the fresh anchor, the capture image and its caption
+	// while the call is pending.
+	if err := s.SendContextText("user", anchor, false); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if err := s.SendImage("image/webp", []byte("RIFF....WEBP"), caption); err != nil {
+		t.Fatalf("SendImage: %v", err)
+	}
+	// The image is realtime input and reaches the socket at once; the passive
+	// anchor and caption wait for the result.
+	assertWire(t, conn, "realtime:image")
+
+	if err := s.SendToolResult("call-"+captureTool, captureTool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("a capture result must resume generation, got %s", got)
+	}
+	assertWire(t, conn,
+		"realtime:image",
+		"content:"+anchor,
+		"content:"+caption,
+		"tool:"+captureTool,
+	)
+
+	// Nothing is left to flush once the answer turn completes: the image, anchor
+	// and caption each travelled once and ahead of the result.
+	s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}})
+	assertWire(t, conn,
+		"realtime:image",
+		"content:"+anchor,
+		"content:"+caption,
+		"tool:"+captureTool,
+	)
+}
+
+// A failed capture result still resumes the generation that carries the
+// recovery, so its prelude travels ahead of the error response too.
+func TestLiveSessionFailedCaptureResultReleasesPrelude(t *testing.T) {
+	const captureTool = "whiteboard_capture_snapshot"
+	const anchor = "[SYSTEM CONTEXT — session_state]\nanchor before the capture"
+
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent(captureTool))
+	if err := s.SendContextText("user", anchor, false); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if err := s.SendToolResult("call-"+captureTool, captureTool, `{"ok":false}`, true); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("a failed capture result must resume generation, got %s", got)
+	}
+	assertWire(t, conn, "content:"+anchor, "tool:"+captureTool)
+}
+
+// Only the capture's own prelude is released early: context deferred before the
+// capture call belongs to another turn and keeps waiting for that turn to end.
+func TestLiveSessionCaptureResultLeavesOlderDeferredContext(t *testing.T) {
+	const captureTool = "whiteboard_capture_snapshot"
+
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(spokenEvent())
+	if err := s.SendContextText("user", "older context", false); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	s.translateMessage(toolCallEvent(captureTool))
+	if err := s.SendContextText("user", "capture anchor", false); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if err := s.SendToolResult("call-"+captureTool, captureTool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	assertWire(t, conn, "content:capture anchor", "tool:"+captureTool)
+
+	// The older context was not part of the capture prelude, so it waits for the
+	// answer turn to end.
+	s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}})
+	assertWire(t, conn, "content:capture anchor", "tool:"+captureTool, "content:older context")
+}
+
+// A second result for an already answered capture call is ignored: the prelude
+// went out once and is never sent twice.
+func TestLiveSessionDuplicateCaptureResultDoesNotResendPrelude(t *testing.T) {
+	const captureTool = "whiteboard_capture_snapshot"
+
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent(captureTool))
+	if err := s.SendContextText("user", "capture anchor", false); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if err := s.SendToolResult("call-"+captureTool, captureTool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	assertWire(t, conn, "content:capture anchor", "tool:"+captureTool)
+
+	if err := s.SendToolResult("call-"+captureTool, captureTool, `{"ok":true}`, false); err != nil {
+		t.Fatalf("duplicate SendToolResult: %v", err)
+	}
+	assertWire(t, conn, "content:capture anchor", "tool:"+captureTool)
+}
+
+// The non-capture control: a write tool result keeps the existing deferral, so
+// its follow-up turn still flushes the passive context only at TurnComplete.
+func TestLiveSessionNonCaptureResultKeepsDeferredContext(t *testing.T) {
+	const anchor = "the board is locked"
+
+	conn := &fakeConn{}
+	s := newTestLiveSession(conn)
+
+	s.translateMessage(toolCallEvent("notepad_write"))
+	if err := s.SendContextText("user", anchor, false); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if err := s.SendToolResult("call-notepad_write", "notepad_write", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	if got := scheduleOf(conn); got != genai.FunctionResponseSchedulingWhenIdle {
+		t.Fatalf("an unnarrated write must resume generation, got %s", got)
+	}
+	assertWire(t, conn, "tool:notepad_write")
+
+	s.translateMessage(&genai.LiveServerMessage{ServerContent: &genai.LiveServerContent{TurnComplete: true}})
+	assertWire(t, conn, "tool:notepad_write", "content:"+anchor)
 }
 
 // A turn can complete before its tool call is answered. The WHEN_IDLE result then
