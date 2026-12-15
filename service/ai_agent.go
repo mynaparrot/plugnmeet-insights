@@ -378,6 +378,10 @@ type AIAgent struct {
 	// Its turn-complete is silent and must not advance the anchor cadence.
 	toolTurn atomic.Bool
 
+	// whiteboardRetries bounds a whiteboard mutation that keeps failing in the
+	// browser, so a repeated identical call cannot loop for the whole turn.
+	whiteboardRetries whiteboardRetryGuard
+
 	// captureMu guards the reconciliation between a whiteboard_capture_snapshot
 	// tool call and the whiteboard_scene snapshot the client sends beside it.
 	captureMu            sync.Mutex

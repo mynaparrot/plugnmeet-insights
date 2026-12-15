@@ -1,6 +1,7 @@
 package insightsservice
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"regexp"
@@ -1645,6 +1646,61 @@ func TestBuildLockedSystemInstructionExplainsInteractiveSurfaces(t *testing.T) {
 	} {
 		if strings.Contains(got, gone) {
 			t.Errorf("surface guidance still carries the old corner-label advice %q", gone)
+		}
+	}
+}
+
+// surfaceRoomBackend is the smallest RoomInfoBackend the surface check needs:
+// it only exists so set_workspace_lock is registered.
+type surfaceRoomBackend struct{}
+
+func (surfaceRoomBackend) GetRoomSnapshot(context.Context, string) (*mcp.RoomSnapshot, error) {
+	return &mcp.RoomSnapshot{}, nil
+}
+
+func (surfaceRoomBackend) SetWorkspaceLock(context.Context, string, string, bool, string) error {
+	return nil
+}
+
+func (surfaceRoomBackend) SetWorkspaceVisibility(context.Context, string, string, bool) error {
+	return nil
+}
+
+// The surface section names the tools it talks about. Every name must exist in
+// the registry a room with whiteboard and notepad writes builds, so a renamed
+// tool cannot leave a dangling pointer in the instruction.
+func TestBuildLockedSystemInstructionNamesRegisteredSurfaceTools(t *testing.T) {
+	reg := mcp.BuildRoomToolRegistry(
+		&plugnmeet.InsightsAIAgentFeatures{AllowWhiteboardWrite: true, AllowNotepadWrite: true},
+		mcp.ToolDependencies{Room: surfaceRoomBackend{}},
+	)
+	registered := make(map[string]bool, len(reg.Specs()))
+	for _, spec := range reg.Specs() {
+		registered[spec.Name] = true
+	}
+
+	instruction := BuildLockedSystemInstruction(testBoundaryConfig("teacher"))
+	if !strings.Contains(instruction, "Whiteboard rules shared by every drawing tool (the tool schemas point here):") {
+		t.Error("the pointer to the shared whiteboard rules is missing")
+	}
+
+	start := strings.Index(instruction, "How participants reach you:")
+	if start < 0 {
+		t.Fatal("the surface section is missing")
+	}
+	section := instruction[start:]
+	if end := strings.Index(section, "\nWhiteboard rules shared by every drawing tool"); end >= 0 {
+		section = section[:end]
+	}
+
+	pattern := regexp.MustCompile(`(?:whiteboard|notepad)_[a-z_]+|\bset_workspace_lock\b`)
+	names := pattern.FindAllString(section, -1)
+	if len(names) == 0 {
+		t.Fatal("the surface section names no tools")
+	}
+	for _, name := range names {
+		if !registered[name] {
+			t.Errorf("the surface section names %q, which the room registry does not provide", name)
 		}
 	}
 }

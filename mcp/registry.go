@@ -91,6 +91,10 @@ type ToolResult struct {
 	OutputJSON string
 	IsError    bool
 	Duration   time.Duration
+	// ClientFailure marks a failure that came back from the browser side of a
+	// client tool, as opposed to a local rejection (unknown tool, locked scope,
+	// invalid arguments, unmet preconditions) that the client never saw.
+	ClientFailure bool
 }
 
 // Registry holds the tools available to one room session.

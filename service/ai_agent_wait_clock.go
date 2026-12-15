@@ -698,6 +698,8 @@ func (a *AIAgent) noteParticipantSpeechStarted() {
 // message calls it too, after its own turn already started, so only the pacing is
 // updated there and no passive note is injected behind it.
 func (a *AIAgent) onWaitClockUserSpeech() {
+	// The participant took the turn, so a whiteboard mutation that kept failing for them gets a fresh retry budget.
+	a.whiteboardRetries.reset()
 	// A note is only useful before a reply starts: VAD often moves the agent to
 	// THINKING before STT finalizes, and a passive note sent then lands at the end
 	// of a later turn instead.

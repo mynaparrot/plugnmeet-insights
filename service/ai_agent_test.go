@@ -586,6 +586,387 @@ func TestAIAgentWhiteboardSceneIgnoresEmptySnapshot(t *testing.T) {
 	}
 }
 
+// whiteboardClientRPC is the browser side of the whiteboard tools: it counts the
+// calls that reached the client and answers them with err, or with a success.
+type whiteboardClientRPC struct {
+	mu    sync.Mutex
+	calls []mcp.ToolCall
+	err   error
+}
+
+func (c *whiteboardClientRPC) CallClientTool(_ context.Context, call mcp.ToolCall, _ time.Duration) (mcp.ToolResult, error) {
+	c.mu.Lock()
+	c.calls = append(c.calls, call)
+	err := c.err
+	c.mu.Unlock()
+
+	if err != nil {
+		return mcp.ToolResult{}, err
+	}
+	return mcp.ToolResult{OutputJSON: `{"ok":true}`}, nil
+}
+
+func (c *whiteboardClientRPC) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.calls)
+}
+
+func (c *whiteboardClientRPC) setError(err error) {
+	c.mu.Lock()
+	c.err = err
+	c.mu.Unlock()
+}
+
+// whiteboardTestRegistry holds the real whiteboard tool declarations, so the
+// arguments of a call are validated exactly as they are in a room.
+func whiteboardTestRegistry() *mcp.Registry {
+	return mcp.BuildRoomToolRegistry(
+		&plugnmeet.InsightsAIAgentFeatures{AllowWhiteboardWrite: true},
+		mcp.ToolDependencies{},
+	)
+}
+
+func lastToolResult(env *agentTestEnv) fake.ToolResult {
+	results := env.session.ToolResults()
+	return results[len(results)-1]
+}
+
+// The canvas a failing drawing call produces: the first two identical calls
+// reach the client and fail there, and the third is refused before the browser.
+func TestAIAgentBlocksRepeatedFailingWhiteboardMutation(t *testing.T) {
+	client := &whiteboardClientRPC{err: errors.New("the whiteboard refused the layout")}
+	env := newAgentTestEnv(t, whiteboardTestRegistry(), func(args *aiAgentCoreArgs) {
+		args.ClientRPC = client
+	})
+
+	args := `{"shapes":[{"type":"rectangle","label":"A","layout":"between_elements"}]}`
+	for i := 0; i < whiteboardFailureCap+1; i++ {
+		pushToolCall(t, env, fmt.Sprintf("draw-%d", i), mcp.ToolWhiteboardDrawShapes, args)
+	}
+
+	if got := client.count(); got != whiteboardFailureCap {
+		t.Fatalf("the client saw %d calls, want %d", got, whiteboardFailureCap)
+	}
+	results := env.session.ToolResults()
+	for i := 0; i < whiteboardFailureCap; i++ {
+		if !results[i].IsError || !strings.Contains(results[i].ResultJSON, "refused the layout") {
+			t.Fatalf("result %d must be the client failure, got %+v", i, results[i])
+		}
+	}
+	blocked := results[whiteboardFailureCap]
+	if !blocked.IsError {
+		t.Fatalf("the third identical call must be an error result, got %+v", blocked)
+	}
+	if !strings.Contains(blocked.ResultJSON, "was already sent to the whiteboard 2 times") {
+		t.Errorf("the blocked result must state why it was refused: %s", blocked.ResultJSON)
+	}
+	for _, hint := range []string{"Do not repeat it", "change the call", "tell the participant"} {
+		if !strings.Contains(blocked.ResultJSON, hint) {
+			t.Errorf("the blocked result must tell the model what to do instead (%q): %s", hint, blocked.ResultJSON)
+		}
+	}
+}
+
+// The budget belongs to the intent, not to the element it names: alternating the
+// anchor of the same below_element drawing shares one cap, while a different
+// layout is still a new request.
+func TestAIAgentWhiteboardRetryCapSharesAlternatingElementIDs(t *testing.T) {
+	client := &whiteboardClientRPC{err: errors.New("no room below that element")}
+	env := newAgentTestEnv(t, whiteboardTestRegistry(), func(args *aiAgentCoreArgs) {
+		args.ClientRPC = client
+	})
+
+	below := func(anchor string) string {
+		return fmt.Sprintf(`{"shapes":[{"type":"rectangle","label":"A","layout":"below_element","anchor_element_id":%q}]}`, anchor)
+	}
+	for i, anchor := range []string{"el-1", "el-2"} {
+		pushToolCall(t, env, fmt.Sprintf("below-%d", i), mcp.ToolWhiteboardDrawShapes, below(anchor))
+		if res := lastToolResult(env); !res.IsError {
+			t.Fatalf("below_element on %s must reach the client and fail, got %+v", anchor, res)
+		}
+	}
+	pushToolCall(t, env, "below-3", mcp.ToolWhiteboardDrawShapes, below("el-3"))
+	if got := client.count(); got != whiteboardFailureCap {
+		t.Fatalf("a third below_element anchor must be blocked before the browser, client saw %d", got)
+	}
+	if res := lastToolResult(env); !strings.Contains(res.ResultJSON, "was already sent to the whiteboard 2 times") {
+		t.Fatalf("the third below_element call must be refused locally: %s", res.ResultJSON)
+	}
+
+	// A different layout against a fresh anchor is a new request.
+	beside := `{"shapes":[{"type":"rectangle","label":"A","layout":"right_of_element","anchor_element_id":"el-4"}]}`
+	pushToolCall(t, env, "beside", mcp.ToolWhiteboardDrawShapes, beside)
+	if got := client.count(); got != whiteboardFailureCap+1 {
+		t.Fatalf("the other layout must reach the client, client saw %d", got)
+	}
+}
+
+// Direction and board action are part of the intent too: repeating one is
+// capped, while a different direction or action is still dispatched.
+func TestAIAgentWhiteboardRetryCapFollowsOperationAndAction(t *testing.T) {
+	client := &whiteboardClientRPC{err: errors.New("nothing can move there")}
+	env := newAgentTestEnv(t, whiteboardTestRegistry(), func(args *aiAgentCoreArgs) {
+		args.ClientRPC = client
+	})
+
+	up := func(target string) string {
+		return fmt.Sprintf(`{"target_element_id":%q,"direction":"up"}`, target)
+	}
+	pushToolCall(t, env, "up-1", mcp.ToolWhiteboardMoveElements, up("el-1"))
+	pushToolCall(t, env, "up-2", mcp.ToolWhiteboardMoveElements, up("el-2"))
+	pushToolCall(t, env, "up-3", mcp.ToolWhiteboardMoveElements, up("el-3"))
+	if got := client.count(); got != whiteboardFailureCap {
+		t.Fatalf("repeated direction=up moves must be capped, client saw %d", got)
+	}
+	pushToolCall(t, env, "down-1", mcp.ToolWhiteboardMoveElements, `{"target_element_id":"el-4","direction":"down"}`)
+	if got := client.count(); got != whiteboardFailureCap+1 {
+		t.Fatalf("a different direction must reach the client, client saw %d", got)
+	}
+
+	clear := `{"action":"clear_board","confirm":true}`
+	before := client.count()
+	for i := 0; i < whiteboardFailureCap+1; i++ {
+		pushToolCall(t, env, fmt.Sprintf("clear-%d", i), mcp.ToolWhiteboardManageBoard, clear)
+	}
+	if got := client.count(); got != before+whiteboardFailureCap {
+		t.Fatalf("a repeated clear_board must be capped, client saw %d calls", got)
+	}
+	if res := lastToolResult(env); !strings.Contains(res.ResultJSON, "was already sent to the whiteboard 2 times") {
+		t.Fatalf("the repeated clear_board must be refused locally: %s", res.ResultJSON)
+	}
+	pushToolCall(t, env, "lock", mcp.ToolWhiteboardManageBoard, `{"action":"lock_board"}`)
+	if got := client.count(); got != before+whiteboardFailureCap+1 {
+		t.Fatalf("a different board action must reach the client, client saw %d", got)
+	}
+}
+
+// A retry that asks the board for something else is a new request, and a call
+// that succeeds clears the budget of every kind.
+func TestAIAgentAllowsCorrectedWhiteboardRetryAndResetsOnSuccess(t *testing.T) {
+	client := &whiteboardClientRPC{err: errors.New("that layout does not fit")}
+	env := newAgentTestEnv(t, whiteboardTestRegistry(), func(args *aiAgentCoreArgs) {
+		args.ClientRPC = client
+	})
+
+	failing := `{"shapes":[{"type":"rectangle","label":"A","layout":"inside_element","anchor_element_id":"el-1"}]}`
+	for i := 0; i < whiteboardFailureCap; i++ {
+		pushToolCall(t, env, fmt.Sprintf("fail-%d", i), mcp.ToolWhiteboardDrawShapes, failing)
+	}
+	pushToolCall(t, env, "blocked", mcp.ToolWhiteboardDrawShapes, failing)
+	if got := client.count(); got != whiteboardFailureCap {
+		t.Fatalf("the repeat after the cap must not reach the client, client saw %d", got)
+	}
+
+	// The corrected call is a different request, so it is dispatched.
+	corrected := `{"shapes":[{"type":"rectangle","label":"A","layout":"free_space"}]}`
+	pushToolCall(t, env, "corrected", mcp.ToolWhiteboardDrawShapes, corrected)
+	if got := client.count(); got != whiteboardFailureCap+1 {
+		t.Fatalf("the corrected retry must reach the client, client saw %d", got)
+	}
+	if res := lastToolResult(env); strings.Contains(res.ResultJSON, "was already sent to the whiteboard") {
+		t.Fatalf("the corrected retry must not be blocked: %s", res.ResultJSON)
+	}
+
+	// The surface answered, so the original request has its budget back.
+	client.setError(nil)
+	pushToolCall(t, env, "other", mcp.ToolWhiteboardDrawShapes, `{"shapes":[{"type":"ellipse","label":"B"}]}`)
+	if res := lastToolResult(env); res.IsError {
+		t.Fatalf("the succeeding call must complete, got %+v", res)
+	}
+	pushToolCall(t, env, "after-success", mcp.ToolWhiteboardDrawShapes, failing)
+	if got := client.count(); got != whiteboardFailureCap+3 {
+		t.Fatalf("a success must clear the failure budget, client saw %d calls", got)
+	}
+	if res := lastToolResult(env); res.IsError || strings.Contains(res.ResultJSON, "was already sent to the whiteboard") {
+		t.Fatalf("the call after a success must be dispatched: %+v", res)
+	}
+}
+
+// Reading the board is never guarded: a failing snapshot may be repeated.
+func TestAIAgentReadOnlyWhiteboardToolsAreNotRetryGuarded(t *testing.T) {
+	client := &whiteboardClientRPC{err: errors.New("no scene to read")}
+	env := newAgentTestEnv(t, whiteboardTestRegistry(), func(args *aiAgentCoreArgs) {
+		args.ClientRPC = client
+	})
+
+	args := `{"scope":"viewport","include_image":false}`
+	for i := 0; i < whiteboardFailureCap+2; i++ {
+		pushToolCall(t, env, fmt.Sprintf("capture-%d", i), mcp.ToolWhiteboardCaptureSnapshot, args)
+	}
+	if got := client.count(); got != whiteboardFailureCap+2 {
+		t.Fatalf("every read must reach the client, client saw %d", got)
+	}
+	for i, res := range env.session.ToolResults() {
+		if strings.Contains(res.ResultJSON, "was already sent to the whiteboard") {
+			t.Fatalf("result %d was guarded: %s", i, res.ResultJSON)
+		}
+	}
+}
+
+// A call the server rejects before it reaches the browser is no evidence that the
+// drawing fails, so it cannot spend the retry budget.
+func TestAIAgentLocalToolRejectionDoesNotSpendWhiteboardRetryBudget(t *testing.T) {
+	client := &whiteboardClientRPC{}
+	env := newAgentTestEnv(t, whiteboardTestRegistry(), func(args *aiAgentCoreArgs) {
+		args.ClientRPC = client
+	})
+
+	// The wait hint is outside the declared 3-180s range, so validation refuses it.
+	args := `{"shapes":[{"type":"rectangle"}],"expected_user_wait_seconds":999}`
+	for i := 0; i < whiteboardFailureCap+1; i++ {
+		pushToolCall(t, env, fmt.Sprintf("invalid-%d", i), mcp.ToolWhiteboardDrawShapes, args)
+	}
+	if got := client.count(); got != 0 {
+		t.Fatalf("an invalid call must not reach the browser, client saw %d", got)
+	}
+	for i, res := range env.session.ToolResults() {
+		if !res.IsError {
+			t.Fatalf("result %d must be the validation error, got %+v", i, res)
+		}
+		if strings.Contains(res.ResultJSON, "was already sent to the whiteboard") {
+			t.Fatalf("result %d was guarded: %s", i, res.ResultJSON)
+		}
+	}
+}
+
+// A new participant turn starts a new budget, by voice and by typed chat.
+func TestAIAgentWhiteboardRetryBudgetResetsOnParticipantTurn(t *testing.T) {
+	client := &whiteboardClientRPC{err: errors.New("the whiteboard refused the layout")}
+	env := newAgentTestEnv(t, whiteboardTestRegistry(), func(args *aiAgentCoreArgs) {
+		args.ClientRPC = client
+	})
+
+	args := `{"shapes":[{"type":"rectangle","label":"A"}]}`
+	spendBudget := func(prefix string) {
+		for i := 0; i < whiteboardFailureCap; i++ {
+			pushToolCall(t, env, fmt.Sprintf("%s-fail-%d", prefix, i), mcp.ToolWhiteboardDrawShapes, args)
+		}
+		pushToolCall(t, env, prefix+"-blocked", mcp.ToolWhiteboardDrawShapes, args)
+		if res := lastToolResult(env); !strings.Contains(res.ResultJSON, "was already sent to the whiteboard") {
+			t.Fatalf("%s: the repeat after the cap must be blocked: %s", prefix, res.ResultJSON)
+		}
+	}
+
+	spendBudget("speech")
+	before := client.count()
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Final: true, Text: "make it smaller"})
+	pushToolCall(t, env, "after-speech", mcp.ToolWhiteboardDrawShapes, args)
+	if got := client.count(); got != before+1 {
+		t.Fatalf("participant speech must clear the budget, client saw %d calls", got)
+	}
+
+	spendBudget("chat")
+	before = client.count()
+	if err := env.agent.HandleParticipantChatMessage("user-1", "Sam", "try it again"); err != nil {
+		t.Fatalf("HandleParticipantChatMessage: %v", err)
+	}
+	pushToolCall(t, env, "after-chat", mcp.ToolWhiteboardDrawShapes, args)
+	if got := client.count(); got != before+1 {
+		t.Fatalf("participant chat must clear the budget, client saw %d calls", got)
+	}
+}
+
+// Equivalent calls share one intent: element ids, content, text and the pacing
+// hint never separate them, while a different layout, direction or action does.
+// Read-only tools have no intent at all.
+func TestWhiteboardMutationKeyGroupsEquivalentRequests(t *testing.T) {
+	first, ok := whiteboardMutationKey(mcp.ToolWhiteboardDrawShapes,
+		`{"shapes":[{"type":"rectangle","label":"A  box","layout":"below_element","anchor_element_id":"el-1"}],"expected_user_wait_seconds":10}`)
+	if !ok {
+		t.Fatal("whiteboard_draw_shapes is a whiteboard mutation")
+	}
+	second, ok := whiteboardMutationKey(mcp.ToolWhiteboardDrawShapes,
+		`{"expected_user_wait_seconds":45,"shapes":[{"label":" A box ","type":"ellipse","target_element_id":"el-9","layout":" below_element ","stroke_color":null,"target_text":""}]}`)
+	if !ok {
+		t.Fatal("whiteboard_draw_shapes is a whiteboard mutation")
+	}
+	if first != second {
+		t.Errorf("equivalent calls must share one intent:\n%s\n%s", first, second)
+	}
+
+	beside, _ := whiteboardMutationKey(mcp.ToolWhiteboardDrawShapes,
+		`{"shapes":[{"type":"rectangle","label":"A box","layout":"right_of_element","anchor_element_id":"el-1"}]}`)
+	if beside == first {
+		t.Errorf("a different layout must not share the intent of the failing one: %s", beside)
+	}
+
+	up, _ := whiteboardMutationKey(mcp.ToolWhiteboardMoveElements, `{"target_element_id":"el-1","direction":"up"}`)
+	if again, _ := whiteboardMutationKey(mcp.ToolWhiteboardMoveElements, `{"target_element_id":"el-7","direction":"up"}`); again != up {
+		t.Errorf("alternating the target of the same direction must share one intent:\n%s\n%s", up, again)
+	}
+	if down, _ := whiteboardMutationKey(mcp.ToolWhiteboardMoveElements, `{"target_element_id":"el-9","direction":"down"}`); down == up {
+		t.Errorf("a different direction must not share the intent of direction=up: %s", down)
+	}
+
+	clearBoard, _ := whiteboardMutationKey(mcp.ToolWhiteboardManageBoard, `{"action":"clear_board","confirm":true}`)
+	if lockBoard, _ := whiteboardMutationKey(mcp.ToolWhiteboardManageBoard, `{"action":"lock_board"}`); lockBoard == clearBoard {
+		t.Errorf("a different board action must not share the intent of clear_board: %s", lockBoard)
+	}
+	if paged, _ := whiteboardMutationKey(mcp.ToolWhiteboardManageBoard, `{"action":"clear_board","page":2}`); paged != clearBoard {
+		t.Errorf("the same board action must share one intent: %s != %s", paged, clearBoard)
+	}
+
+	otherTool, _ := whiteboardMutationKey(mcp.ToolWhiteboardWriteContent,
+		`{"shapes":[{"type":"rectangle","label":"A box"}]}`)
+	if otherTool == first {
+		t.Errorf("two tools must never share one intent: %s", otherTool)
+	}
+
+	if key, ok := whiteboardMutationKey(mcp.ToolWhiteboardDrawShapes, `{`); !ok || !strings.HasPrefix(key, mcp.ToolWhiteboardDrawShapes+"|raw:") {
+		t.Errorf("an unparsable payload must keep its own intent, got %q", key)
+	}
+	if key, ok := whiteboardMutationKey(mcp.ToolWhiteboardCaptureSnapshot, `{"scope":"viewport"}`); ok || key != "" {
+		t.Errorf("whiteboard_capture_snapshot must not be guarded, got %q", key)
+	}
+	if key, ok := whiteboardMutationKey(mcp.ToolWhiteboardLaserPoint, `{}`); ok || key != "" {
+		t.Errorf("whiteboard_laser_point must not be guarded, got %q", key)
+	}
+}
+
+// The guard itself: the budget, the reset hooks and the terminal message.
+func TestWhiteboardRetryGuardCountsOnlyClientFailures(t *testing.T) {
+	var guard whiteboardRetryGuard
+	call := mcp.ToolCall{CallID: "call-1", ToolName: mcp.ToolWhiteboardDrawShapes}
+	key, _ := whiteboardMutationKey(call.ToolName, `{"shapes":[{"type":"rectangle"}]}`)
+
+	failure := mcp.ToolResult{OutputJSON: `{"ok":false}`, IsError: true, ClientFailure: true}
+	for i := 0; i < whiteboardFailureCap; i++ {
+		if _, blocked := guard.blocked(call, key); blocked {
+			t.Fatalf("attempt %d is below the cap and must not be blocked", i+1)
+		}
+		guard.recordResult(key, failure)
+	}
+	blockedResult, blocked := guard.blocked(call, key)
+	if !blocked {
+		t.Fatal("the attempt after the cap must be blocked")
+	}
+	if !blockedResult.IsError || blockedResult.CallID != call.CallID || blockedResult.ToolName != call.ToolName {
+		t.Errorf("the blocked result must answer the call as an error: %+v", blockedResult)
+	}
+
+	// A local rejection is not a client failure and cannot extend the budget.
+	guard.reset()
+	guard.recordResult(key, mcp.ToolResult{OutputJSON: `{"ok":false}`, IsError: true})
+	guard.recordResult(key, mcp.ToolResult{OutputJSON: `{"ok":false}`, IsError: true})
+	if _, blocked := guard.blocked(call, key); blocked {
+		t.Fatal("a locally rejected call must not spend the retry budget")
+	}
+
+	// A success clears what has been counted, a reset starts over.
+	guard.recordResult(key, failure)
+	guard.recordResult(key, mcp.ToolResult{OutputJSON: `{"ok":true}`})
+	if _, blocked := guard.blocked(call, key); blocked {
+		t.Fatal("a successful whiteboard call must clear the budget")
+	}
+	guard.recordResult(key, failure)
+	guard.recordResult(key, failure)
+	guard.reset()
+	if _, blocked := guard.blocked(call, key); blocked {
+		t.Fatal("a participant turn must clear the budget")
+	}
+}
+
 func TestAIAgentParticipantChatMessageTriggersAnAnswer(t *testing.T) {
 	env := newAgentTestEnv(t, nil, nil)
 

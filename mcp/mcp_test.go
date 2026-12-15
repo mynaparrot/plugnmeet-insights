@@ -601,6 +601,50 @@ func TestExecutorClientRPCDelivery(t *testing.T) {
 	}
 }
 
+// Only a failure that came back from the browser is a client failure: a local
+// rejection of the request tells the caller nothing about the client, so it stays
+// unflagged.
+func TestExecutorMarksClientFailuresOnlyAfterDispatch(t *testing.T) {
+	reg := BuildRoomToolRegistry(fullFeatures(), testDeps())
+	call := ToolCall{
+		CallID:    "call-1",
+		RoomID:    "room-1",
+		SessionID: "s1",
+		ToolName:  ToolWhiteboardDrawFreehandSVG,
+		ArgsJSON:  `{"svg":"<circle cx=\"50\" cy=\"50\" r=\"40\"/>","x":10,"y":20}`,
+	}
+
+	rpc := &fakeClientRPC{errResult: errors.New("the whiteboard refused the layout")}
+	res := NewExecutor(ExecutorOptions{Registry: reg, Client: rpc}).Execute(context.Background(), call)
+	if !res.IsError || !res.ClientFailure {
+		t.Fatalf("a dispatched failure must be a client failure: %+v", res)
+	}
+
+	// Nothing to dispatch to: the browser never saw the call.
+	noClient := NewExecutor(ExecutorOptions{Registry: reg}).Execute(context.Background(), call)
+	if !noClient.IsError || noClient.ClientFailure {
+		t.Fatalf("an undelivered call must not be a client failure: %+v", noClient)
+	}
+
+	// Rejected before dispatch, so the client never saw it either: the wait hint
+	// is outside the declared 3-180s range.
+	rpc = &fakeClientRPC{result: ToolResult{OutputJSON: `{"ok":true}`}}
+	invalid := call
+	invalid.ToolName = ToolWhiteboardWriteContent
+	invalid.ArgsJSON = `{"blocks":[{"text":"hi"}],"expected_user_wait_seconds":999}`
+	res = NewExecutor(ExecutorOptions{Registry: reg, Client: rpc}).Execute(context.Background(), invalid)
+	if !res.IsError || res.ClientFailure || rpc.calls != 0 {
+		t.Fatalf("a locally rejected call must not be a client failure: %+v (client calls %d)", res, rpc.calls)
+	}
+
+	// A success is never a failure.
+	rpc = &fakeClientRPC{result: ToolResult{OutputJSON: `{"ok":true}`}}
+	ok := NewExecutor(ExecutorOptions{Registry: reg, Client: rpc}).Execute(context.Background(), call)
+	if ok.IsError || ok.ClientFailure {
+		t.Fatalf("a delivered call must not be a failure: %+v", ok)
+	}
+}
+
 func TestNotepadWriteActivatesNotepadFirst(t *testing.T) {
 	notepad := &fakeNotepadBackend{}
 	deps := testDeps()

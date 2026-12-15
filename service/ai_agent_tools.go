@@ -606,6 +606,18 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 	a.recordToolUse(ev.ToolName)
 	// A tool call is already a turn of this session, so a greeting that is still waiting must not speak first.
 	a.noteConversationStarted()
+	// The semantic kind of the whiteboard mutation this call would make, empty for every other tool. A kind that
+	// already failed twice in this participant turn is refused here: the same request would fail in the browser the
+	// same way, and the model gets a terminal result that tells it to change the call instead of repeating it.
+	mutationKey, _ := whiteboardMutationKey(ev.ToolName, ev.ArgsJSON)
+	if mutationKey != "" {
+		if blocked, ok := a.whiteboardRetries.blocked(call, mutationKey); ok {
+			a.logger.WithFields(logrus.Fields{"callId": ev.CallID, "tool": ev.ToolName}).Debug("ai agent: whiteboard retry blocked")
+			a.recordToolTranscript(ev.ToolName)
+			a.sendToolResult(session, ev.CallID, ev.ToolName, blocked)
+			return
+		}
+	}
 	// What the call changes about the lesson decides the next silence window.
 	a.onToolCallWaitClock(ev.ToolName, ev.ArgsJSON)
 
@@ -630,6 +642,11 @@ func (a *AIAgent) handleToolCall(session insights.RealtimeSession, ev insights.R
 	// Never block the event loop: audio and barge-in keep flowing while a tool runs.
 	go func() {
 		res := a.executor.Execute(a.ctx, call)
+		// A whiteboard mutation that reached the browser and failed spends its retry budget; one that succeeded
+		// clears every count, because the surface is answering again.
+		if mutationKey != "" {
+			a.whiteboardRetries.recordResult(mutationKey, res)
+		}
 		// What the tool did to the lesson is part of the record, not only speech.
 		a.recordToolTranscript(ev.ToolName)
 		fields := logrus.Fields{
