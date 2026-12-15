@@ -547,7 +547,8 @@ func canonicalSceneCoversCapture(scene string, fields map[string]json.RawMessage
 
 // HandleParticipantChatMessage forwards one message a participant typed in the
 // AI Chat box to the live session, framed as untrusted data, and lets the agent
-// answer it straight away.
+// answer it straight away. A session with a participant-text channel takes it
+// there; every other provider gets it as triggered context.
 func (a *AIAgent) HandleParticipantChatMessage(userID, userName, text string) error {
 	if strings.TrimSpace(text) == "" {
 		return errors.New("ai agent: the chat message is empty")
@@ -570,7 +571,7 @@ func (a *AIAgent) HandleParticipantChatMessage(userID, userName, text string) er
 	frame := WrapUntrustedParticipantChatMessage(userID, userName, text)
 	a.noteGenerationTrigger("participant_chat")
 	a.logContextInjected("participant_chat", len(frame), true, 0)
-	if err := session.SendContextText("user", frame, true); err != nil {
+	if err := insights.SendParticipantText(session, frame); err != nil {
 		// The message never reached the model, so the turn stays with nobody: no state change, no transcript
 		// entry, and the participant may try again once the interval passed.
 		a.submitMu.Unlock()

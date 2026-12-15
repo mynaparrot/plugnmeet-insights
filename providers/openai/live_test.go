@@ -499,6 +499,637 @@ func TestBoundLiveAppend(t *testing.T) {
 	}
 }
 
+// A message a participant typed belongs to the delegated Responses backend: the
+// speech model would narrate its own wording of a commentary append, and an
+// append would cut a long message off at the speech context budget.
+func TestLiveSessionSendParticipantTextUsesResponsesItem(t *testing.T) {
+	long := strings.Repeat("explain the second fraction ", 40)
+	if runes := len([]rune(long)); runes <= liveAppendMaxRunes {
+		t.Fatalf("the test payload must exceed the append budget: %d runes", runes)
+	}
+
+	for _, text := range []string{"How do I spell necessary?", long} {
+		conn := &fakeLiveConn{}
+		s, err := newTestLiveSession(conn)
+		if err != nil {
+			t.Fatalf("newLiveSession: %v", err)
+		}
+
+		if err = s.SendParticipantText(text); err != nil {
+			t.Fatalf("SendParticipantText: %v", err)
+		}
+
+		events := conn.sentEvents()
+		if len(events) != 2 {
+			t.Fatalf("participant text must send its item and one response.create: %+v", events)
+		}
+		for _, event := range events {
+			if event.OfSessionCommentaryAppend != nil {
+				t.Fatalf("participant chat must never reach the commentary: %+v", event)
+			}
+			if event.OfSessionThinkingAppend != nil || event.OfSessionInstructionsAppend != nil {
+				t.Fatalf("participant chat must never be a session append: %+v", event)
+			}
+		}
+
+		item := events[0].OfResponseItemCreate
+		if item == nil || item.Item.OfInputMessage == nil {
+			t.Fatalf("the participant text must arrive as a user item: %+v", events[0])
+		}
+		message := item.Item.OfInputMessage
+		if message.Role != liveSpeakerUser || len(message.Content) != 1 {
+			t.Fatalf("unexpected participant item: %+v", message)
+		}
+		if got := message.Content[0].OfInputText; got == nil || got.Text != text {
+			t.Fatalf("the participant text must arrive whole, got %+v", got)
+		}
+		if events[1].OfResponseCreate == nil {
+			t.Fatalf("the item must be followed by its response request: %+v", events[1])
+		}
+
+		if err = s.SendParticipantText(""); err != nil {
+			t.Fatalf("empty participant text must be a no-op: %v", err)
+		}
+		if events = conn.sentEvents(); len(events) != 2 {
+			t.Fatalf("empty participant text must not be forwarded: %+v", events)
+		}
+	}
+}
+
+// liveCompletedResponse builds a response.completed event without usage.
+func liveCompletedResponse() live.ServerEventUnion {
+	return live.ServerEventUnion{
+		Type:            liveEventResponse,
+		OfResponseEvent: live.ResponseEvent{Event: map[string]any{"type": liveResponseCompleted}},
+	}
+}
+
+// assertParticipantPair checks one participant item and its single
+// response.create.
+func assertParticipantPair(t *testing.T, itemEvent, createEvent live.ClientEventUnionParam, text string) {
+	t.Helper()
+
+	item := itemEvent.OfResponseItemCreate
+	if item == nil || item.Item.OfInputMessage == nil {
+		t.Fatalf("participant message %q must open with its item: %+v", text, itemEvent)
+	}
+	content := item.Item.OfInputMessage.Content
+	if len(content) != 1 {
+		t.Fatalf("participant message %q must carry one content part: %+v", text, content)
+	}
+	if got := content[0].OfInputText; got == nil || got.Text != text {
+		t.Fatalf("unexpected participant item for %q: %+v", text, item)
+	}
+	if createEvent.OfResponseCreate == nil {
+		t.Fatalf("participant message %q must be paired with one response request: %+v", text, createEvent)
+	}
+}
+
+// Two rapid messages before the server reports the first delegation must not
+// send two response.create requests: the second message waits locally and is
+// released only once the first response settles.
+func TestLiveSessionRapidParticipantTextSerializesResponses(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	texts := []string{"which fraction is bigger?", "and the decimal one?"}
+	if err = s.SendParticipantText(texts[0]); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	if !s.hasPendingWork() {
+		t.Fatal("the first participant request must reserve the turn before delegation.created")
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 2 {
+		t.Fatalf("only the first participant request may go out first: %+v", sent)
+	}
+	assertParticipantPair(t, sent[0], sent[1], texts[0])
+
+	if err = s.SendParticipantText(texts[1]); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	if sent = conn.sentEvents(); len(sent) != 2 {
+		t.Fatalf("the second message must wait for the first response: %+v", sent)
+	}
+
+	s.handleServerEvent(liveCompletedResponse())
+	sent = conn.sentEvents()
+	if len(sent) != 4 {
+		t.Fatalf("the first completion must release exactly the second message: %+v", sent)
+	}
+	assertParticipantPair(t, sent[2], sent[3], texts[1])
+	if !s.hasPendingWork() {
+		t.Fatal("the released second request must reserve the next turn")
+	}
+
+	s.handleServerEvent(liveCompletedResponse())
+	if sent = conn.sentEvents(); len(sent) != 4 {
+		t.Fatalf("the second completion must not replay any request: %+v", sent)
+	}
+	if s.hasPendingWork() {
+		t.Fatal("settling both responses must leave no pending work")
+	}
+}
+
+// Multiple messages queued behind a tool turn release one response request per
+// settlement, in message order, with no concurrent response.create.
+func TestLiveSessionQueuedParticipantTextReleasesOneResponsePerSettlement(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	if events := liveToolCallEvents(t, s, [2]string{"call_1", "whiteboard_write_content"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
+	texts := []string{"first", "second", "third"}
+	for _, text := range texts {
+		if err = s.SendParticipantText(text); err != nil {
+			t.Fatalf("SendParticipantText: %v", err)
+		}
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("queued participant text must wait for the tool turn: %+v", sent)
+	}
+
+	if err = s.SendToolResult("call_1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 3 {
+		t.Fatalf("the tool settlement must release the output and only the first participant message: %+v", sent)
+	}
+	if sent[0].OfResponseItemCreate.Item.OfFunctionCallOutput == nil {
+		t.Fatalf("the tool output must go first: %+v", sent[0])
+	}
+	assertParticipantPair(t, sent[1], sent[2], texts[0])
+
+	for i, want := range []int{5, 7} {
+		s.handleServerEvent(liveCompletedResponse())
+		sent = conn.sentEvents()
+		if len(sent) != want {
+			t.Fatalf("settlement %d must release exactly one queued participant response: %+v", i+1, sent)
+		}
+		assertParticipantPair(t, sent[want-2], sent[want-1], texts[i+1])
+	}
+
+	s.handleServerEvent(liveCompletedResponse())
+	if sent = conn.sentEvents(); len(sent) != 7 {
+		t.Fatalf("an empty queue must not send another request: %+v", sent)
+	}
+	if s.hasPendingWork() {
+		t.Fatal("the queue must drain without a stuck reservation")
+	}
+}
+
+// A cancelled and an incomplete response settle the turn like a completed one:
+// each releases at most the next queued participant message.
+func TestLiveSessionParticipantTextQueueAdvancesOnCancelledAndIncomplete(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	texts := []string{"first", "second", "third"}
+	for _, text := range texts {
+		if err = s.SendParticipantText(text); err != nil {
+			t.Fatalf("SendParticipantText: %v", err)
+		}
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 2 {
+		t.Fatalf("only the first participant request may go out initially: %+v", sent)
+	}
+
+	s.handleServerEvent(live.ServerEventUnion{
+		Type:            liveEventResponse,
+		OfResponseEvent: live.ResponseEvent{Event: map[string]any{"type": liveResponseCancelled, "response": map[string]any{"status": "cancelled"}}},
+	})
+	sent = conn.sentEvents()
+	if len(sent) != 4 {
+		t.Fatalf("a cancelled response must release the second message once: %+v", sent)
+	}
+	assertParticipantPair(t, sent[2], sent[3], texts[1])
+
+	s.handleServerEvent(live.ServerEventUnion{
+		Type:            liveEventResponse,
+		OfResponseEvent: live.ResponseEvent{Event: map[string]any{"type": liveResponseIncomplete, "response": map[string]any{"status": "incomplete"}}},
+	})
+	sent = conn.sentEvents()
+	if len(sent) != 6 {
+		t.Fatalf("an incomplete response must release the third message once: %+v", sent)
+	}
+	assertParticipantPair(t, sent[4], sent[5], texts[2])
+
+	s.handleServerEvent(liveCompletedResponse())
+	if sent = conn.sentEvents(); len(sent) != 6 {
+		t.Fatalf("settling the last response must not replay a request: %+v", sent)
+	}
+	if s.hasPendingWork() {
+		t.Fatal("settling the last response must leave no pending work")
+	}
+}
+
+// A failed participant send must not reserve the turn, so the next attempt is
+// sent instead of waiting for a response that never started.
+func TestLiveSessionParticipantTextSendFailureDoesNotReserveTurn(t *testing.T) {
+	conn := &fakeLiveConn{writeFail: errors.New("socket is broken")}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	if err = s.SendParticipantText("first"); err == nil {
+		t.Fatal("send errors must be reported")
+	}
+	if s.hasPendingWork() {
+		t.Fatal("a failed participant send must not reserve the turn")
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("a failed send must not record events: %+v", sent)
+	}
+
+	conn.writeFail = nil
+	if err = s.SendParticipantText("second"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 2 {
+		t.Fatalf("the next message must send after a failed send: %+v", sent)
+	}
+	assertParticipantPair(t, sent[0], sent[1], "second")
+}
+
+// A failed tool settlement keeps the queued participant messages in order; the
+// next attempt sends the oldest one instead of stranding the queue.
+func TestLiveSessionFailedSettlementSendKeepsQueuedOrder(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	if events := liveToolCallEvents(t, s, [2]string{"call_1", "whiteboard_manage_board"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
+	for _, text := range []string{"first", "second"} {
+		if err = s.SendParticipantText(text); err != nil {
+			t.Fatalf("SendParticipantText: %v", err)
+		}
+	}
+
+	conn.writeFail = errors.New("socket is broken")
+	if err = s.SendToolResult("call_1", "whiteboard_manage_board", `{"ok":true}`, false); err == nil {
+		t.Fatal("send errors must be reported")
+	}
+	if s.hasPendingWork() {
+		t.Fatal("a failed tool settlement must not reserve the turn")
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("a failed settlement must not record events: %+v", sent)
+	}
+
+	conn.writeFail = nil
+	if err = s.SendParticipantText("third"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 2 {
+		t.Fatalf("the retry must send the oldest queued message once: %+v", sent)
+	}
+	assertParticipantPair(t, sent[0], sent[1], "first")
+
+	for i, text := range []string{"second", "third"} {
+		s.handleServerEvent(liveCompletedResponse())
+		sent = conn.sentEvents()
+		if len(sent) != 4+i*2 {
+			t.Fatalf("settlement %d must release the next queued message: %+v", i+1, sent)
+		}
+		assertParticipantPair(t, sent[2+i*2], sent[3+i*2], text)
+	}
+	s.handleServerEvent(liveCompletedResponse())
+	if s.hasPendingWork() {
+		t.Fatal("the queue must drain without a stuck reservation")
+	}
+}
+
+// A failed response settles the turn and releases at most the next queued
+// participant message, so a failure never strands the queue.
+func TestLiveSessionParticipantTextQueueSurvivesResponseFailure(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	if err = s.SendParticipantText("first"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	if err = s.SendParticipantText("second"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+
+	s.handleServerEvent(live.ServerEventUnion{
+		Type: liveEventResponse,
+		OfResponseEvent: live.ResponseEvent{Event: map[string]any{
+			"type":     liveResponseFailed,
+			"response": map[string]any{"error": map[string]any{"message": "backend exploded"}},
+		}},
+	})
+	sent := conn.sentEvents()
+	if len(sent) != 4 {
+		t.Fatalf("a failed response must release the next queued participant response: %+v", sent)
+	}
+	assertParticipantPair(t, sent[2], sent[3], "second")
+	if !s.hasPendingWork() {
+		t.Fatal("the released second request must reserve the turn")
+	}
+
+	s.handleServerEvent(liveCompletedResponse())
+	if sent = conn.sentEvents(); len(sent) != 4 {
+		t.Fatalf("the failure must not replay or duplicate requests: %+v", sent)
+	}
+	if s.hasPendingWork() {
+		t.Fatal("settling the second response must clear the reservation")
+	}
+}
+
+// A deferred commentary append already owns the next answer, so the queued
+// participant message must wait for that response to settle instead of adding
+// a second response.create alongside it.
+func TestLiveSessionParticipantTextWaitsForDeferredCommentaryResponse(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	if events := liveToolCallEvents(t, s, [2]string{"call_1", "whiteboard_capture_snapshot"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
+	if err = s.SendContextText("user", "read the board out loud", true); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if err = s.SendParticipantText("and then explain it"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	if err = s.SendToolResult("call_1", "whiteboard_capture_snapshot", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+
+	sent := conn.sentEvents()
+	if len(sent) != 2 {
+		t.Fatalf("expected the output and the deferred commentary only: %+v", sent)
+	}
+	if sent[1].OfSessionCommentaryAppend == nil {
+		t.Fatalf("the deferred commentary must follow the output: %+v", sent[1])
+	}
+	if !s.hasPendingWork() {
+		t.Fatal("the commentary response must own the turn while the participant message waits")
+	}
+
+	s.handleServerEvent(liveCompletedResponse())
+	sent = conn.sentEvents()
+	if len(sent) != 4 {
+		t.Fatalf("the commentary response settlement must release the participant message: %+v", sent)
+	}
+	assertParticipantPair(t, sent[2], sent[3], "and then explain it")
+}
+
+// The response.create of a settled tool result owns the next answer as soon as
+// it is sent: participant text that arrives before the server reports that
+// response waits for it instead of racing it with a second request.
+func TestLiveSessionParticipantTextWaitsForSettledToolResultResponse(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	if events := liveToolCallEvents(t, s, [2]string{"call_1", "whiteboard_write_content"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
+	if err = s.SendToolResult("call_1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 2 || sent[1].OfResponseCreate == nil {
+		t.Fatalf("the settled tool result must send the output and its response request: %+v", sent)
+	}
+	if !s.hasPendingWork() {
+		t.Fatal("the sent response request must own the next answer")
+	}
+
+	if err = s.SendParticipantText("now explain that"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	if sent = conn.sentEvents(); len(sent) != 2 {
+		t.Fatalf("participant text must wait for the outstanding response: %+v", sent)
+	}
+
+	s.handleServerEvent(liveCompletedResponse())
+	sent = conn.sentEvents()
+	if len(sent) != 4 {
+		t.Fatalf("the settled tool response must release the participant message: %+v", sent)
+	}
+	assertParticipantPair(t, sent[2], sent[3], "now explain that")
+	if events := drainNonThinkingEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("the released participant response must keep the turn open: %+v", events)
+	}
+
+	s.handleServerEvent(liveCompletedResponse())
+	if sent = conn.sentEvents(); len(sent) != 4 {
+		t.Fatalf("the participant settlement must not send another request: %+v", sent)
+	}
+	events := drainNonThinkingEvents(t, s.Events())
+	if len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+		t.Fatalf("the participant settlement must complete the turn: %+v", events)
+	}
+	if s.hasPendingWork() {
+		t.Fatal("settling both responses must leave no pending work")
+	}
+}
+
+// A deferred commentary append triggers the next answer on its own, so it owns
+// the turn without a queued participant: participant text arriving after it
+// waits, and the triggered response settles the turn instead of a premature
+// completion.
+func TestLiveSessionParticipantTextWaitsForDeferredTriggeredResponse(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	if events := liveToolCallEvents(t, s, [2]string{"call_1", "whiteboard_capture_snapshot"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
+	if err = s.SendContextText("user", "read the board out loud", true); err != nil {
+		t.Fatalf("SendContextText: %v", err)
+	}
+	if err = s.SendToolResult("call_1", "whiteboard_capture_snapshot", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 2 || sent[1].OfSessionCommentaryAppend == nil {
+		t.Fatalf("expected the output and the deferred commentary only: %+v", sent)
+	}
+	if !s.hasPendingWork() {
+		t.Fatal("the triggered commentary must own the next answer with no participant queued")
+	}
+
+	if err = s.SendParticipantText("and then explain it"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	if sent = conn.sentEvents(); len(sent) != 2 {
+		t.Fatalf("participant text must wait for the triggered commentary response: %+v", sent)
+	}
+
+	s.handleServerEvent(liveCompletedResponse())
+	sent = conn.sentEvents()
+	if len(sent) != 4 {
+		t.Fatalf("the commentary settlement must release the participant message: %+v", sent)
+	}
+	assertParticipantPair(t, sent[2], sent[3], "and then explain it")
+	if events := drainNonThinkingEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("no turn may complete while the next response is outstanding: %+v", events)
+	}
+
+	s.handleServerEvent(liveCompletedResponse())
+	events := drainNonThinkingEvents(t, s.Events())
+	if len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+		t.Fatalf("the settled participant response must complete the turn: %+v", events)
+	}
+	if s.hasPendingWork() {
+		t.Fatal("settling both responses must leave no pending work")
+	}
+}
+
+// Text that arrives while a delegated turn waits for its tool output must not
+// jump between the calls: it goes out once, with the result that settles the
+// turn, and its own response.create is the only request sent.
+func TestLiveSessionParticipantTextWaitsForPendingToolResult(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	if events := liveToolCallEvents(t, s, [2]string{"call_1", "whiteboard_write_content"}); len(events) != 1 {
+		t.Fatalf("unexpected tool calls: %+v", events)
+	}
+	if err = s.SendParticipantText("write it again, please"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("participant text must wait for the pending tool output: %+v", sent)
+	}
+
+	if err = s.SendToolResult("call_1", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("SendToolResult: %v", err)
+	}
+
+	sent := conn.sentEvents()
+	if len(sent) != 3 {
+		t.Fatalf("expected the output, the participant item and one response.create: %+v", sent)
+	}
+	if sent[0].OfResponseItemCreate.Item.OfFunctionCallOutput == nil {
+		t.Fatalf("the tool output must go first: %+v", sent[0])
+	}
+	item := sent[1].OfResponseItemCreate
+	if item == nil || item.Item.OfInputMessage == nil {
+		t.Fatalf("the deferred participant text must follow the output: %+v", sent[1])
+	}
+	if got := item.Item.OfInputMessage.Content[0].OfInputText; got == nil || got.Text != "write it again, please" {
+		t.Fatalf("the deferred participant text must arrive whole: %+v", item)
+	}
+	if sent[2].OfResponseCreate == nil {
+		t.Fatalf("the deferred item must be paired with its response request: %+v", sent[2])
+	}
+
+	// The batch is out: no later flush may replay it.
+	s.flushDeferredPassive()
+	if sent = conn.sentEvents(); len(sent) != 3 {
+		t.Fatalf("the deferred participant text must be released exactly once: %+v", sent)
+	}
+}
+
+// Participant text that arrives while a delegation still runs waits for it, and
+// the queued response.create is what answers it once the turn settled.
+func TestLiveSessionParticipantTextWaitsForDelegatedResponse(t *testing.T) {
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	s.handleServerEvent(live.ServerEventUnion{Type: liveEventDelegationCreated})
+	if err = s.SendParticipantText("what did you draw?"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("participant text must wait for the delegated response: %+v", sent)
+	}
+
+	s.handleServerEvent(live.ServerEventUnion{
+		Type:            liveEventResponse,
+		OfResponseEvent: live.ResponseEvent{Event: map[string]any{"type": liveResponseCompleted}},
+	})
+
+	sent := conn.sentEvents()
+	if len(sent) != 2 {
+		t.Fatalf("the settled delegation must release the item and its request: %+v", sent)
+	}
+	if sent[0].OfResponseItemCreate == nil || sent[1].OfResponseCreate == nil {
+		t.Fatalf("unexpected deferred batch: %+v", sent)
+	}
+}
+
+// The Live server reports a delegation as session.delegation.created. A session
+// that listens for another name never learns that a delegated turn owns the
+// answer, so it would send context into it instead of holding it back.
+func TestLiveSessionDelegationCreatedEventActivatesDeferral(t *testing.T) {
+	raw, err := json.Marshal(live.DelegationCreatedEvent{})
+	if err != nil {
+		t.Fatalf("marshal the SDK delegation event: %v", err)
+	}
+	var payload map[string]any
+	if err = json.Unmarshal(raw, &payload); err != nil {
+		t.Fatalf("unmarshal the SDK delegation event: %v", err)
+	}
+	eventType, _ := payload["type"].(string)
+	if eventType != liveEventDelegationCreated {
+		t.Fatalf("the SDK reports a delegation as %q, the session listens for %q", eventType, liveEventDelegationCreated)
+	}
+
+	conn := &fakeLiveConn{}
+	s, err := newTestLiveSession(conn)
+	if err != nil {
+		t.Fatalf("newLiveSession: %v", err)
+	}
+
+	s.handleServerEvent(live.ServerEventUnion{Type: eventType})
+	if !s.hasPendingWork() {
+		t.Fatal("a created delegation must own the answer")
+	}
+	events := drainRealtimeEvents(t, s.Events())
+	if len(events) != 1 || events[0].Type != insights.RealtimeEventThinking {
+		t.Fatalf("a created delegation must mark thinking: %+v", events)
+	}
+
+	if err = s.SendParticipantText("hello?"); err != nil {
+		t.Fatalf("SendParticipantText: %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("a started delegation must defer participant text: %+v", sent)
+	}
+}
+
 func TestLiveSessionAudioIdleCompletesTurn(t *testing.T) {
 	restoreLiveSpeakingIdle(t, 20*time.Millisecond)
 
@@ -1178,9 +1809,19 @@ func TestLiveSessionContextWaitsForDelegatedResponse(t *testing.T) {
 	if len(sent) != 1 || sent[0].OfSessionCommentaryAppend == nil {
 		t.Fatalf("the settled delegation must flush the deferred commentary: %+v", sent)
 	}
+	// The flushed commentary triggers its own response, so the turn stays open
+	// until that response settles instead of completing right away.
+	if events := drainNonThinkingEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("the triggered commentary must keep the turn open: %+v", events)
+	}
+
+	s.handleServerEvent(live.ServerEventUnion{
+		Type:            liveEventResponse,
+		OfResponseEvent: live.ResponseEvent{Event: map[string]any{"type": liveResponseCompleted}},
+	})
 	events := drainNonThinkingEvents(t, s.Events())
 	if len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
-		t.Fatalf("the settled delegation must complete the turn: %+v", events)
+		t.Fatalf("the settled commentary response must complete the turn: %+v", events)
 	}
 }
 

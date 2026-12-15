@@ -1012,6 +1012,59 @@ func TestAIAgentParticipantChatMessageTriggersAnAnswer(t *testing.T) {
 	}
 }
 
+// participantTextSession takes the explicit participant-text channel, so a test
+// can see which path a typed message really took.
+type participantTextSession struct {
+	*fake.Session
+	mu    sync.Mutex
+	texts []string
+}
+
+func (s *participantTextSession) SendParticipantText(text string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.texts = append(s.texts, text)
+	return nil
+}
+
+func (s *participantTextSession) participantTexts() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.texts...)
+}
+
+// A provider with a participant-text channel answers the message there, while
+// the framing, the transcript entry and the turn stay the same.
+func TestAIAgentParticipantChatUsesTheParticipantTextChannel(t *testing.T) {
+	session := &participantTextSession{Session: fake.NewSession()}
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) { args.Session = session })
+
+	if err := env.agent.HandleParticipantChatMessage("user-7", "Sam", "How do I spell necessary?"); err != nil {
+		t.Fatalf("handle participant chat message: %v", err)
+	}
+
+	texts := session.participantTexts()
+	if len(texts) != 1 {
+		t.Fatalf("expected 1 participant text, got %d", len(texts))
+	}
+	if !strings.Contains(texts[0], participantChatTag) || !strings.Contains(texts[0], "> How do I spell necessary?") {
+		t.Fatalf("chat message was not framed as untrusted data: %s", texts[0])
+	}
+	for _, context := range session.Contexts() {
+		if strings.Contains(context.Text, participantChatTag) {
+			t.Fatalf("the message must not also go through the generic context path: %+v", context)
+		}
+	}
+
+	if state := env.transport.lastState(); state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING {
+		t.Fatalf("the participant turn must be reported as thinking, got %v", state)
+	}
+	snapshot := env.agent.TelemetrySnapshot("")
+	if snapshot.TurnsCount != 1 || len(snapshot.Transcript) != 1 || snapshot.Transcript[0].Text != "How do I spell necessary?" {
+		t.Fatalf("the typed chat message was not recorded: %+v", snapshot)
+	}
+}
+
 func TestAIAgentSendProactiveContextTriggersAnAnswer(t *testing.T) {
 	env := newAgentTestEnv(t, nil, nil)
 

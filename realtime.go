@@ -272,6 +272,27 @@ type RealtimeSession interface {
 	Close() error
 }
 
+// ParticipantTextSender is optionally implemented by a RealtimeSession whose
+// generic triggered context would speak a participant's typed message in the
+// model's own wording or bound it to the speech context budget. Providers
+// without separate speech and tool channels keep that generic triggered context
+// path.
+type ParticipantTextSender interface {
+	// SendParticipantText submits typed participant text and lets the model
+	// answer it, without going through the speech model's context.
+	SendParticipantText(text string) error
+}
+
+// SendParticipantText routes typed participant chat through the session's
+// explicit participant-text channel when it has one, and otherwise keeps the
+// generic triggered context path.
+func SendParticipantText(session RealtimeSession, text string) error {
+	if sender, ok := session.(ParticipantTextSender); ok {
+		return sender.SendParticipantText(text)
+	}
+	return session.SendContextText("user", text, true)
+}
+
 // ToolResultResumption is optionally implemented by a RealtimeSession that
 // schedules a tool result itself, so the caller can label the cost log with the
 // result that really opened a generation. A session that does not implement it

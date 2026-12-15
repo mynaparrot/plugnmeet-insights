@@ -66,7 +66,7 @@ const (
 	liveEventSessionUsageUpdate = "session.usage.updated"
 
 	// liveEventDelegationCreated reports a turn started on the delegated model.
-	liveEventDelegationCreated = "delegation.created"
+	liveEventDelegationCreated = "session.delegation.created"
 
 	// Responses events nested inside response.event.
 	liveResponseCreated        = "response.created"
@@ -228,7 +228,10 @@ func startLiveSession(ctx context.Context, conn liveConn, cfg live.SessionConfig
 	return s, nil
 }
 
-var _ insights.RealtimeSession = (*liveSession)(nil)
+var (
+	_ insights.RealtimeSession       = (*liveSession)(nil)
+	_ insights.ParticipantTextSender = (*liveSession)(nil)
+)
 
 // liveSession implements insights.RealtimeSession on top of a Live socket.
 type liveSession struct {
@@ -272,9 +275,15 @@ type liveSession struct {
 	// deferredEvents holds context that arrived during a tool turn; it goes out
 	// right before the response.create that resumes the conversation.
 	deferredEvents []live.ClientEventUnionParam
+	// participantQueue holds participant text that arrived while a response
+	// still owned the answer. It waits locally and releases one message per
+	// settled response, so two response.create requests never overlap.
+	participantQueue []string
 	// delegationActive reports whether a delegated turn still owns the answer.
 	// Context that arrives meanwhile is deferred: an append would cancel the
-	// pending acknowledgement and could collide with the running response.
+	// pending acknowledgement and could collide with the running response. A
+	// participant response is reserved here as soon as its request is sent,
+	// before the server reports the delegation.
 	delegationActive bool
 
 	// emitMu guards eventsClosed, so a send can never race with the close.
@@ -374,6 +383,55 @@ func (s *liveSession) SendContextText(role, text string, triggerResponse bool) e
 	return s.dispatch(events...)
 }
 
+// SendParticipantText submits text a participant typed as a user item and asks
+// for the answer right after it. A session append would let the speech model
+// voice the message in its own words, and it would cut a long message off at the
+// append budget, so the complete text goes to the delegated Responses backend.
+// Sending the request reserves the turn until the server settles it, so a
+// second message waits locally instead of colliding with the first response.
+func (s *liveSession) SendParticipantText(text string) error {
+	if text == "" {
+		return nil
+	}
+
+	s.toolMu.Lock()
+	defer s.toolMu.Unlock()
+
+	if s.hasPendingWorkLocked() {
+		s.participantQueue = append(s.participantQueue, text)
+		return nil
+	}
+	if len(s.participantQueue) > 0 {
+		// An earlier release failed to go out: keep this message behind it and
+		// retry the queue in order instead of jumping ahead.
+		s.participantQueue = append(s.participantQueue, text)
+		_, err := s.releaseSettlementLocked(nil, nil, false)
+		return err
+	}
+
+	if err := s.send(participantTextEvents(text)...); err != nil {
+		return err
+	}
+	// The server reports the delegation later; until then this reservation keeps
+	// another response.create from racing the one just sent.
+	s.delegationActive = true
+	return nil
+}
+
+// participantTextEvents builds the user item and the single response.create that answers one participant message.
+func participantTextEvents(text string) []live.ClientEventUnionParam {
+	return []live.ClientEventUnionParam{
+		live.ClientEventParamOfResponseItemCreate(responses.ResponseInputItemMessageParam{
+			Type:    liveItemTypeMessage,
+			Role:    liveSpeakerUser,
+			Content: responses.ResponseInputMessageContentListParam{responses.ResponseInputContentParamOfInputText(text)},
+		}),
+		// An item is only queued: without this request nothing would answer it
+		// and it would replay on the next turn.
+		live.ClientEventUnionParam{OfResponseCreate: &live.ResponseCreateEventParam{}},
+	}
+}
+
 // boundLiveAppend shortens text so that a session append can never exceed the
 // Live API's 500 token limit. It reports whether the text was cut.
 func boundLiveAppend(text string, max int) (string, bool) {
@@ -444,6 +502,15 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		deferred = s.deferredEvents
 		s.deferredEvents = nil
 	}
+
+	var err error
+	if settled {
+		// A settled batch always resumes: either the response.create of the
+		// release, a deferred commentary append, or queued participant text.
+		_, err = s.releaseSettlementLocked([]live.ClientEventUnionParam{live.ClientEventParamOfResponseItemCreate(item)}, deferred, true)
+	} else {
+		err = s.send(live.ClientEventParamOfResponseItemCreate(item))
+	}
 	s.toolMu.Unlock()
 
 	s.logger.WithFields(logrus.Fields{
@@ -455,16 +522,6 @@ func (s *liveSession) SendToolResult(callID, toolName, resultJSON string, isErro
 		"deferredFlushed":  len(deferred),
 	}).Debug("openai live: sending tool result")
 
-	events := make([]live.ClientEventUnionParam, 0, 2+len(deferred))
-	events = append(events, live.ClientEventParamOfResponseItemCreate(item))
-	events = append(events, deferred...)
-	if settled && needsResponseCreate(deferred) {
-		events = append(events, live.ClientEventUnionParam{OfResponseCreate: &live.ResponseCreateEventParam{}})
-	}
-
-	// A settled batch always resumes: either the response.create above or a
-	// deferred commentary append already asks the model to answer.
-	err := s.send(events...)
 	s.recordToolResultResumed(callID, settled && err == nil)
 	return err
 }
@@ -491,16 +548,17 @@ func (s *liveSession) TakeToolResultResumed(callID string) bool {
 	return resumed
 }
 
-// needsResponseCreate reports whether no event of the batch already asks the
+// liveEventsTriggerResponse reports whether one of the events already asks the
 // model to answer: a commentary append triggers a response on its own, and a
-// second trigger collides with the response it started.
-func needsResponseCreate(events []live.ClientEventUnionParam) bool {
+// queued response.create of a deferred batch is that request already. A second
+// trigger collides with the response the first one started.
+func liveEventsTriggerResponse(events []live.ClientEventUnionParam) bool {
 	for _, ev := range events {
-		if ev.OfSessionCommentaryAppend != nil {
-			return false
+		if ev.OfSessionCommentaryAppend != nil || ev.OfResponseCreate != nil {
+			return true
 		}
 	}
-	return true
+	return false
 }
 
 // Interrupt is a no-op: the Live model reacts to barge-in server side.
@@ -554,15 +612,18 @@ func (s *liveSession) deferEvents(events ...live.ClientEventUnionParam) {
 // state locks are never held together.
 func (s *liveSession) flushDeferredPassive() {
 	s.toolMu.Lock()
-	if s.hasPendingWorkLocked() || len(s.deferredEvents) == 0 {
+	if s.hasPendingWorkLocked() || (len(s.deferredEvents) == 0 && len(s.participantQueue) == 0) {
 		s.toolMu.Unlock()
 		return
 	}
 	deferred := s.deferredEvents
 	s.deferredEvents = nil
+	_, err := s.releaseSettlementLocked(nil, deferred, false)
 	s.toolMu.Unlock()
 
-	s.flushDeferredEvents(deferred)
+	if err != nil {
+		s.logger.WithError(err).Warn("openai live: could not flush the context deferred during the delegation")
+	}
 }
 
 // hasPendingWork reports whether a delegated turn still owns the answer, so a
@@ -586,27 +647,56 @@ func (s *liveSession) setDelegationActive(active bool) {
 	s.delegationActive = active
 }
 
-// flushDeferredEvents sends the context held back while the delegation ran.
-func (s *liveSession) flushDeferredEvents(deferred []live.ClientEventUnionParam) {
-	if len(deferred) == 0 {
-		return
+// releaseSettlementLocked sends the events of one settlement: the prefix (a
+// tool output, when any), the deferred context and at most the next queued
+// participant response. The caller holds toolMu, so no participant message can
+// reserve the turn between releasing the old response and sending the next
+// request. It reports whether the sent batch requests the next answer, and
+// reserves the turn until the server settles it, so a participant message can
+// never race the outstanding response. When the deferred context already asks
+// for a response (a commentary append) the participant stays queued for that
+// response's settlement, so two response.create requests never overlap.
+func (s *liveSession) releaseSettlementLocked(prefix, deferred []live.ClientEventUnionParam, addResponseCreate bool) (bool, error) {
+	events := make([]live.ClientEventUnionParam, 0, len(prefix)+len(deferred)+3)
+	events = append(events, prefix...)
+	events = append(events, deferred...)
+
+	triggered := liveEventsTriggerResponse(deferred)
+	releasedParticipant := len(s.participantQueue) > 0 && !triggered
+	if releasedParticipant {
+		// Peek rather than take: a failed send must leave the message queued so
+		// the next attempt keeps the order instead of losing it.
+		events = append(events, participantTextEvents(s.participantQueue[0])...)
+	} else if addResponseCreate && !triggered {
+		events = append(events, live.ClientEventUnionParam{OfResponseCreate: &live.ResponseCreateEventParam{}})
 	}
-	if err := s.send(deferred...); err != nil {
-		s.logger.WithError(err).Warn("openai live: could not flush the context deferred during the delegation")
+
+	if len(events) == 0 {
+		return false, nil
 	}
+	if err := s.send(events...); err != nil {
+		return false, err
+	}
+
+	if releasedParticipant {
+		s.participantQueue = s.participantQueue[1:]
+	}
+	// The batch owns the next answer: a released participant pair, a triggered
+	// deferred append or the response.create that resumes a settled tool turn.
+	owned := releasedParticipant || triggered || addResponseCreate
+	if owned {
+		s.delegationActive = true
+	}
+	return owned, nil
 }
 
-// completeResponse registers every tool call of the finished response and
-// reports the ones to hand to the caller. The whole set is registered before the
-// first call is emitted, so a fast tool can never resume the conversation while a
-// sibling call of the same response is still unanswered. The context queued while
-// the delegation ran is released only when no tool output is missing anymore.
-func (s *liveSession) completeResponse(rawResponse any) ([]insights.RealtimeEvent, []live.ClientEventUnionParam) {
+// responseToolCalls collects every tool call of a finished response, merging
+// the calls streamed before completion with the ones response.completed repeats.
+// Only the read loop calls it.
+func (s *liveSession) responseToolCalls(rawResponse any) []insights.RealtimeEvent {
 	calls := s.queuedToolCalls
 	s.queuedToolCalls = nil
 
-	// response.completed repeats the output items; any call that was not streamed
-	// separately is picked up here.
 	response, _ := rawResponse.(map[string]any)
 	output, _ := response["output"].([]any)
 	seen := make(map[string]struct{}, len(calls))
@@ -625,9 +715,25 @@ func (s *liveSession) completeResponse(rawResponse any) ([]insights.RealtimeEven
 		seen[call.CallID] = struct{}{}
 		calls = append(calls, call)
 	}
+	return calls
+}
+
+// completeResponse registers every tool call of the finished response and
+// reports the ones to hand to the caller. The whole set is registered before the
+// first call is emitted, so a fast tool can never resume the conversation while a
+// sibling call of the same response is still unanswered. The context queued while
+// the delegation ran is released only when no tool output is missing anymore.
+func (s *liveSession) completeResponse(rawResponse any) ([]insights.RealtimeEvent, []live.ClientEventUnionParam) {
+	calls := s.responseToolCalls(rawResponse)
 
 	s.toolMu.Lock()
 	defer s.toolMu.Unlock()
+	return s.completeResponseLocked(calls)
+}
+
+// completeResponseLocked is completeResponse for callers that hold toolMu, so
+// the caller can release the next participant response before unlocking.
+func (s *liveSession) completeResponseLocked(calls []insights.RealtimeEvent) ([]insights.RealtimeEvent, []live.ClientEventUnionParam) {
 	// Merge instead of replacing: an overlapping response must not drop a call
 	// that is still waiting for its function_call_output.
 	if s.pendingToolCalls == nil {
@@ -650,12 +756,10 @@ func (s *liveSession) completeResponse(rawResponse any) ([]insights.RealtimeEven
 	return calls, deferred
 }
 
-// resetToolTurn drops the bookkeeping of a failed response: its calls can no
-// longer be answered, so waiting for them would block every later turn.
-func (s *liveSession) resetToolTurn() {
-	s.toolMu.Lock()
-	defer s.toolMu.Unlock()
-
+// resetToolTurnLocked drops the bookkeeping of a failed response: its calls can
+// no longer be answered, so waiting for them would block every later turn. The
+// queued participant messages stay: the next settlement answers them in order.
+func (s *liveSession) resetToolTurnLocked() {
 	s.queuedToolCalls = nil
 	s.pendingToolCalls = make(map[string]struct{})
 	s.deferredEvents = nil
@@ -1020,7 +1124,18 @@ func (s *liveSession) handleResponseEvent(ev live.ResponseEvent) {
 		// The completed response reports what the delegated text model spent.
 		s.emitDelegationUsage(ev.Event["response"])
 
-		calls, deferred := s.completeResponse(ev.Event["response"])
+		calls := s.responseToolCalls(ev.Event["response"])
+		s.toolMu.Lock()
+		calls, deferred := s.completeResponseLocked(calls)
+		var releaseErr error
+		released := false
+		if len(calls) == 0 {
+			// Nothing is pending any more, so the held back context and at most
+			// the next participant message go out now.
+			released, releaseErr = s.releaseSettlementLocked(nil, deferred, false)
+		}
+		s.toolMu.Unlock()
+
 		s.logger.WithField("toolCalls", len(calls)).Debug("openai live: delegated response completed")
 		if len(calls) > 0 {
 			// A function call turn is answered by the caller through SendToolResult.
@@ -1029,11 +1144,13 @@ func (s *liveSession) handleResponseEvent(ev live.ResponseEvent) {
 			}
 			return
 		}
-		// Nothing is pending any more, so the held back context goes out now.
-		s.flushDeferredEvents(deferred)
+		if releaseErr != nil {
+			s.logger.WithError(releaseErr).Warn("openai live: could not flush the context deferred during the delegation")
+		}
 
-		// While the agent is talking, the audio stream reports the turn end.
-		if !s.isSpeaking() {
+		// While the agent is talking, the audio stream reports the turn end. A
+		// released participant response keeps the turn open until it settles.
+		if !s.isSpeaking() && !released {
 			s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
 		}
 
@@ -1047,7 +1164,19 @@ func (s *liveSession) handleResponseEvent(ev live.ResponseEvent) {
 		}
 		s.emitDelegationUsage(response)
 
-		calls, deferred := s.completeResponse(response)
+		calls := s.responseToolCalls(response)
+		s.toolMu.Lock()
+		calls, deferred := s.completeResponseLocked(calls)
+		var releaseErr error
+		released := false
+		if len(calls) == 0 {
+			// Nothing can be answered any more, so waiting for an output would
+			// block every later turn; release the next turn in order instead.
+			s.resetToolTurnLocked()
+			released, releaseErr = s.releaseSettlementLocked(nil, deferred, false)
+		}
+		s.toolMu.Unlock()
+
 		if len(calls) > 0 {
 			s.logger.WithFields(logrus.Fields{
 				"eventType": eventType,
@@ -1060,21 +1189,27 @@ func (s *liveSession) handleResponseEvent(ev live.ResponseEvent) {
 			return
 		}
 
-		// Nothing can be answered any more, so waiting for an output would block
-		// every later turn; the agent is told the turn is over instead.
-		s.resetToolTurn()
 		s.logger.WithFields(logrus.Fields{
 			"eventType": eventType,
 			"reason":    reason,
 		}).Warn("openai live: delegated response ended without completing")
-		s.flushDeferredEvents(deferred)
-		if !s.isSpeaking() {
+		if releaseErr != nil {
+			s.logger.WithError(releaseErr).Warn("openai live: could not flush the context deferred during the delegation")
+		}
+		if !s.isSpeaking() && !released {
 			s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventTurnComplete})
 		}
 
 	case liveResponseFailed, liveEventError:
-		s.resetToolTurn()
+		s.toolMu.Lock()
+		s.resetToolTurnLocked()
+		_, releaseErr := s.releaseSettlementLocked(nil, nil, false)
+		s.toolMu.Unlock()
+
 		s.logger.WithField("error", liveResponseErrorMessage(ev.Event)).Warn("openai live: delegated response failed")
+		if releaseErr != nil {
+			s.logger.WithError(releaseErr).Warn("openai live: could not release the participant message queued after the failed response")
+		}
 		s.emit(insights.RealtimeEvent{
 			Type: insights.RealtimeEventError,
 			Err:  errors.New(liveResponseErrorMessage(ev.Event)),
