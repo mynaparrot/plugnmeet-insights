@@ -60,6 +60,29 @@ func expectedUserWaitProp() map[string]any {
 	return intProp(expectedUserWaitPointer, MinExpectedUserWaitSeconds, MaxExpectedUserWaitSeconds)
 }
 
+// RoomCapabilities are the optional workspace surfaces the room's agent may
+// write to. The tool registry and the system instruction read the same value,
+// so a surface the room turned off loses its tools and its guidance together.
+type RoomCapabilities struct {
+	WhiteboardWrite bool
+	NotepadWrite    bool
+}
+
+// CapabilitiesFromFeatures reads the room's write capabilities. Nil features
+// deny every optional surface.
+func CapabilitiesFromFeatures(f *plugnmeet.InsightsAIAgentFeatures) RoomCapabilities {
+	return RoomCapabilities{
+		WhiteboardWrite: f.GetAllowWhiteboardWrite(),
+		NotepadWrite:    f.GetAllowNotepadWrite(),
+	}
+}
+
+// WorkspaceLock reports whether the shared set_workspace_lock tool is needed,
+// which is the case as soon as one surface can be written to.
+func (c RoomCapabilities) WorkspaceLock() bool {
+	return c.WhiteboardWrite || c.NotepadWrite
+}
+
 // BuildRoomToolRegistry registers every tool the room's features allow.
 func BuildRoomToolRegistry(features *plugnmeet.InsightsAIAgentFeatures, deps ToolDependencies) *Registry {
 	if features == nil {
@@ -67,6 +90,7 @@ func BuildRoomToolRegistry(features *plugnmeet.InsightsAIAgentFeatures, deps Too
 	}
 
 	reg := NewRegistry()
+	caps := CapabilitiesFromFeatures(features)
 
 	if features.AllowPolls {
 		registerPollTools(reg, deps)
@@ -79,13 +103,13 @@ func BuildRoomToolRegistry(features *plugnmeet.InsightsAIAgentFeatures, deps Too
 	if features.AllowWebFetch {
 		registerKnowledgeTools(reg, features, deps)
 	}
-	if features.AllowNotepadWrite {
+	if caps.NotepadWrite {
 		registerNotepadTools(reg, deps)
 	}
-	if features.AllowWhiteboardWrite {
+	if caps.WhiteboardWrite {
 		registerWhiteboardTools(reg, deps)
 	}
-	if features.AllowWhiteboardWrite || features.AllowNotepadWrite {
+	if caps.WorkspaceLock() {
 		registerWorkspaceLockTool(reg, deps)
 	}
 	registerSpeechEvalTools(reg, deps)

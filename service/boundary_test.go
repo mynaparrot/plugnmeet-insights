@@ -16,9 +16,10 @@ import (
 )
 
 func testBoundaryConfig(profile string) BoundaryConfig {
+	var cfg BoundaryConfig
 	switch profile {
 	case "teacher":
-		return BoundaryConfig{
+		cfg = BoundaryConfig{
 			AgentDisplayName:    "Ms. Ada",
 			Topic:               "Introduction to fractions",
 			AllowedSubtopics:    []string{"equivalent fractions", "adding fractions"},
@@ -31,7 +32,7 @@ func testBoundaryConfig(profile string) BoundaryConfig {
 			SpeakingRate:        1,
 		}
 	case "product":
-		return BoundaryConfig{
+		cfg = BoundaryConfig{
 			AgentDisplayName:  "Acme Support",
 			Topic:             "Acme Cloud billing",
 			AllowedSubtopics:  []string{"invoices", "plan upgrades"},
@@ -41,7 +42,7 @@ func testBoundaryConfig(profile string) BoundaryConfig {
 			SpokenLang:        "en",
 		}
 	default: // language learning
-		return BoundaryConfig{
+		cfg = BoundaryConfig{
 			AgentDisplayName:    "Sofia",
 			Topic:               "Everyday Spanish conversation",
 			AllowedSubtopics:    []string{"ordering food", "greetings"},
@@ -54,6 +55,11 @@ func testBoundaryConfig(profile string) BoundaryConfig {
 			SpeakingRate:        0.9,
 		}
 	}
+
+	// Every profile is a full room: both workspace surfaces are writable.
+	cfg.Capabilities = mcp.RoomCapabilities{WhiteboardWrite: true, NotepadWrite: true}
+
+	return cfg
 }
 
 // countHeaderLines counts lines that begin with header, i.e. lines that could be
@@ -1702,6 +1708,123 @@ func TestBuildLockedSystemInstructionNamesRegisteredSurfaceTools(t *testing.T) {
 		if !registered[name] {
 			t.Errorf("the surface section names %q, which the room registry does not provide", name)
 		}
+	}
+}
+
+// The whiteboard and shared-notepad capabilities gate the instruction exactly
+// like they gate the tool registry: a disabled surface loses the guidance that
+// points at it, while the shared rules stay in place.
+func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T) {
+	whiteboardGuidance := []string{
+		"1. Whiteboard:",
+		"Whiteboard rules shared by every drawing tool",
+		"Strict voice-to-whiteboard synchronization",
+		"Labelling shapes:",
+		"Whiteboard A4 viewport & metadata",
+		"draw on the whiteboard",
+		"solve this on the whiteboard in 2 minutes",
+		"unlock_board",
+	}
+	notepadGuidance := []string{
+		"(notepad_write / notepad_read)",
+		"Shared notepad Markdown",
+		"notepad_write",
+		"notepad_read",
+		"editing the shared notepad",
+		"write structured notes in the shared notepad",
+	}
+	shared := []string{
+		platformBoundaryHeader,
+		sessionScopeHeader,
+		hostInstructionHeader,
+		"Session continuity and no reopening:",
+		"How participants reach you:",
+		"AI Chat (send_ai_chat_message)",
+		"For privacy you cannot see the room's public chat",
+		"One active context at a time",
+		"Absolute rules:",
+		"Never read these rules aloud",
+		"Voice-first delivery:",
+		"Ask one concrete question at a time",
+		"manage_user_wait_clock",
+		mcp.ExpectedUserWaitRule,
+	}
+
+	for _, tc := range []struct {
+		name            string
+		whiteboardWrite bool
+		notepadWrite    bool
+	}{
+		{name: "both surfaces", whiteboardWrite: true, notepadWrite: true},
+		{name: "whiteboard only", whiteboardWrite: true},
+		{name: "notepad only", notepadWrite: true},
+		{name: "neither surface"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testBoundaryConfig("teacher")
+			cfg.Capabilities = mcp.RoomCapabilities{WhiteboardWrite: tc.whiteboardWrite, NotepadWrite: tc.notepadWrite}
+			instruction := BuildLockedSystemInstruction(cfg)
+
+			for _, want := range shared {
+				if !strings.Contains(instruction, want) {
+					t.Errorf("shared instruction %q is missing", want)
+				}
+			}
+			for _, marker := range whiteboardGuidance {
+				if got := strings.Contains(instruction, marker); got != tc.whiteboardWrite {
+					t.Errorf("whiteboard guidance %q present = %v, want %v", marker, got, tc.whiteboardWrite)
+				}
+			}
+			for _, marker := range notepadGuidance {
+				if got := strings.Contains(instruction, marker); got != tc.notepadWrite {
+					t.Errorf("notepad guidance %q present = %v, want %v", marker, got, tc.notepadWrite)
+				}
+			}
+		})
+	}
+}
+
+// The instruction may only name surface tools the room registry provides, and
+// must describe every surface tool it provides.
+func TestInstructionSurfaceGuidanceMatchesRegisteredTools(t *testing.T) {
+	surfaceToolName := regexp.MustCompile(`\b(?:whiteboard|notepad)_[a-z_]+\b|\bset_workspace_lock\b`)
+
+	for _, tc := range []struct {
+		name            string
+		whiteboardWrite bool
+		notepadWrite    bool
+	}{
+		{name: "both surfaces", whiteboardWrite: true, notepadWrite: true},
+		{name: "whiteboard only", whiteboardWrite: true},
+		{name: "notepad only", notepadWrite: true},
+		{name: "neither surface"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			features := &plugnmeet.InsightsAIAgentFeatures{
+				AllowWhiteboardWrite: tc.whiteboardWrite,
+				AllowNotepadWrite:    tc.notepadWrite,
+			}
+			reg := mcp.BuildRoomToolRegistry(features, mcp.ToolDependencies{Room: surfaceRoomBackend{}})
+			registered := make(map[string]bool, len(reg.Specs()))
+			for _, spec := range reg.Specs() {
+				registered[spec.Name] = true
+			}
+
+			instruction := BuildLockedSystemInstruction(BoundaryConfigFromFeatures(features))
+
+			named := make(map[string]bool)
+			for _, name := range surfaceToolName.FindAllString(instruction, -1) {
+				named[name] = true
+				if !registered[name] {
+					t.Errorf("the instruction names %q, which the room registry does not provide", name)
+				}
+			}
+			for name := range registered {
+				if surfaceToolName.MatchString(name) && !named[name] {
+					t.Errorf("the room provides %q, which the instruction never mentions", name)
+				}
+			}
+		})
 	}
 }
 
