@@ -147,6 +147,7 @@ func TestCreateRealtimeSessionSendsContextWindowCompression(t *testing.T) {
 		if !ok {
 			t.Fatalf("setup compression = %v, want an object", setupMessage["contextWindowCompression"])
 		}
+		// Options without any envelope keep the legacy 36k/28k window.
 		if got := compression["triggerTokens"]; got != "36000" {
 			t.Errorf("setup trigger tokens = %v, want %q", got, "36000")
 		}
@@ -322,7 +323,8 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if cfg.InputAudioTranscription == nil || cfg.OutputAudioTranscription == nil {
 		t.Fatal("transcriptions must be enabled")
 	}
-	assertLiveCompression(t, cfg, 36000, 28000)
+	// A tiny envelope is clamped to the smallest window.
+	assertLiveCompression(t, cfg, 20000, 12000)
 	if cfg.RealtimeInputConfig == nil || cfg.RealtimeInputConfig.AutomaticActivityDetection == nil {
 		t.Fatalf("automatic activity detection not configured: %+v", cfg.RealtimeInputConfig)
 	}
@@ -383,6 +385,7 @@ func TestBuildLiveConnectConfigMinimal(t *testing.T) {
 	if len(cfg.Tools) != 0 {
 		t.Fatal("empty options must not declare tools")
 	}
+	// No envelope at all keeps the legacy window.
 	assertLiveCompression(t, cfg, 36000, 28000)
 
 	// A spoken language without a voice still has no Live API counterpart.
@@ -403,6 +406,64 @@ func assertLiveCompression(t *testing.T, cfg *genai.LiveConnectConfig, wantTrigg
 	}
 	if got := *compression.SlidingWindow.TargetTokens; got != wantTarget {
 		t.Errorf("target tokens = %d, want %d", got, wantTarget)
+	}
+}
+
+// optionsWithEnvelopeTokens builds session options whose static envelope is
+// exactly tokens long, sized the way the estimator sizes it.
+func optionsWithEnvelopeTokens(t *testing.T, tokens int, tools []*insights.MCPToolSpec) *insights.RealtimeSessionOptions {
+	t.Helper()
+	decl, err := json.Marshal(tools)
+	if err != nil {
+		t.Fatalf("marshal tools: %v", err)
+	}
+	instructionChars := tokens*4 - len(decl)
+	if instructionChars <= 0 {
+		t.Fatalf("the tool declarations alone exceed a %d token envelope", tokens)
+	}
+	return &insights.RealtimeSessionOptions{
+		SystemInstruction: strings.Repeat("i", instructionChars),
+		Tools:             tools,
+	}
+}
+
+// The compression thresholds follow the static envelope a session resends on
+// every turn, so a session with fewer tools keeps a smaller window instead of a
+// fixed oversized one, while a full-capability session keeps today's window.
+func TestLiveContextCompressionTokens(t *testing.T) {
+	notepadTools := []*insights.MCPToolSpec{
+		{Name: "notepad_read", Description: "read the shared notepad"},
+		{Name: "notepad_write_content", Description: "write to the shared notepad"},
+	}
+	fullTools := []*insights.MCPToolSpec{
+		{Name: "whiteboard_write_content", Description: "write on the board", InputSchema: map[string]any{"type": "object"}},
+		{Name: "whiteboard_capture_snapshot", Description: "capture the board", InputSchema: map[string]any{"type": "object"}},
+	}
+
+	tests := []struct {
+		name                    string
+		opts                    *insights.RealtimeSessionOptions
+		wantTrigger, wantTarget int64
+	}{
+		{name: "nil options keep the legacy window", wantTrigger: 36000, wantTarget: 28000},
+		{name: "empty options keep the legacy window", opts: &insights.RealtimeSessionOptions{}, wantTrigger: 36000, wantTarget: 28000},
+		{name: "full envelope keeps today's window", opts: optionsWithEnvelopeTokens(t, 17500, fullTools), wantTrigger: 36000, wantTarget: 28000},
+		{name: "notepad-only envelope shrinks the window", opts: optionsWithEnvelopeTokens(t, 6500, notepadTools), wantTrigger: 25000, wantTarget: 17000},
+		{name: "tiny envelope is clamped to the minimum window", opts: &insights.RealtimeSessionOptions{SystemInstruction: "You are a tutor."}, wantTrigger: 20000, wantTarget: 12000},
+		{name: "huge envelope caps the trigger", opts: optionsWithEnvelopeTokens(t, 60000, fullTools), wantTrigger: 64000, wantTarget: 60000},
+		{name: "enormous envelope still keeps the target below the trigger", opts: optionsWithEnvelopeTokens(t, 200000, fullTools), wantTrigger: 64000, wantTarget: 60000},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			trigger, target := LiveContextCompressionTokens(tc.opts)
+			if trigger != tc.wantTrigger || target != tc.wantTarget {
+				t.Fatalf("compression tokens = %d/%d, want %d/%d", trigger, target, tc.wantTrigger, tc.wantTarget)
+			}
+			if target >= trigger {
+				t.Errorf("target %d must stay below the trigger %d", target, trigger)
+			}
+		})
 	}
 }
 

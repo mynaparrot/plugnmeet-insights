@@ -1138,9 +1138,11 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		agent.cacheStaticEnvelope(args.SessionOptions)
 	}
 	// Only Gemini Live compresses its sliding context window, so the passive
-	// session-state anchor stays off for every other provider.
+	// session-state anchor stays off for every other provider. The trigger
+	// follows the envelope this session actually sends, so the anchor fires in
+	// the same band the provider compresses in.
 	if args.ProviderType == insights.ProviderGoogle {
-		agent.contextCompressionTrigger = google.LiveContextCompressionTriggerTokens()
+		agent.contextCompressionTrigger, _ = google.LiveContextCompressionTokens(args.SessionOptions)
 	}
 	agent.executor = mcp.NewExecutor(mcp.ExecutorOptions{
 		Registry:    registry,

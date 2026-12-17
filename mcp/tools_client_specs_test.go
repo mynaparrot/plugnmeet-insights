@@ -40,6 +40,16 @@ func (w orderedWhiteboard) EnsureWhiteboardVisible(ctx context.Context, roomID s
 	return w.fakeWhiteboardBackend.EnsureWhiteboardVisible(ctx, roomID)
 }
 
+type orderedNotepad struct {
+	*fakeNotepadBackend
+	order *lockOrder
+}
+
+func (n orderedNotepad) EnsureNotepadActive(ctx context.Context, roomID string) error {
+	n.order.add("activate")
+	return n.fakeNotepadBackend.EnsureNotepadActive(ctx, roomID)
+}
+
 type orderedClient struct {
 	order *lockOrder
 	calls int
@@ -575,5 +585,95 @@ func TestWhiteboardWritePrepareFailureStopsDispatch(t *testing.T) {
 				t.Fatalf("the board must not be revealed before the lock: %+v", whiteboard)
 			}
 		})
+	}
+}
+
+// The notepad write takes the same lock as the whiteboard write, so the client
+// can wait for it before it applies the write.
+func TestNotepadWriteLocksBeforeDispatch(t *testing.T) {
+	order := &lockOrder{}
+	room := &fakeRoom{}
+	notepad := &fakeNotepadBackend{}
+	deps := testDeps()
+	deps.Room = orderedRoom{fakeRoom: room, order: order}
+	deps.Notepad = orderedNotepad{fakeNotepadBackend: notepad, order: order}
+	client := &orderedClient{order: order}
+	exec := NewExecutor(ExecutorOptions{Registry: BuildRoomToolRegistry(fullFeatures(), deps), Client: client})
+
+	res := exec.Execute(context.Background(), ToolCall{
+		CallID:    "call-1",
+		RoomID:    "room-1",
+		SessionID: "s-1",
+		ToolName:  ToolNotepadWrite,
+		ArgsJSON:  `{"markdown":"- item"}`,
+	})
+	if res.IsError {
+		t.Fatalf("notepad_write failed: %s", res.OutputJSON)
+	}
+	if got, want := fmt.Sprint(order.events), "[lock activate dispatch]"; got != want {
+		t.Fatalf("notepad_write steps = %s, want %s", got, want)
+	}
+	if room.lockCalls != 1 || room.lockSurface != "shared_notepad" || !room.lockLocked || room.lockUserID != "all" {
+		t.Fatalf("notepad_write must lock the shared notepad for everyone: %+v", room)
+	}
+}
+
+func TestNotepadWritePrepareFailureStopsDispatch(t *testing.T) {
+	room := &fakeRoom{lockErr: errors.New("room not found")}
+	notepad := &fakeNotepadBackend{}
+	deps := testDeps()
+	deps.Room = room
+	deps.Notepad = notepad
+	client := &fakeClientRPC{result: ToolResult{OutputJSON: `{"ok":true}`}}
+	exec := NewExecutor(ExecutorOptions{Registry: BuildRoomToolRegistry(fullFeatures(), deps), Client: client})
+
+	res := exec.Execute(context.Background(), ToolCall{
+		CallID:    "call-1",
+		RoomID:    "room-1",
+		SessionID: "s-1",
+		ToolName:  ToolNotepadWrite,
+		ArgsJSON:  `{"markdown":"- item"}`,
+	})
+	if !res.IsError {
+		t.Fatal("notepad_write must fail when the lock cannot be set")
+	}
+	if !strings.Contains(res.OutputJSON, "room not found") {
+		t.Fatalf("the model must be told why: %s", res.OutputJSON)
+	}
+	if client.calls != 0 {
+		t.Fatalf("the browser must not be called: %+v", client)
+	}
+	if notepad.calls != 0 {
+		t.Fatalf("the pad must not be opened before the lock: %+v", notepad)
+	}
+}
+
+// Reading the pad never locks it: the participant keeps writing while the agent
+// reviews the note.
+func TestNotepadReadNeverLocks(t *testing.T) {
+	order := &lockOrder{}
+	room := &fakeRoom{}
+	notepad := &fakeNotepadBackend{}
+	deps := testDeps()
+	deps.Room = orderedRoom{fakeRoom: room, order: order}
+	deps.Notepad = orderedNotepad{fakeNotepadBackend: notepad, order: order}
+	client := &orderedClient{order: order}
+	exec := NewExecutor(ExecutorOptions{Registry: BuildRoomToolRegistry(fullFeatures(), deps), Client: client})
+
+	res := exec.Execute(context.Background(), ToolCall{
+		CallID:    "call-1",
+		RoomID:    "room-1",
+		SessionID: "s-1",
+		ToolName:  ToolNotepadRead,
+		ArgsJSON:  `{}`,
+	})
+	if res.IsError {
+		t.Fatalf("notepad_read failed: %s", res.OutputJSON)
+	}
+	if got, want := fmt.Sprint(order.events), "[dispatch]"; got != want {
+		t.Fatalf("notepad_read steps = %s, want %s", got, want)
+	}
+	if room.lockCalls != 0 {
+		t.Fatalf("notepad_read must not touch the lock settings: %+v", room)
 	}
 }

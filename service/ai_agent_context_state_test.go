@@ -602,3 +602,59 @@ func TestAIAgentSessionStateAnchorFreshBeforeRiskyCaptureAndPostRepair(t *testin
 		t.Errorf("new pre anchor lost its continuation instructions: %s", anchors[3].Text)
 	}
 }
+
+// A session with a small static envelope keeps the smaller compression window,
+// so the anchor follows the trigger the provider was given instead of the
+// legacy 36k one. The existing anchor offsets stay valid at ~25k.
+func TestAIAgentSessionStateAnchorFollowsTheSessionTrigger(t *testing.T) {
+	// The service adds its sentinel tool declarations to the options, so their
+	// size is probed first to build a notepad-only envelope of exactly 6500
+	// tokens.
+	probe := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.SessionOptions = &insights.RealtimeSessionOptions{SystemInstruction: "probe"}
+	})
+	toolChars := probe.agent.envelopeToolsChars
+	if toolChars == 0 {
+		t.Fatal("the probe session recorded no tool declaration size")
+	}
+
+	env := newGoogleAgentTestEnv(t, func(args *aiAgentCoreArgs) {
+		args.SessionOptions = &insights.RealtimeSessionOptions{
+			SystemInstruction: strings.Repeat("i", 4*6500-toolChars),
+		}
+	})
+	trigger := env.agent.contextCompressionTrigger
+	if trigger != 25000 {
+		t.Fatalf("context compression trigger = %d, want the derived 25000 of a notepad-only session", trigger)
+	}
+	seedSessionStateSummary(env)
+
+	// The 6000 token lead still applies to the smaller trigger.
+	pushGenerationUsage(env, 18999)
+	if got := len(sessionStateAnchors(env)); got != 0 {
+		t.Fatalf("session state anchors = %d, want 0 below the trigger lead", got)
+	}
+	pushGenerationUsage(env, 19100)
+	if got := len(sessionStateAnchors(env)); got != 1 {
+		t.Fatalf("session state anchors = %d, want 1 near the 25k trigger", got)
+	}
+
+	// A drop from the 25k trigger toward the 17k target is a compression.
+	pushGenerationUsage(env, 25100)
+	pushGenerationUsage(env, 17000)
+	if got := len(sessionStateAnchors(env)); got != 2 {
+		t.Fatalf("session state anchors = %d, want the post-compression repair", got)
+	}
+}
+
+// Sessions without options keep the legacy 36k trigger, so the unstarted-agent
+// overlay behaves exactly as before.
+func TestAIAgentSessionStateAnchorKeepsLegacyTriggerWithoutSessionOptions(t *testing.T) {
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.ProviderType = insights.ProviderGoogle
+	})
+
+	if got := env.agent.contextCompressionTrigger; got != 36000 {
+		t.Fatalf("context compression trigger = %d, want the legacy 36000", got)
+	}
+}

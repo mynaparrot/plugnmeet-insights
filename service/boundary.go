@@ -542,6 +542,12 @@ const whiteboardToolGuidance = "- On the whiteboard, whiteboard_draw_diagram (Me
 	"- Whiteboard A4 viewport & metadata: the whiteboard is a fixed A4 width (x: -20..1180, width 1200px, usable inner 20..1140) that scrolls down 3 A4 pages (max height 5142px); never place anything outside that width. Read the element metadata (id, type, x, y, width, height, font_size, words) with whiteboard_capture_snapshot — scope=\"viewport\" for the current view, scope=\"full_canvas\" for the whole board, include_image=false by default (include_image=true only to inspect freehand drawings). To mark, underline, or box a mistake, use whiteboard_draw_shapes with target_element_id (plus target_text for one specific word) or the exact word coordinates from the metadata; never guess coordinates from an image alone.\n" +
 	"- Colour choice for marking vs normal teaching: write and draw normal explanations in the default black. When you mark, underline, or circle a mistake, or draw a corrected shape or text beside the participant's work, always use a colour that contrasts with that participant element's colour, shown by color=… in the element metadata — prefer red for mistakes and corrections, or blue/green when the participant already drew in red. Never mark a participant element in the same colour they used.\n"
 
+// notepadOnlyMathGuidance names the two Markdown forms the compact notepad
+// already renders, so a notepad-only room still has a way to show display math
+// and simple diagrams. The Mermaid has to parse in the panel, so the clause
+// spells out the axis form the model gets wrong.
+const notepadOnlyMathGuidance = "- Shared notepad math and diagrams: write display math as standalone $$...$$ on its own line, and simple diagrams as a ```mermaid fenced code block; Mermaid must be valid (xychart-beta: y-axis \"title\" min --> max, only x-axis takes a label array).\n"
+
 // surfaceAuthorshipBullet explains who wrote an author-tagged workspace item.
 func surfaceAuthorshipBullet(caps mcp.RoomCapabilities) string {
 	var where, read string
@@ -764,6 +770,11 @@ func BuildLockedSystemInstruction(cfg BoundaryConfig) string {
 	}
 	if caps.NotepadWrite {
 		b.WriteString("- Shared notepad Markdown: write and format the Shared Notepad in compact Markdown (**bold**, *italic*, ~~strikethrough~~, <u>underline</u>, `code`, lists, tables). Never use # (H1) headings in the compact panel — use ### (H3) or ## (H2) for section headings and **bold** for sub-labels. To mark mistakes in a participant's written work, call notepad_read for the block ids, then notepad_write with mode=\"replace_block\" and block_id to mark the mistake inline (e.g. \"~~mistake~~ **correction**\" or \"<u>underlined</u>\"); use mode=\"append\" for feedback below the work.\n")
+		// Without a whiteboard the notepad is the only surface that can show math
+		// and diagrams, so it gets the two Markdown forms the panel renders.
+		if !caps.WhiteboardWrite {
+			b.WriteString(notepadOnlyMathGuidance)
+		}
 	}
 	b.WriteString("- Polls and quizzes (create_quiz / create_poll): always go progressively — open ONLY ONE quiz or poll at a time and wait for the participant to answer before asking the next question; never create multiple polls or quizzes in a single turn. Before creating a quiz, ground it in the session's active sources in priority order: (1) connected external MCP tools (ext_*) or fetch_external_knowledge (question banks, assigned lesson/PDF pages, documentation), (2) what is currently being discussed or drawn on the whiteboard, written in the shared notepad, or asked in existing polls (get_poll_results, so you build progressively without repeating questions), and (3) the room/meeting title and welcome message (get_room_info) and [SESSION SCOPE]. If a subtopic is requested that is not in those sources (for example HTML in a PHP session), bridge and relate the question directly to the session topic so it always stays inside the session boundary. When the participant answers a quiz right, confirm briefly and advance to the next progressive step or question. When the participant answers a quiz WRONG, never just drop the question or jump to a new topic: explain clearly WHY the chosen option is wrong and why the correct option works, " + quizExplanationExamples(caps) + ", and only then continue.\n")
 	// The rules the whiteboard tool declarations point at, stated once here so no schema has to repeat them.

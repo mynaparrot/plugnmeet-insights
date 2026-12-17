@@ -21,17 +21,48 @@ const (
 	liveAudioMIMEType = "audio/pcm;rate=16000"
 	liveEventBuffer   = 256
 
-	// TriggerTokens and TargetTokens cover the full Live context, including the
-	// ~17.5k static envelope (system instruction and tool declarations), so
-	// TargetTokens must stay well above that static baseline to retain recent turns.
+	// The Live context window holds the static envelope (system instruction and
+	// tool declarations) plus the conversation, so the compression thresholds
+	// keep a fixed history window above it: the trigger sits this far above the
+	// envelope and the target this far above it, leaving an 8k band.
+	liveCompressionTriggerHeadroomTokens int64 = 18500
+	liveCompressionTargetHeadroomTokens  int64 = 10500
+	liveCompressionMinTriggerTokens      int64 = 20000
+	liveCompressionMaxTriggerTokens      int64 = 64000
+	// The target keeps a band of 4k to 8k below the trigger and never drops
+	// under 10k, so a compressed window always keeps recent turns.
+	liveCompressionMinTargetTokens int64 = 10000
+	liveCompressionMinBandTokens   int64 = 4000
+	liveCompressionMaxBandTokens   int64 = 8000
+
+	// defaultLiveContextCompressionTriggerTokens and its target are the legacy
+	// thresholds of a session with no envelope at all: they cover the full
+	// ~17.5k envelope (system instruction and tool declarations) of a
+	// whiteboard-capable session.
 	defaultLiveContextCompressionTriggerTokens int64 = 36000
 	defaultLiveContextCompressionTargetTokens  int64 = 28000
 )
 
-// LiveContextCompressionTriggerTokens returns the token count at which a Live
-// session compresses its context window.
-func LiveContextCompressionTriggerTokens() int64 {
-	return defaultLiveContextCompressionTriggerTokens
+// LiveContextCompressionTokens returns the token counts at which a Live session
+// compresses its context window and the window it compresses down to. Both
+// follow the static envelope the session resends on every turn, estimated the
+// same way the service estimates it (instruction chars plus tool declaration
+// chars, over four). Options without any envelope keep the legacy thresholds.
+func LiveContextCompressionTokens(opts *insights.RealtimeSessionOptions) (trigger, target int64) {
+	if opts == nil || (opts.SystemInstruction == "" && len(opts.Tools) == 0) {
+		return defaultLiveContextCompressionTriggerTokens, defaultLiveContextCompressionTargetTokens
+	}
+	envelopeChars := int64(len(opts.SystemInstruction))
+	if decl, err := json.Marshal(opts.Tools); err == nil {
+		envelopeChars += int64(len(decl))
+	}
+	envelope := envelopeChars / 4
+
+	trigger = min(max(envelope+liveCompressionTriggerHeadroomTokens, liveCompressionMinTriggerTokens), liveCompressionMaxTriggerTokens)
+	target = envelope + liveCompressionTargetHeadroomTokens
+	// The band always wins, so the target stays strictly below the trigger.
+	target = min(max(target, liveCompressionMinTargetTokens, trigger-liveCompressionMaxBandTokens), trigger-liveCompressionMinBandTokens)
+	return trigger, target
 }
 
 var errLiveSessionClosed = errors.New("google: live session is closed")
@@ -85,6 +116,7 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 	if opts == nil {
 		opts = &insights.RealtimeSessionOptions{}
 	}
+	triggerTokens, targetTokens := LiveContextCompressionTokens(opts)
 	cfg := &genai.LiveConnectConfig{
 		ResponseModalities:       []genai.Modality{genai.ModalityAudio},
 		InputAudioTranscription:  &genai.AudioTranscriptionConfig{},
@@ -105,9 +137,9 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 			TurnCoverage: genai.TurnCoverageTurnIncludesOnlyActivity,
 		},
 		ContextWindowCompression: &genai.ContextWindowCompressionConfig{
-			TriggerTokens: genai.Ptr(defaultLiveContextCompressionTriggerTokens),
+			TriggerTokens: genai.Ptr(triggerTokens),
 			SlidingWindow: &genai.SlidingWindow{
-				TargetTokens: genai.Ptr(defaultLiveContextCompressionTargetTokens),
+				TargetTokens: genai.Ptr(targetTokens),
 			},
 		},
 	}

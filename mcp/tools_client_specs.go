@@ -154,6 +154,10 @@ func BuildAdminTextChatToolRegistry(features *plugnmeet.InsightsAIAgentFeatures,
 }
 
 func registerNotepadTools(reg *Registry, deps ToolDependencies) {
+	writePrepare := notepadWritePrepare(deps)
+
+	// A read never locks the pad: the participant keeps writing while the agent
+	// reviews the note in the background.
 	reg.Register(&Tool{
 		Kind: ToolKindClient,
 		Spec: &insights.MCPToolSpec{
@@ -182,13 +186,33 @@ func registerNotepadTools(reg *Registry, deps ToolDependencies) {
 				"expected_user_wait_seconds": expectedUserWaitProp(),
 			}, "markdown"),
 		},
-		Prepare: func(ctx context.Context, call ToolCall) error {
-			if deps.Notepad == nil {
-				return nil
-			}
-			return deps.Notepad.EnsureNotepadActive(ctx, call.RoomID)
-		},
+		Prepare: writePrepare,
 	})
+}
+
+// notepadPrepare opens the shared notepad before a notepad call is delegated,
+// so the participant sees where the agent is writing.
+func notepadPrepare(deps ToolDependencies) func(ctx context.Context, call ToolCall) error {
+	return func(ctx context.Context, call ToolCall) error {
+		if deps.Notepad == nil {
+			return nil
+		}
+		return deps.Notepad.EnsureNotepadActive(ctx, call.RoomID)
+	}
+}
+
+// notepadWritePrepare locks the pad for every participant, then opens it. The
+// client waits for that lock to be confirmed before applying the write.
+func notepadWritePrepare(deps ToolDependencies) func(ctx context.Context, call ToolCall) error {
+	activate := notepadPrepare(deps)
+	return func(ctx context.Context, call ToolCall) error {
+		if deps.Room != nil {
+			if err := deps.Room.SetWorkspaceLock(ctx, call.RoomID, "shared_notepad", true, "all"); err != nil {
+				return err
+			}
+		}
+		return activate(ctx, call)
+	}
 }
 
 // whiteboardPrepare brings the whiteboard into view before a whiteboard call is

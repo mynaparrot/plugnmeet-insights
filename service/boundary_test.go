@@ -1733,6 +1733,14 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 		"editing the shared notepad",
 		"write structured notes in the shared notepad",
 	}
+	// The notepad-only math/diagram hint is the one piece of guidance a
+	// whiteboard room must never carry: it already has the drawing tools.
+	notepadOnlyMathMarkers := []string{
+		"Shared notepad math and diagrams",
+		"standalone $$...$$",
+		"```mermaid fenced code block",
+		"y-axis \"title\" min --> max",
+	}
 	shared := []string{
 		platformBoundaryHeader,
 		sessionScopeHeader,
@@ -1780,7 +1788,21 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 					t.Errorf("notepad guidance %q present = %v, want %v", marker, got, tc.notepadWrite)
 				}
 			}
+			notepadOnly := tc.notepadWrite && !tc.whiteboardWrite
+			for _, marker := range notepadOnlyMathMarkers {
+				if got := strings.Contains(instruction, marker); got != notepadOnly {
+					t.Errorf("notepad-only math/diagram guidance %q present = %v, want %v", marker, got, notepadOnly)
+				}
+			}
 		})
+	}
+}
+
+// The notepad-only math/diagram hint is an addition to the static prefix, so it
+// stays a single short bullet.
+func TestNotepadOnlyMathGuidanceStaysCompact(t *testing.T) {
+	if n := len([]rune(notepadOnlyMathGuidance)); n > 250 {
+		t.Errorf("the notepad-only math/diagram guidance is %d characters, want at most 250", n)
 	}
 }
 
