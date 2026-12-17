@@ -303,7 +303,7 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	opts := &insights.RealtimeSessionOptions{
 		SystemInstruction: "You are a tutor.",
 		Voice:             "Aoede",
-		SpokenLang:        "en-US",
+		AgentLang:         "en-US",
 		Tools: []*insights.MCPToolSpec{
 			{
 				Name:        "whiteboard_write_content",
@@ -349,8 +349,8 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if cfg.SystemInstruction == nil || len(cfg.SystemInstruction.Parts) != 1 || cfg.SystemInstruction.Parts[0].Text != "You are a tutor." {
 		t.Fatalf("system instruction not mapped: %+v", cfg.SystemInstruction)
 	}
-	// SpokenLang describes the explanation flow, so it must never lock the
-	// phonology of the voice.
+	// The agent language describes the explanation flow, so the voice must never
+	// lock the phonology of the output.
 	if cfg.SpeechConfig == nil || cfg.SpeechConfig.LanguageCode != "" {
 		t.Fatalf("the voice must not lock the spoken language: %+v", cfg.SpeechConfig)
 	}
@@ -388,10 +388,10 @@ func TestBuildLiveConnectConfigMinimal(t *testing.T) {
 	// No envelope at all keeps the legacy window.
 	assertLiveCompression(t, cfg, 36000, 28000)
 
-	// A spoken language without a voice still has no Live API counterpart.
-	spoken := buildLiveConnectConfig(&insights.RealtimeSessionOptions{SpokenLang: "es-MX"})
-	if spoken.SpeechConfig != nil {
-		t.Fatalf("a spoken language alone must not set a speech config: %+v", spoken.SpeechConfig)
+	// An agent language without a voice still has no Live API counterpart.
+	agent := buildLiveConnectConfig(&insights.RealtimeSessionOptions{AgentLang: "es-MX"})
+	if agent.SpeechConfig != nil {
+		t.Fatalf("an agent language alone must not set a speech config: %+v", agent.SpeechConfig)
 	}
 }
 

@@ -108,10 +108,10 @@ func ResolveLiveModel(service *insights.ServiceConfig) string {
 }
 
 // buildLiveConnectConfig maps provider-agnostic options onto the Live setup.
-// SpeakingRate/SpokenLang/TargetLang/InstructionLang have no Live API
-// counterpart: the caller folds them into SystemInstruction instead.
-// SpokenLang in particular must never reach SpeechConfig, because it describes
-// the explanation flow, not the pronunciation of the words being taught.
+// SpeakingRate and the agent language have no Live API counterpart: the caller
+// folds them into SystemInstruction instead. The agent language must never
+// reach SpeechConfig, because it describes the explanation flow, not the
+// pronunciation of the words being taught.
 func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveConnectConfig {
 	if opts == nil {
 		opts = &insights.RealtimeSessionOptions{}
@@ -150,10 +150,10 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 		}
 	}
 
-	// The language fields of the session govern the teaching flow, never the
-	// phonology of the output: locking SpeechConfig.LanguageCode would make the
-	// model read every word with that language's accent, while leaving it unset
-	// lets Gemini switch pronunciation per word and phrase.
+	// The agent language governs the teaching flow, never the phonology of the
+	// output: locking SpeechConfig.LanguageCode would make the model read every
+	// word with that language's accent, while leaving it unset lets Gemini
+	// switch pronunciation per word and phrase.
 	if opts.Voice != "" {
 		cfg.SpeechConfig = &genai.SpeechConfig{
 			VoiceConfig: &genai.VoiceConfig{

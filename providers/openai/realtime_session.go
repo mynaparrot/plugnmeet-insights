@@ -114,10 +114,10 @@ func buildRealtimeSessionConfig(model string, opts *insights.RealtimeSessionOpti
 	}
 
 	if realtimeTranscriptionEnabled(transcriptionModel) {
-		// No language is pinned: the participant may answer in the target
-		// language, in the explanation language, or switch between them, so the
-		// model has to auto-detect every turn instead of transcribing the whole
-		// session as one language.
+		// No language is pinned: the participant may answer in the language
+		// being taught, in the explanation language, or switch between them, so
+		// the model has to auto-detect every turn instead of transcribing the
+		// whole session as one language.
 		cfg.Audio.Input.Transcription = realtime.AudioTranscriptionParam{
 			Model: realtime.AudioTranscriptionModel(transcriptionModel),
 		}

@@ -189,7 +189,7 @@ func TestBuildRealtimeSessionConfigDefaults(t *testing.T) {
 		t.Fatalf("unexpected transcription model: %s", input.Transcription.Model)
 	}
 	if input.Transcription.Language.Valid() {
-		t.Fatal("empty spoken language must not set a transcription language")
+		t.Fatal("empty options must not set a transcription language")
 	}
 	if input.NoiseReduction.Type != realtime.NoiseReductionTypeNearField {
 		t.Fatalf("unexpected noise reduction: %+v", input.NoiseReduction)
@@ -233,7 +233,7 @@ func TestBuildRealtimeSessionConfigOptions(t *testing.T) {
 		"gpt-realtime-2.1",
 		&insights.RealtimeSessionOptions{
 			SystemInstruction: "You are a tutor.",
-			SpokenLang:        "en-US",
+			AgentLang:         "en-US",
 			SpeakingRate:      3,
 			Tools: []*insights.MCPToolSpec{
 				{
@@ -256,7 +256,7 @@ func TestBuildRealtimeSessionConfigOptions(t *testing.T) {
 	if cfg.Instructions.Or("") != "You are a tutor." {
 		t.Fatalf("instructions not mapped: %v", cfg.Instructions)
 	}
-	// The participant may answer in any language each turn, so the spoken
+	// The participant may answer in any language each turn, so the agent
 	// language must never be pinned on the transcription model.
 	if cfg.Audio.Input.Transcription.Language.Valid() {
 		t.Fatalf("the transcription language must stay auto-detected, got %q", cfg.Audio.Input.Transcription.Language.Or(""))

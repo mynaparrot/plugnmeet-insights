@@ -228,11 +228,12 @@ func (d *AIQuizDraft) AllQuestions() []AIQuizDraftQuestion {
 // SystemInstruction must be built by the caller (it is never filled in here) so
 // this package stays free of any dependency on the services layer.
 type RealtimeSessionOptions struct {
-	SystemInstruction  string
-	Voice              string
-	SpokenLang         string
-	TargetLang         string
-	InstructionLang    string
+	SystemInstruction string
+	Voice             string
+	// AgentLang is the default language of the agent's speech and text. It is
+	// carried for providers that need it; it never pins pronunciation or
+	// transcription, because those follow each word's own language.
+	AgentLang          string
 	SpeakingRate       float32
 	Tools              []*MCPToolSpec
 	MaxSessionDuration time.Duration

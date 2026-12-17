@@ -645,9 +645,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 
 	opts := &insights.RealtimeSessionOptions{
 		Voice:              args.Features.GetVoice(),
-		SpokenLang:         boundary.SpokenLang,
-		TargetLang:         boundary.TargetLang,
-		InstructionLang:    boundary.InstructionLang,
+		AgentLang:          boundary.AgentLang,
 		SpeakingRate:       boundary.SpeakingRate,
 		MaxSessionDuration: time.Duration(args.Features.GetMaxSessionSeconds()) * time.Second,
 	}
