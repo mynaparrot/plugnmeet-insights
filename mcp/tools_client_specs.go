@@ -167,6 +167,14 @@ func registerNotepadTools(reg *Registry, deps ToolDependencies) {
 		},
 	})
 
+	mode := enumProp("Write mode (default 'append'). 'append' preserves existing content and adds below it — "+
+		"use it for anything new, additional, another item, or feedback below existing work. "+
+		"'insert_section' writes under heading. 'replace_block' updates block_id in-place. "+
+		"'replace' overwrites the whole document: use it only for intentional whole-document replacement, "+
+		"never merely to add content.",
+		"append", "insert_section", "replace_block", "replace")
+	mode["default"] = "append"
+
 	reg.Register(&Tool{
 		Kind: ToolKindClient,
 		Spec: &insights.MCPToolSpec{
@@ -178,9 +186,7 @@ func registerNotepadTools(reg *Registry, deps ToolDependencies) {
 			InputSchema: objectSchema(map[string]any{
 				"markdown": stringProp("Markdown content. Never use # (H1) headings; use ### or ## for section "+
 					"headings and **bold** for sub-labels.", 8000),
-				"mode": enumProp("Write mode (optional, defaults to 'append'): 'append', 'insert_section' (under "+
-					"heading), 'replace_block' (update block_id in-place), or 'replace' (overwrite all).",
-					"replace", "append", "insert_section", "replace_block"),
+				"mode":                       mode,
 				"heading":                    stringProp("Section heading for insert_section.", 120),
 				"block_id":                   stringProp("Block id from notepad_read for replace_block.", 120),
 				"expected_user_wait_seconds": expectedUserWaitProp(),

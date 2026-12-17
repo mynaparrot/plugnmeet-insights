@@ -1625,6 +1625,9 @@ func TestBuildLockedSystemInstructionExplainsInteractiveSurfaces(t *testing.T) {
 		"Never mark a participant element in the same colour they used",
 		"Shared notepad Markdown",
 		"Never use # (H1) headings",
+		"Preserve existing content:",
+		`mode="append" (the default)`,
+		`mode="replace" only for intentional whole-document replacement and never merely to add content`,
 		`mode="replace_block"`,
 		"Polls and quizzes (create_quiz / create_poll)",
 		"open ONLY ONE quiz or poll at a time",
@@ -1735,6 +1738,10 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 		// The same-turn narration rule a notepad-only room would otherwise lack.
 		"Whenever you call notepad_write, say in that same turn (one short sentence) what you are writing there.",
 		"Never call notepad_write in a turn where you say nothing.",
+		// The preservation rule travels with the notepad capability, never alone.
+		"Preserve existing content:",
+		`mode="append" (the default)`,
+		`mode="replace" only for intentional whole-document replacement and never merely to add content`,
 	}
 	// The notepad-only math/diagram hint is the one piece of guidance a
 	// whiteboard room must never carry: it already has the drawing tools.

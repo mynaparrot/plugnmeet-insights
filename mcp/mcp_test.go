@@ -1981,8 +1981,17 @@ func TestNotepadWriteReplacesBlockInPlace(t *testing.T) {
 	props, _ := tool.Spec.InputSchema["properties"].(map[string]any)
 	mode, _ := props["mode"].(map[string]any)
 	if got, want := fmt.Sprint(mode["enum"]),
-		fmt.Sprint([]string{"replace", "append", "insert_section", "replace_block"}); got != want {
+		fmt.Sprint([]string{"append", "insert_section", "replace_block", "replace"}); got != want {
 		t.Errorf("mode enum = %s, want %s", got, want)
+	}
+	if mode["default"] != "append" {
+		t.Errorf("mode default = %v, want append", mode["default"])
+	}
+	modeDescription, _ := mode["description"].(string)
+	for _, want := range []string{"append", "preserves existing content", "whole-document", "never merely to add content"} {
+		if !strings.Contains(modeDescription, want) {
+			t.Errorf("mode description is missing %q: %s", want, modeDescription)
+		}
 	}
 	blockID, _ := props["block_id"].(map[string]any)
 	if blockID["type"] != "string" {
@@ -1995,6 +2004,9 @@ func TestNotepadWriteReplacesBlockInPlace(t *testing.T) {
 	}
 	if err := validateArgs(tool.Spec, `{"markdown":"~~goed~~ **went**","mode":"replace_block","block_id":"b2"}`); err != nil {
 		t.Errorf("replace_block args must validate: %v", err)
+	}
+	if err := validateArgs(tool.Spec, `{"markdown":"fresh document","mode":"replace"}`); err != nil {
+		t.Errorf("replace args must validate: %v", err)
 	}
 }
 
