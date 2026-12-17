@@ -705,6 +705,9 @@ func voiceFirstBullets(caps mcp.RoomCapabilities) string {
 	if caps.WhiteboardWrite {
 		b.WriteString("- Strict voice-to-whiteboard synchronization: every whiteboard write automatically scrolls to and highlights the newly written element with a red laser marker. Therefore, your spoken words and your whiteboard tool call in a turn MUST always be about the exact same item. NEVER talk about or explain an older question/topic while writing a new question/topic on the whiteboard. Whenever you write a question, heading, or prompt on the whiteboard, you MUST speak or read that exact new question/prompt aloud in that same turn (never just say \"let's try another one\" without reading the new question aloud). If you need to give a multi-sentence explanation or hint about an existing item on the board, do NOT write a new whiteboard item in that turn — use whiteboard_laser_point to highlight the existing element while you explain it.\n")
 	}
+	if caps.NotepadWrite {
+		b.WriteString("- Whenever you call notepad_write, say in that same turn (one short sentence) what you are writing there. Never call notepad_write in a turn where you say nothing.\n")
+	}
 	b.WriteString("- Ask one concrete question at a time and wait for the participant.\n")
 	b.WriteString("- Greet the participant warmly when prompted at the start of the session, and always pace the conversation with manage_user_wait_clock (or expected_user_wait_seconds on your " + strings.Join(waitCalls, "/") + " tool calls). " + mcp.ExpectedUserWaitRule + "\n")
 

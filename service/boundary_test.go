@@ -1732,6 +1732,9 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 		"notepad_read",
 		"editing the shared notepad",
 		"write structured notes in the shared notepad",
+		// The same-turn narration rule a notepad-only room would otherwise lack.
+		"Whenever you call notepad_write, say in that same turn (one short sentence) what you are writing there.",
+		"Never call notepad_write in a turn where you say nothing.",
 	}
 	// The notepad-only math/diagram hint is the one piece of guidance a
 	// whiteboard room must never carry: it already has the drawing tools.
