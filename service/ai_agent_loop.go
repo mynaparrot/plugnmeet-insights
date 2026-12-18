@@ -112,7 +112,7 @@ func (a *AIAgent) handleEvent(session insights.RealtimeSession, ev insights.Real
 		// The provider closed the participant's speech segment (VAD or transcription), so the turn is the agent's
 		// again and it may speak on its own once it listens.
 		a.participantAudioActive.Store(false)
-		a.markThinking()
+		a.markThinkingIfParticipantQuiet()
 
 	case insights.RealtimeEventInterrupted:
 		// The provider reports the participant's speech start as a barge-in, well before STT finalizes: the lesson is

@@ -870,9 +870,10 @@ func TestAIAgentWaitClockCheckInStillFiresWhenIdleAndSilent(t *testing.T) {
 	}
 }
 
-// A microphone that never falls below the speech threshold must not silence the clock for good: the deferral
-// budget is bounded, so the check-in still speaks after it.
-func TestAIAgentWaitClockCheckInSurvivesContinuousSpeechFrames(t *testing.T) {
+// A microphone that never falls below the speech threshold must not start a check-in over the participant, and it
+// must not loop on retries either: past the deferral budget the stale check-in is abandoned, and only a later
+// participant turn re-arms the clock.
+func TestAIAgentWaitClockCheckInAbandonsAfterContinuousSpeech(t *testing.T) {
 	env := newAgentTestEnv(t, nil, nil)
 	t.Cleanup(env.agent.stopWaitClockTimers)
 
@@ -881,21 +882,110 @@ func TestAIAgentWaitClockCheckInSurvivesContinuousSpeechFrames(t *testing.T) {
 	finishTurn(t, env)
 	waitForClockArmed(t, env.agent)
 
-	for i := 0; i < maxWaitClockSpeechDeferrals; i++ {
+	for i := 0; i <= maxWaitClockSpeechDeferrals; i++ {
 		env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
 		env.agent.disarmWaitClockTimer()
 		env.agent.onWaitClockFired()
 	}
 	if hasWaitClockContext(env, "expected wait time") {
-		t.Fatalf("the check-in spoke inside the deferral budget: %v", env.session.Contexts())
+		t.Fatalf("the check-in spoke into continuous speech: %v", env.session.Contexts())
+	}
+	if idle := waitClockIdle(env.agent); idle != 0 {
+		t.Fatalf("the abandoned check-in used up an idle slot, got %d", idle)
+	}
+	env.agent.waitClock.mu.Lock()
+	pending := env.agent.waitClock.timer != nil
+	env.agent.waitClock.mu.Unlock()
+	if pending {
+		t.Fatal("the abandoned check-in armed another retry")
+	}
+	if got := env.transport.lastState(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING {
+		t.Fatalf("the abandoned check-in left the status at %s", got)
 	}
 
-	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
-	env.agent.disarmWaitClockTimer()
-	env.agent.onWaitClockFired()
-	if !hasWaitClockContext(env, "expected wait time") {
-		t.Fatalf("a noisy microphone silenced the check-in for good: %v", env.session.Contexts())
+	// The participant's next turn starts a fresh window, so the clock paces it as before.
+	if err := env.agent.HandleParticipantChatMessage("u1", "Sam", "I am here, sorry"); err != nil {
+		t.Fatalf("handle participant chat message: %v", err)
 	}
+	env.agent.waitClock.mu.Lock()
+	deferrals := env.agent.waitClock.speechDeferrals
+	env.agent.waitClock.mu.Unlock()
+	if deferrals != 0 {
+		t.Fatalf("the participant turn must start a fresh deferral budget, got %d", deferrals)
+	}
+	env.agent.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
+	env.agent.armWaitClock()
+	if got := armedWait(env.agent); got != 4*time.Second {
+		t.Fatalf("re-armed wait = %s, want the greeting_reply wait", got)
+	}
+}
+
+// The provider reports THINKING for a segment boundary the microphone frames contradict, so the status stays
+// LISTENING until their speech is no longer recent; a later THINKING then publishes as before.
+func TestAIAgentProviderThinkingIsSuppressedWhileParticipantSpeechIsRecent(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+	waitFor(t, func() bool {
+		return env.agent.lastParticipantSpeechAt.Load() > 0
+	}, "the participant speech frame")
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventInterrupted})
+	waitFor(t, func() bool {
+		return env.agent.participantAudioActive.Load()
+	}, "the participant speech start")
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventThinking})
+	waitFor(t, func() bool {
+		return !env.agent.participantAudioActive.Load()
+	}, "the provider thinking handled")
+
+	time.Sleep(50 * time.Millisecond)
+	if got := env.transport.lastState(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING {
+		t.Fatalf("the provider THINKING flashed over current participant speech: %s", got)
+	}
+
+	env.agent.lastParticipantSpeechAt.Store(time.Now().Add(-3 * time.Second).UnixMilli())
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventThinking})
+	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING, "thinking after the speech grace")
+}
+
+// A background note still reaches the model while the participant speaks, but it must not publish THINKING over them.
+func TestAIAgentBackgroundPromptDoesNotThinkWhileParticipantSpeechIsRecent(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+	waitFor(t, func() bool {
+		return env.agent.lastParticipantSpeechAt.Load() > 0
+	}, "the participant speech frame")
+
+	if err := env.agent.SendProactiveContext("The countdown timer has finished.", "countdown_timer"); err != nil {
+		t.Fatalf("send proactive context: %v", err)
+	}
+	if contexts := env.session.Contexts(); len(contexts) != 1 {
+		t.Fatalf("the background note was dropped instead of sent: %d contexts", len(contexts))
+	}
+	time.Sleep(50 * time.Millisecond)
+	if got := env.transport.lastState(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING {
+		t.Fatalf("the background note flashed THINKING over current participant speech: %s", got)
+	}
+}
+
+// Typed chat is the participant taking the turn, so it thinks at once even while their microphone frames are recent.
+func TestAIAgentTypedChatStillThinksWhileParticipantSpeechIsRecent(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	env.agent.pushAudio("u1", media.PCM16Sample{4000, -4000})
+	waitFor(t, func() bool {
+		return env.agent.lastParticipantSpeechAt.Load() > 0
+	}, "the participant speech frame")
+
+	if err := env.agent.HandleParticipantChatMessage("u1", "Sam", "Which fraction is bigger?"); err != nil {
+		t.Fatalf("handle participant chat message: %v", err)
+	}
+	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING, "thinking for the typed chat")
 }
 
 // The deferred retry lives in the clock's own timer field, so Stop releases it: a session that ends while the

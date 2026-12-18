@@ -98,7 +98,7 @@ func (a *AIAgent) sendProactiveContext(text, source, trigger string) error {
 	if err := session.SendContextText("user", frame, true); err != nil {
 		return err
 	}
-	a.markThinking()
+	a.markThinkingIfParticipantQuiet()
 	// The note is part of the record, but a poll answer or a timer is not a
 	// participant turn, so it must not count as one.
 	a.recordTranscriptTurn(transcriptRoleContext, frame)

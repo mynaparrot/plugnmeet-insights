@@ -1609,6 +1609,21 @@ func (a *AIAgent) markThinking() {
 	a.enterThinking()
 }
 
+// participantSpeechRecent reports whether the last participant speech frame is still inside the speech grace window.
+func (a *AIAgent) participantSpeechRecent() bool {
+	last := a.lastParticipantSpeechAt.Load()
+	return last != 0 && time.Since(time.UnixMilli(last)) < waitClockParticipantSpeechGrace
+}
+
+// markThinkingIfParticipantQuiet publishes THINKING only once participant speech is no longer recent, so a provider or
+// background event cannot flash THINKING over a participant who is still speaking.
+func (a *AIAgent) markThinkingIfParticipantQuiet() {
+	if a.participantSpeechRecent() {
+		return
+	}
+	a.markThinking()
+}
+
 // finishToolCall clears a finished tool from the status. Whether the answer
 // follows is the provider's call: a tool result that resumes generation is
 // reported as THINKING by the provider, so the cleared label only gives way to

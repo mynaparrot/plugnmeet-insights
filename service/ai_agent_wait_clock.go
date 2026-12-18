@@ -27,7 +27,8 @@ const (
 	// waitClockParticipantSpeechGrace is how long after the last participant speech frame a due check-in waits,
 	// so the prompt does not start a generation the participant is about to interrupt. It is also the retry delay.
 	waitClockParticipantSpeechGrace = 2 * time.Second
-	// maxWaitClockSpeechDeferrals bounds those retries, so a noisy microphone cannot silence the clock.
+	// maxWaitClockSpeechDeferrals bounds those retries: past them the stale check-in is abandoned instead of
+	// spoken into the speech, so a noisy microphone can neither silence nor interrupt the lesson.
 	maxWaitClockSpeechDeferrals = 2
 
 	// countdownFallbackGrace is how long the server keeps waiting past a visible countdown's 00:00 before checking in itself,
@@ -511,7 +512,7 @@ func (a *AIAgent) onWaitClockFired() {
 	defer a.submitMu.Unlock()
 
 	if a.deferWaitClockCheckInForSpeech() {
-		a.logger.Debug("ai agent: wait clock check-in deferred, the participant is speaking")
+		a.logger.Debug("ai agent: wait clock check-in held back, the participant is speaking")
 		return
 	}
 	if !a.canSpeakBackgroundPrompt(waitClockContextSource) {
@@ -533,10 +534,10 @@ func (a *AIAgent) onWaitClockFired() {
 
 // deferWaitClockCheckInForSpeech pushes a due check-in out while participant speech frames arrived within the
 // grace window, so the prompt does not start a generation the participant interrupts. The escalation stays
-// unspent and the armed wait is kept, so a silent participant is paced exactly as before.
+// unspent and the armed wait is kept, so a silent participant is paced exactly as before. It also reports true
+// when the deferral budget is spent: the stale check-in is then abandoned instead of spoken into the speech.
 func (a *AIAgent) deferWaitClockCheckInForSpeech() bool {
-	last := a.lastParticipantSpeechAt.Load()
-	if last == 0 || time.Since(time.UnixMilli(last)) >= waitClockParticipantSpeechGrace {
+	if !a.participantSpeechRecent() {
 		return false
 	}
 
@@ -544,7 +545,8 @@ func (a *AIAgent) deferWaitClockCheckInForSpeech() bool {
 	wc.mu.Lock()
 	defer wc.mu.Unlock()
 	if wc.speechDeferrals >= maxWaitClockSpeechDeferrals {
-		return false
+		a.stopWaitClockTimerLocked()
+		return true
 	}
 	wc.speechDeferrals++
 	a.stopWaitClockTimerLocked()
