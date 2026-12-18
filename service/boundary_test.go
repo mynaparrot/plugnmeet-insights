@@ -934,6 +934,11 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 		"Preserve existing content:",
 		`mode="append" (the default)`,
 		`mode="replace" only for intentional whole-document replacement and never merely to add content`,
+		// The word-mapping arrow rule also travels with the notepad capability.
+		"**Very good** → Exceptional",
+		"never $...$ or LaTeX arrows",
+		"Use dollar delimiters only for genuine math",
+		"write currency normally (for example, $5)",
 	}
 	// The notepad-only math/diagram hint is the one piece of guidance a
 	// whiteboard room must never carry: it already has the drawing tools.
