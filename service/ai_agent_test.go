@@ -1582,6 +1582,50 @@ func TestAIAgentResumesPreviousSession(t *testing.T) {
 	}, "reconnect handoff injected on start")
 }
 
+// TestAIAgentBooksThePreviousSessionSummaryTokens locks in that the tokens the
+// previous-session summarization spent join the restored summary usage: the
+// cumulative totals carry them once and the session delta leaves them out.
+func TestAIAgentBooksThePreviousSessionSummaryTokens(t *testing.T) {
+	previous := &insightsstore.AIAgentSessionTelemetry{
+		SessionID:           "session-0",
+		InputTokens:         1200,
+		OutputTokens:        400,
+		SummaryInputTokens:  50,
+		SummaryOutputTokens: 20,
+	}
+
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.PreviousTelemetry = previous
+		args.PreviousSummaryPromptTokens = 700
+		args.PreviousSummaryCompletionTokens = 180
+	})
+
+	snapshot := env.agent.TelemetrySnapshot("")
+	if snapshot.InputTokens != 1200 || snapshot.OutputTokens != 400 {
+		t.Errorf("usage = %d/%d, want the earlier session's counters untouched", snapshot.InputTokens, snapshot.OutputTokens)
+	}
+	if snapshot.SummaryInputTokens != 750 || snapshot.SummaryOutputTokens != 200 {
+		t.Errorf("summary tokens = (%d, %d), want the restored usage plus the compaction", snapshot.SummaryInputTokens, snapshot.SummaryOutputTokens)
+	}
+	// The baseline is captured after the compaction, so this session's delta
+	// reports only what the session itself adds.
+	if base := env.agent.usageBaseline; base.SummaryInputTokens != 750 || base.SummaryOutputTokens != 200 {
+		t.Errorf("baseline summary tokens = (%d, %d), want the compaction inside the baseline", base.SummaryInputTokens, base.SummaryOutputTokens)
+	}
+
+	// A fresh session books the compaction too, without claiming to resume.
+	fresh := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.PreviousSummaryPromptTokens = 700
+		args.PreviousSummaryCompletionTokens = 180
+	})
+	if fresh.agent.resuming {
+		t.Error("resuming = true, want a fresh session to stay fresh")
+	}
+	if got := fresh.agent.TelemetrySnapshot(""); got.SummaryInputTokens != 700 || got.SummaryOutputTokens != 180 {
+		t.Errorf("summary tokens = (%d, %d), want the compaction of the fresh session", got.SummaryInputTokens, got.SummaryOutputTokens)
+	}
+}
+
 // A turn boundary is where one agent utterance ends, so the publisher has to be
 // told: a datastream client can only tell two utterances apart by that.
 func TestAIAgentEndsAudioSegmentAtTurnComplete(t *testing.T) {

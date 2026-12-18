@@ -508,6 +508,10 @@ type AIAgentArgs struct {
 	// PreviousTelemetry is the room's earlier session. A restart in the same
 	// room continues its conversation and its token usage instead of wiping them.
 	PreviousTelemetry *insightsstore.AIAgentSessionTelemetry
+	// PreviousSummaryPromptTokens and PreviousSummaryCompletionTokens are the
+	// tokens the previous-session summarization spent before this session began.
+	PreviousSummaryPromptTokens     uint32
+	PreviousSummaryCompletionTokens uint32
 	// Avatar is the realtime avatar of the session; nil when the session runs
 	// without one.
 	Avatar *AIAgentAvatarConfig
@@ -565,6 +569,10 @@ type aiAgentCoreArgs struct {
 	SummarizeWindow int
 	// PreviousTelemetry continues an earlier session of the same room.
 	PreviousTelemetry *insightsstore.AIAgentSessionTelemetry
+	// PreviousSummaryPromptTokens and PreviousSummaryCompletionTokens are the
+	// tokens the previous-session summarization spent before this session began.
+	PreviousSummaryPromptTokens     uint32
+	PreviousSummaryCompletionTokens uint32
 	// Avatar configures the realtime avatar of the session; nil runs the agent
 	// without one, publishing its voice as a track.
 	Avatar *AIAgentAvatarConfig
@@ -772,6 +780,9 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		EstimateCost:      args.EstimateCost,
 		SessionOptions:    opts,
 		ProviderType:      args.ServiceConfig.Provider,
+
+		PreviousSummaryPromptTokens:     args.PreviousSummaryPromptTokens,
+		PreviousSummaryCompletionTokens: args.PreviousSummaryCompletionTokens,
 	})
 	if err != nil {
 		return nil, err
@@ -1120,6 +1131,10 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		agent.resuming = true
 		agent.seedStateFromTelemetry(prev)
 	}
+	// The previous-session summarization ran before this session existed, so its
+	// tokens are added to the summary role of the totals it continues.
+	agent.state.summaryInputTokens += uint64(args.PreviousSummaryPromptTokens)
+	agent.state.summaryOutputTokens += uint64(args.PreviousSummaryCompletionTokens)
 	agent.usageTurn.Store(1)
 	// The counters the seeding just restored are the earlier room usage. Keeping
 	// them as the baseline lets the closing session delta report only what this
