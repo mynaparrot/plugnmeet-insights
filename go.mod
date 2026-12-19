@@ -3,9 +3,9 @@ module github.com/mynaparrot/plugnmeet-insights
 go 1.27.4
 
 require (
-	github.com/Microsoft/cognitive-services-speech-sdk-go v1.53.1
+	github.com/Microsoft/cognitive-services-speech-sdk-go v1.53.2
 	github.com/alicebob/miniredis/v2 v2.41.0
-	github.com/gabriel-vasile/mimetype v1.4.16
+	github.com/gabriel-vasile/mimetype v1.4.17
 	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/google/uuid v1.6.0
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
@@ -20,7 +20,7 @@ require (
 	github.com/redis/go-redis/v9 v9.24.1
 	github.com/sirupsen/logrus v1.10.2
 	golang.org/x/sync v0.25.0
-	google.golang.org/genai v1.82.0
+	google.golang.org/genai v1.85.0
 	google.golang.org/protobuf v1.36.12
 )
 

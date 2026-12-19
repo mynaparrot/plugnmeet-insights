@@ -277,8 +277,11 @@ func TestBuildRealtimeSessionConfigOptions(t *testing.T) {
 	if got := serverVad.PrefixPaddingMs.Or(0); got != 300 {
 		t.Fatalf("unexpected server vad prefix padding: %v", got)
 	}
-	if got := serverVad.SilenceDurationMs.Or(0); got != 500 {
+	if got := serverVad.SilenceDurationMs.Or(0); got != 1200 {
 		t.Fatalf("unexpected server vad silence duration: %v", got)
+	}
+	if !serverVad.CreateResponse.Or(false) || !serverVad.InterruptResponse.Or(false) {
+		t.Fatalf("server vad must create and interrupt responses: %+v", serverVad)
 	}
 	if got := cfg.Audio.Output.Speed.Or(0); got != maxRealtimeSpeakingRate {
 		t.Fatalf("speaking rate must be clamped to %v, got %v", maxRealtimeSpeakingRate, got)
@@ -917,6 +920,28 @@ func realtimeToolTurn(t *testing.T, s *realtimeAgentSession, narrated bool, tool
 	drainRealtimeEvents(t, s.Events())
 }
 
+// realtimeToolTurnNarratedAfterCall plays a response that called the tool and
+// spoke after the call, before the response finished.
+func realtimeToolTurnNarratedAfterCall(t *testing.T, s *realtimeAgentSession, toolName string) {
+	t.Helper()
+
+	s.handleServerMessage(realtimeToolCallEvent("call_1", toolName))
+	s.handleServerMessage(realtime.RealtimeServerEventUnion{
+		Type: "response.output_audio.delta",
+		OfResponseAudioDeltaEvent: realtime.ResponseAudioDeltaEvent{
+			Delta: base64.StdEncoding.EncodeToString([]byte{1, 2}),
+		},
+	})
+	s.handleServerMessage(realtime.RealtimeServerEventUnion{
+		Type: "response.done",
+		OfResponseDoneEvent: realtime.ResponseDoneEvent{Response: realtime.RealtimeResponse{
+			Status: realtime.RealtimeResponseStatusCompleted,
+			Output: []realtime.ConversationItemUnion{{Type: "function_call"}},
+		}},
+	})
+	drainRealtimeEvents(t, s.Events())
+}
+
 // realtimeResponseDone plays a completed response without tool calls.
 func realtimeResponseDone(s *realtimeAgentSession) {
 	s.handleServerMessage(realtime.RealtimeServerEventUnion{
@@ -1197,6 +1222,119 @@ func TestRealtimeAgentSessionFailedResultKeepsFollowUp(t *testing.T) {
 	}
 }
 
+// The off-topic sentinel's redirect_hint is the refusal's only cue, so an
+// unnarrated success resumes the turn to speak it. A narrated turn already
+// said it and stays silent, while a failed sentinel still recovers out loud.
+// The wait clock stays silent on success.
+func TestRealtimeAgentSessionReportOffTopicSentinelResumption(t *testing.T) {
+	const result = `{"recorded":true,"strikes":1,"redirect_hint":"Let us stay on fractions."}`
+	tests := []struct {
+		name    string
+		play    func(t *testing.T, s *realtimeAgentSession)
+		tool    string
+		result  string
+		isError bool
+		resumed bool
+	}{
+		{
+			name: "unnarrated success resumes the refusal turn",
+			play: func(t *testing.T, s *realtimeAgentSession) {
+				realtimeToolTurn(t, s, false, reportOffTopicTool)
+			},
+			tool: reportOffTopicTool, result: result, resumed: true,
+		},
+		{
+			name: "speech before the call stays silent",
+			play: func(t *testing.T, s *realtimeAgentSession) {
+				realtimeToolTurn(t, s, true, reportOffTopicTool)
+			},
+			tool: reportOffTopicTool, result: result,
+		},
+		{
+			name: "speech after the call stays silent",
+			play: func(t *testing.T, s *realtimeAgentSession) {
+				realtimeToolTurnNarratedAfterCall(t, s, reportOffTopicTool)
+			},
+			tool: reportOffTopicTool, result: result,
+		},
+		{
+			name: "failure resumes recovery",
+			play: func(t *testing.T, s *realtimeAgentSession) {
+				realtimeToolTurn(t, s, true, reportOffTopicTool)
+			},
+			tool: reportOffTopicTool, result: "sentinel offline", isError: true, resumed: true,
+		},
+		{
+			name: "wait clock success stays silent",
+			play: func(t *testing.T, s *realtimeAgentSession) {
+				realtimeToolTurn(t, s, false, "manage_user_wait_clock")
+			},
+			tool: "manage_user_wait_clock", result: `{"ok":true}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := &fakeRealtimeAgentConn{}
+			s := newTestRealtimeAgentSession(conn)
+
+			tt.play(t, s)
+			if err := s.SendToolResult("call_1", tt.tool, tt.result, tt.isError); err != nil {
+				t.Fatalf("SendToolResult: %v", err)
+			}
+
+			sent := conn.sentEvents()
+			wantSent := 1
+			if tt.resumed {
+				wantSent = 2
+			}
+			if len(sent) != wantSent {
+				t.Fatalf("unexpected client events: %+v", sent)
+			}
+			output := sent[0].OfConversationItemCreate
+			if output == nil || output.Item.OfFunctionCallOutput == nil {
+				t.Fatalf("function call output must go first: %+v", sent[0])
+			}
+			if tt.resumed && sent[1].OfResponseCreate == nil {
+				t.Fatalf("resumption must send response.create: %+v", sent[1])
+			}
+			payload := output.Item.OfFunctionCallOutput.Output
+			if tt.tool == reportOffTopicTool {
+				if strings.Contains(payload, insights.WriteToolHint) {
+					t.Fatalf("off-topic result must not carry the write hint: %s", payload)
+				}
+				if !tt.isError && !strings.Contains(payload, "redirect_hint") {
+					t.Fatalf("the redirect hint must survive: %s", payload)
+				}
+				if tt.isError && !strings.Contains(payload, "sentinel offline") {
+					t.Fatalf("the failure must stay in the payload: %s", payload)
+				}
+			}
+			if got := s.TakeToolResultResumed("call_1"); got != tt.resumed {
+				t.Fatalf("TakeToolResultResumed = %v, want %v", got, tt.resumed)
+			}
+
+			if tt.resumed {
+				if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+					t.Fatalf("a resuming result must wait for response.created: %+v", events)
+				}
+				s.handleServerMessage(realtime.RealtimeServerEventUnion{
+					Type:                   "response.created",
+					OfResponseCreatedEvent: realtime.ResponseCreatedEvent{Response: realtime.RealtimeResponse{}},
+				})
+				events := drainRealtimeEvents(t, s.Events())
+				if len(events) != 1 || events[0].Type != insights.RealtimeEventThinking {
+					t.Fatalf("the resumed response must report thinking: %+v", events)
+				}
+				return
+			}
+			events := drainRealtimeEvents(t, s.Events())
+			if len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
+				t.Fatalf("a silent settle must close the turn: %+v", events)
+			}
+		})
+	}
+}
+
 func TestFormatRealtimeToolOutputJSON(t *testing.T) {
 	write := formatRealtimeToolOutputJSON("whiteboard_write_content", `{"ok":true}`, false)
 	if !strings.Contains(write, insights.WriteToolHint) || !strings.Contains(write, `"ok":true`) {
@@ -1217,6 +1355,22 @@ func TestFormatRealtimeToolOutputJSON(t *testing.T) {
 	}
 	if raw := formatRealtimeToolOutputJSON("notepad_write", `[1,2]`, false); raw != `[1,2]` {
 		t.Fatalf("a non-object result must stay untouched: %s", raw)
+	}
+
+	sentinel := formatRealtimeToolOutputJSON(reportOffTopicTool, `{"recorded":true,"strikes":1,"redirect_hint":"Stay on fractions."}`, false)
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(sentinel), &payload); err != nil {
+		t.Fatalf("off-topic result must stay JSON: %s", sentinel)
+	}
+	if _, hasStatus := payload["status"]; hasStatus {
+		t.Fatalf("successful off-topic sentinel must not carry a status: %s", sentinel)
+	}
+	if payload["redirect_hint"] != "Stay on fractions." {
+		t.Fatalf("the redirect hint must survive: %s", sentinel)
+	}
+	failedSentinel := formatRealtimeToolOutputJSON(reportOffTopicTool, "sentinel offline", true)
+	if strings.Contains(failedSentinel, insights.WriteToolHint) || !strings.Contains(failedSentinel, "sentinel offline") {
+		t.Fatalf("failed sentinel must keep its error untouched: %s", failedSentinel)
 	}
 }
 

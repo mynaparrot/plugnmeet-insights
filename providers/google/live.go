@@ -20,6 +20,9 @@ const (
 	// liveAudioMIMEType is Gemini's native realtime input format: 16 kHz PCM16 mono.
 	liveAudioMIMEType = "audio/pcm;rate=16000"
 	liveEventBuffer   = 256
+	// reportOffTopicTool is the silent sentinel the agent calls before refusing
+	// an off-topic request.
+	reportOffTopicTool = "report_off_topic_attempt"
 
 	// The Live context window holds the static envelope (system instruction and
 	// tool declarations) plus the conversation, so the compression thresholds
@@ -123,15 +126,16 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 		OutputAudioTranscription: &genai.AudioTranscriptionConfig{},
 		// Start-of-speech stays at Gemini's default: a low sensitivity misses
 		// short one-word answers ("yes", "B", a repeated vocabulary word). The low
-		// end sensitivity, the padding and the shortened silence window keep a
-		// keyboard click, a cough, or a brief pause from chopping the model's own
-		// audio or ending the learner's turn early, while replying soon after they
-		// really stopped.
+		// end sensitivity and the padding keep a keyboard click, a cough, or a brief
+		// pause from chopping the model's own audio. The 1200ms silence window is a
+		// general-purpose balance across agent use cases: it allows brief
+		// conversational pauses, with model generation latency and participant
+		// barge-in as the safety net.
 		RealtimeInputConfig: &genai.RealtimeInputConfig{
 			AutomaticActivityDetection: &genai.AutomaticActivityDetection{
 				EndOfSpeechSensitivity: genai.EndSensitivityLow,
 				PrefixPaddingMs:        genai.Ptr(int32(300)),
-				SilenceDurationMs:      genai.Ptr(int32(500)),
+				SilenceDurationMs:      genai.Ptr(int32(1200)),
 			},
 			// Keep non-activity frames (room hum, background media) out of the user's turn input.
 			TurnCoverage: genai.TurnCoverageTurnIncludesOnlyActivity,
@@ -231,7 +235,9 @@ func functionResponsePayload(toolName, resultJSON string, isError bool) map[stri
 		// The failure carries its own recovery hint, so the model retries or
 		// explains without reopening the conversation.
 		payload["status"] = insights.ErrorToolHint
-	case !insights.IsReadOnlyTool(toolName):
+	case !insights.IsReadOnlyTool(toolName) && toolName != reportOffTopicTool:
+		// The off-topic sentinel's redirect_hint already drives the refusal, so
+		// it must not carry the visible-write status.
 		payload["status"] = insights.WriteToolHint
 	}
 	return payload
@@ -1026,6 +1032,10 @@ func (s *liveSession) SendContextText(role, text string, triggerResponse bool) e
 // trigger, which is how one tool call turns into two identical ones.
 //
 // Once settled, a read tool feeds the answer, so the model must speak after it.
+// An unnarrated off-topic sentinel resumes the same way: its redirect_hint is
+// the only cue for the refusal and redirect, with no other participant
+// utterance. Narrated, the sentinel stays silent so it does not repeat the
+// refusal. Other invisible tools leave nothing in the room to explain.
 // A write tool whose turn already narrated the action only adds its
 // acknowledgement to the context; resuming generation there makes Gemini repeat
 // the tool or chain more of them. A write tool called in a silent turn is the
@@ -1040,10 +1050,9 @@ func toolResponseScheduling(toolName string, isError, narrated, settled bool) ge
 	if !settled {
 		return genai.FunctionResponseSchedulingSilent
 	}
-	// A failure may need a retry or a spoken recovery. A successful invisible
-	// tool leaves nothing in the room to explain, so it stays silent even in a
-	// turn that did not narrate it.
-	if isError || insights.IsReadOnlyTool(toolName) || (!narrated && !insights.IsInvisibleTool(toolName)) {
+	// A failure may need a retry or a spoken recovery. A read tool feeds the
+	// answer. An unnarrated off-topic sentinel is the only cue for the refusal.
+	if isError || insights.IsReadOnlyTool(toolName) || (!narrated && (toolName == reportOffTopicTool || !insights.IsInvisibleTool(toolName))) {
 		return genai.FunctionResponseSchedulingWhenIdle
 	}
 	return genai.FunctionResponseSchedulingSilent

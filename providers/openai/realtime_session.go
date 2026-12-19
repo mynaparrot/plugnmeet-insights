@@ -33,6 +33,10 @@ const (
 	realtimeContentTypeText  = "input_text"
 	realtimeContentTypeImage = "input_image"
 	realtimeAudioFormatPCM   = "audio/pcm"
+
+	// reportOffTopicTool is the silent sentinel the agent calls before refusing
+	// an off-topic request.
+	reportOffTopicTool = "report_off_topic_attempt"
 )
 
 var errRealtimeAgentSessionClosed = errors.New("openai: realtime session is closed")
@@ -147,12 +151,14 @@ func realtimeTurnDetection(mode string) realtime.RealtimeAudioInputTurnDetection
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case transcriptionTurnDetectionServerVAD:
 		// The louder threshold keeps short clicks and taps from ending the user
-		// turn before real speech arrives, and the 500ms silence window matches
-		// the provider default so a short answer still ends the turn quickly.
+		// turn before real speech arrives. The 1200ms silence window is a
+		// general-purpose balance across agent use cases: it allows brief
+		// conversational pauses, with model generation latency and participant
+		// barge-in as the safety net.
 		return realtime.RealtimeAudioInputTurnDetectionUnionParam{OfServerVad: &realtime.RealtimeAudioInputTurnDetectionServerVadParam{
 			Threshold:         param.NewOpt(0.65),
 			PrefixPaddingMs:   param.NewOpt[int64](300),
-			SilenceDurationMs: param.NewOpt[int64](500),
+			SilenceDurationMs: param.NewOpt[int64](1200),
 			CreateResponse:    param.NewOpt(true),
 			InterruptResponse: param.NewOpt(true),
 		}}
@@ -248,11 +254,12 @@ func formatToolOutputJSON(resultJSON string, isError bool) string {
 }
 
 // formatRealtimeToolOutputJSON adds the write hint to a tool result, the way the Gemini provider does:
-// the model must know that the action already reached the participant's screen. Read results and failures stay untouched,
-// and so does a result that is not a JSON object or already carries a status.
+// the model must know that the action already reached the participant's screen. Read results, failures
+// and the off-topic sentinel stay untouched: its redirect_hint already drives the refusal, and so does
+// a result that is not a JSON object or already carries a status.
 func formatRealtimeToolOutputJSON(toolName, resultJSON string, isError bool) string {
 	output := formatToolOutputJSON(resultJSON, isError)
-	if isError || insights.IsReadOnlyTool(toolName) {
+	if isError || insights.IsReadOnlyTool(toolName) || toolName == reportOffTopicTool {
 		return output
 	}
 
@@ -508,10 +515,12 @@ type realtimeAgentSession struct {
 	batchNarrated bool
 	// batchHadError reports whether one of the pending calls failed.
 	batchHadError bool
-	// batchHasReadOnly, batchHasBookkeeping and batchHasVisibleAction classify the
-	// calls of the pending batch, which decide whether their results resume.
+	// batchHasReadOnly, batchHasBookkeeping, batchHasOffTopic and
+	// batchHasVisibleAction classify the calls of the pending batch, which
+	// decide whether their results resume.
 	batchHasReadOnly      bool
 	batchHasBookkeeping   bool
+	batchHasOffTopic      bool
 	batchHasVisibleAction bool
 
 	// emitMu guards eventsClosed, so a send can never race with the close.
@@ -753,18 +762,22 @@ func (s *realtimeAgentSession) resetBatch() {
 	s.batchHadError = false
 	s.batchHasReadOnly = false
 	s.batchHasBookkeeping = false
+	s.batchHasOffTopic = false
 	s.batchHasVisibleAction = false
 }
 
 // trackBatchCall records how one answered call affects the follow-up decision.
 // The categories are exclusive: a result that only reads state, only stores
-// progress, changes nothing, or is the visible action of its turn.
+// progress, is the off-topic sentinel, changes nothing, or is the visible
+// action of its turn.
 func (s *realtimeAgentSession) trackBatchCall(toolName string) {
 	switch {
 	case insights.IsReadOnlyTool(toolName):
 		s.batchHasReadOnly = true
 	case insights.IsBookkeepingTool(toolName):
 		s.batchHasBookkeeping = true
+	case toolName == reportOffTopicTool:
+		s.batchHasOffTopic = true
 	case insights.IsVisibleActionTool(toolName):
 		s.batchHasVisibleAction = true
 	}
@@ -785,12 +798,16 @@ func isWaitClockCancel(toolName, argsJSON string) bool {
 }
 
 // needsFollowUp reports whether the settled batch still needs the model to speak.
-// It does after a failure, a silent turn, a read result, or a turn that only
-// saved progress; a visible action that was already narrated needs no answer.
+// It does after a failure, a read result, or a turn that only saved progress. A
+// silent turn also needs an answer to a visible action or the off-topic sentinel,
+// whose redirect_hint is the refusal's only cue. The invisible wait clock leaves
+// nothing to explain, and a visible action that was already narrated needs no
+// answer.
 // toolMu must be held.
 func (s *realtimeAgentSession) needsFollowUp() bool {
 	soloProgress := s.batchHasBookkeeping && !s.batchHasVisibleAction
-	return s.batchHadError || !s.batchNarrated || s.batchHasReadOnly || soloProgress
+	unnarratedResult := !s.batchNarrated && (s.batchHasVisibleAction || s.batchHasOffTopic)
+	return s.batchHadError || s.batchHasReadOnly || soloProgress || unnarratedResult
 }
 
 // deferredTriggersResponse reports whether the batch already asks the model to

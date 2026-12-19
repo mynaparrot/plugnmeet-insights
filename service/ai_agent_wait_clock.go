@@ -145,6 +145,9 @@ func manageUserWaitClockTool(agent *AIAgent) *mcp.Tool {
 			seconds := 0
 			switch action {
 			case "set", "extend":
+				if in.ExpectedWait <= 0 {
+					return mcp.ToolResult{}, fmt.Errorf("expected_user_wait_seconds is required for %s and must be a positive integer", action)
+				}
 				seconds = clampWaitSeconds(in.ExpectedWait)
 				agent.setModelWait(seconds, strings.TrimSpace(in.Reason), action == "extend")
 			case "cancel":

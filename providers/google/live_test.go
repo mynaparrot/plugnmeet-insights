@@ -340,7 +340,7 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if activity.PrefixPaddingMs == nil || *activity.PrefixPaddingMs != 300 {
 		t.Fatalf("unexpected prefix padding: %v", activity.PrefixPaddingMs)
 	}
-	if activity.SilenceDurationMs == nil || *activity.SilenceDurationMs != 500 {
+	if activity.SilenceDurationMs == nil || *activity.SilenceDurationMs != 1200 {
 		t.Fatalf("unexpected silence duration: %v", activity.SilenceDurationMs)
 	}
 	if cfg.RealtimeInputConfig.TurnCoverage != genai.TurnCoverageTurnIncludesOnlyActivity {
@@ -1037,6 +1037,19 @@ func TestFunctionResponsePayload(t *testing.T) {
 		t.Fatal("an error result must not use the output key")
 	}
 
+	// The off-topic sentinel's redirect_hint already drives the refusal, so its
+	// success carries no visible-write status and the structured hint survives.
+	sentinel := functionResponsePayload(reportOffTopicTool, `{"recorded":true,"strikes":1,"redirect_hint":"Stay on fractions."}`, false)
+	if _, hasStatus := sentinel["status"]; hasStatus {
+		t.Fatalf("successful off-topic sentinel must not carry a status: %v", sentinel)
+	}
+	if parsed, isMap := sentinel["output"].(map[string]any); !isMap || parsed["redirect_hint"] != "Stay on fractions." {
+		t.Fatalf("sentinel output was not preserved: %v", sentinel["output"])
+	}
+	if failedSentinel := functionResponsePayload(reportOffTopicTool, `{"error":"boom"}`, true); failedSentinel["status"] != insights.ErrorToolHint {
+		t.Fatalf("failed sentinel status = %v, want the recovery hint", failedSentinel["status"])
+	}
+
 	// A read tool returns the answer itself, which needs no status hint.
 	if _, hasStatus := functionResponsePayload("get_poll_results", `{"votes":3}`, false)["status"]; hasStatus {
 		t.Fatal("a read result must not carry the write status")
@@ -1548,17 +1561,35 @@ func TestToolResponseSchedulingInvisibleTools(t *testing.T) {
 		silent   = genai.FunctionResponseSchedulingSilent
 		whenIdle = genai.FunctionResponseSchedulingWhenIdle
 	)
+	const clockTool = "manage_user_wait_clock"
 
-	// An invisible tool leaves nothing in the room to explain, so its
-	// successful result stays silent even when the turn did not narrate it.
-	for _, name := range []string{"manage_user_wait_clock", "report_off_topic_attempt"} {
-		if !insights.IsInvisibleTool(name) {
-			t.Fatalf("%s must be an invisible tool", name)
+	if !insights.IsInvisibleTool(clockTool) || !insights.IsInvisibleTool(reportOffTopicTool) {
+		t.Fatal("the wait clock and off-topic sentinel must be invisible tools")
+	}
+
+	// The wait clock leaves nothing to explain, so its success stays silent
+	// whether or not its turn narrated it.
+	for _, narrated := range []bool{false, true} {
+		if got := toolResponseScheduling(clockTool, false, narrated, true); got != silent {
+			t.Errorf("wait clock narrated=%v scheduling = %s, want %s", narrated, got, silent)
 		}
-		if got := toolResponseScheduling(name, false, false, true); got != silent {
-			t.Errorf("%s: unnarrated invisible scheduling = %s, want %s", name, got, silent)
-		}
-		// A failure still has to recover out loud.
+	}
+
+	// The off-topic sentinel must resume an unnarrated turn so Gemini speaks the
+	// refusal from redirect_hint; a narrated turn or an unsettled sibling stays
+	// silent to avoid duplicate speech.
+	if got := toolResponseScheduling(reportOffTopicTool, false, false, true); got != whenIdle {
+		t.Errorf("unnarrated off-topic sentinel scheduling = %s, want %s", got, whenIdle)
+	}
+	if got := toolResponseScheduling(reportOffTopicTool, false, true, true); got != silent {
+		t.Errorf("narrated off-topic sentinel scheduling = %s, want %s", got, silent)
+	}
+	if got := toolResponseScheduling(reportOffTopicTool, false, false, false); got != silent {
+		t.Errorf("unsettled off-topic sentinel scheduling = %s, want %s", got, silent)
+	}
+
+	// A failure still has to recover out loud.
+	for _, name := range []string{clockTool, reportOffTopicTool} {
 		if got := toolResponseScheduling(name, true, false, true); got != whenIdle {
 			t.Errorf("%s: failed invisible scheduling = %s, want %s", name, got, whenIdle)
 		}
@@ -1599,6 +1630,79 @@ func TestLiveSessionInvisibleToolResumption(t *testing.T) {
 	}
 	if !s.TakeToolResultResumed("call-manage_user_wait_clock") {
 		t.Error("a failed invisible result must report the generation it opened")
+	}
+}
+
+func TestLiveSessionReportOffTopicSentinelResumption(t *testing.T) {
+	const (
+		tool   = reportOffTopicTool
+		result = `{"recorded":true,"strikes":1,"redirect_hint":"Let us stay on fractions."}`
+	)
+
+	tests := []struct {
+		name     string
+		messages []*genai.LiveServerMessage
+		isError  bool
+		want     genai.FunctionResponseScheduling
+		resumed  bool
+	}{
+		{
+			name:     "unnarrated success resumes the refusal turn",
+			messages: []*genai.LiveServerMessage{toolCallEvent(tool)},
+			want:     genai.FunctionResponseSchedulingWhenIdle,
+			resumed:  true,
+		},
+		{
+			name:     "speech before the call stays silent",
+			messages: []*genai.LiveServerMessage{spokenEvent(), toolCallEvent(tool)},
+			want:     genai.FunctionResponseSchedulingSilent,
+		},
+		{
+			name:     "speech after the call stays silent",
+			messages: []*genai.LiveServerMessage{toolCallEvent(tool), spokenEvent()},
+			want:     genai.FunctionResponseSchedulingSilent,
+		},
+		{
+			name:     "failure resumes recovery",
+			messages: []*genai.LiveServerMessage{toolCallEvent(tool)},
+			isError:  true,
+			want:     genai.FunctionResponseSchedulingWhenIdle,
+			resumed:  true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			conn := &fakeConn{}
+			s := newTestLiveSession(conn)
+			for _, msg := range tt.messages {
+				s.translateMessage(msg)
+			}
+			if err := s.SendToolResult("call-"+tool, tool, result, tt.isError); err != nil {
+				t.Fatalf("SendToolResult: %v", err)
+			}
+			if got := scheduleOf(conn); got != tt.want {
+				t.Errorf("scheduling = %s, want %s", got, tt.want)
+			}
+			if got := s.TakeToolResultResumed("call-" + tool); got != tt.resumed {
+				t.Errorf("TakeToolResultResumed = %v, want %v", got, tt.resumed)
+			}
+			if tt.resumed {
+				select {
+				case ev := <-s.Events():
+					if ev.Type != insights.RealtimeEventThinking {
+						t.Errorf("resumption event = %s, want %s", ev.Type, insights.RealtimeEventThinking)
+					}
+				default:
+					t.Error("a resuming result must emit THINKING")
+				}
+				return
+			}
+			select {
+			case ev := <-s.Events():
+				t.Errorf("a silent result must not emit an event: %+v", ev)
+			default:
+			}
+		})
 	}
 }
 

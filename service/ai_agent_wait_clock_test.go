@@ -1,6 +1,8 @@
 package insightsservice
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
@@ -1076,6 +1078,85 @@ func TestAIAgentWaitClockDeferredRetryGivesWayToParticipantChat(t *testing.T) {
 	}
 	if hasWaitClockContext(env, "expected wait time") {
 		t.Fatalf("the deferred retry checked in over the participant's turn: %v", env.session.Contexts())
+	}
+}
+
+func TestManageUserWaitClockToolInput(t *testing.T) {
+	tests := []struct {
+		name        string
+		argsJSON    string
+		wantErr     bool
+		wantAction  string
+		wantSeconds int
+		wantReason  string
+		seedCancel  bool
+	}{
+		{"set missing duration", `{"action":"set","reason":"reading_diagram"}`, true, "", 0, "", false},
+		{"set zero duration", `{"action":"set","expected_user_wait_seconds":0}`, true, "", 0, "", false},
+		{"set negative duration", `{"action":"set","expected_user_wait_seconds":-4}`, true, "", 0, "", false},
+		{"extend missing duration", `{"action":"extend","reason":"writing_name"}`, true, "", 0, "", false},
+		{"extend zero duration", `{"action":"extend","expected_user_wait_seconds":0}`, true, "", 0, "", false},
+		{"extend negative duration", `{"action":"extend","expected_user_wait_seconds":-1}`, true, "", 0, "", false},
+		{"set valid duration", `{"action":"set","expected_user_wait_seconds":12,"reason":" reading_diagram "}`, false, "set", 12, "reading_diagram", false},
+		{"extend valid duration", `{"action":"extend","expected_user_wait_seconds":8,"reason":"writing_name"}`, false, "extend", 8, "writing_name", false},
+		{"set clamps below minimum", `{"action":"set","expected_user_wait_seconds":1,"reason":"quick"}`, false, "set", 3, "quick", false},
+		{"extend clamps above maximum", `{"action":"extend","expected_user_wait_seconds":999,"reason":"long"}`, false, "extend", 180, "long", false},
+		{"cancel without duration", `{"action":"cancel"}`, false, "cancel", 0, "", true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newUnstartedAgentTestEnv(t, nil, nil)
+			wc := &env.agent.waitClock
+			if tt.seedCancel {
+				wc.mu.Lock()
+				wc.modelWait = 10 * time.Second
+				wc.reason = "reading_diagram"
+				wc.activeTaskText = "What is 1/2 + 1/4?"
+				wc.activeAnchorID = "el-42"
+				wc.mu.Unlock()
+			}
+
+			tool := manageUserWaitClockTool(env.agent)
+			res, err := tool.Handler(context.Background(), mcp.ToolCall{ArgsJSON: tt.argsJSON})
+			if tt.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "expected_user_wait_seconds") {
+					t.Fatalf("error = %v, want a clear expected_user_wait_seconds tool error", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected tool error: %v", err)
+			}
+
+			wc.mu.Lock()
+			modelWait, reason, activeText, anchorID := wc.modelWait, wc.reason, wc.activeTaskText, wc.activeAnchorID
+			wc.mu.Unlock()
+			if tt.wantErr {
+				if modelWait != 0 || reason != "" {
+					t.Fatalf("a rejected call changed the wait: modelWait=%s reason=%q", modelWait, reason)
+				}
+				return
+			}
+
+			var out struct {
+				Ok           bool   `json:"ok"`
+				Action       string `json:"action"`
+				ExpectedWait int    `json:"expected_user_wait_seconds"`
+				Reason       string `json:"reason"`
+			}
+			if err := json.Unmarshal([]byte(res.OutputJSON), &out); err != nil {
+				t.Fatalf("unexpected tool output %q: %v", res.OutputJSON, err)
+			}
+			if !out.Ok || out.Action != tt.wantAction || out.ExpectedWait != tt.wantSeconds || out.Reason != tt.wantReason {
+				t.Fatalf("unexpected tool output: %+v", out)
+			}
+			if modelWait != time.Duration(tt.wantSeconds)*time.Second || reason != tt.wantReason {
+				t.Fatalf("wait clock = (%s, %q), want (%s, %q)",
+					modelWait, reason, time.Duration(tt.wantSeconds)*time.Second, tt.wantReason)
+			}
+			if tt.seedCancel && (activeText != "" || anchorID != "") {
+				t.Fatalf("cancel kept the active item: text=%q anchor=%q", activeText, anchorID)
+			}
+		})
 	}
 }
 
