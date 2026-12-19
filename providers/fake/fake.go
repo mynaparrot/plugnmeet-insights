@@ -48,6 +48,13 @@ type ToolResult struct {
 type Session struct {
 	events chan insights.RealtimeEvent
 
+	// ImageErr, when set, is returned by SendImage, so a test can stand for a
+	// provider without image input.
+	ImageErr error
+	// ContextErr, when set, is returned by SendContextText, so a test can stand
+	// for a provider without a passive context channel.
+	ContextErr error
+
 	mu          sync.Mutex
 	audio       [][]byte
 	images      []Image
@@ -79,6 +86,9 @@ func (s *Session) SendImage(mimeType string, data []byte, caption string) error 
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ImageErr != nil {
+		return s.ImageErr
+	}
 	s.images = append(s.images, image)
 	return nil
 }
@@ -86,6 +96,9 @@ func (s *Session) SendImage(mimeType string, data []byte, caption string) error 
 func (s *Session) SendContextText(role string, text string, triggerResponse bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.ContextErr != nil {
+		return s.ContextErr
+	}
 	s.contexts = append(s.contexts, ContextText{Role: role, Text: text, TriggerResponse: triggerResponse})
 	return nil
 }

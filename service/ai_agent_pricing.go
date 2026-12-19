@@ -7,6 +7,7 @@ import (
 	"sync"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/providers/deepgram"
 	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
@@ -131,11 +132,11 @@ func BuildAIAgentSessionUsages(insightsCfg *insights.InsightsConfig, telemetry *
 		}
 
 	case audioMillis > 0:
-		// Minute-based Live session: the speech model reports its own audio
-		// duration and delegates every text turn, so it has no tokens of its own.
+		// Minute-based session: the provider reports the time it was connected
+		// and no tokens of its own, so the connection time is the billed usage.
 		var audioCost float64
 		if !custom {
-			audioCost = estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, audioMillis, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
+			audioCost = estimateSessionMinuteCost(insightsCfg, audioMillis, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
 		}
 		usages[aiAgentUsageKeySession] = &plugnmeet.RoomArtifactTokenUsage{
 			Breakdown:                map[string]int64{"audio_millis": int64(audioMillis)},
@@ -312,6 +313,8 @@ func aiAgentSessionModel(service *insights.ServiceConfig) string {
 		return ""
 	}
 	switch service.Provider {
+	case insights.ProviderDeepgram:
+		return deepgram.ResolveAgentModel(service)
 	case insights.ProviderGoogle:
 		return google.ResolveLiveModel(service)
 	case insights.ProviderOpenAI:
@@ -419,7 +422,7 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 
 		var audioCost, speechEvalAudioCost float64
 		if session.input == 0 && session.output == 0 && audioMillis > 0 {
-			audioCost = estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, audioMillis, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
+			audioCost = estimateSessionMinuteCost(insightsCfg, audioMillis, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
 		}
 		if speechEvalAudioMillis > 0 {
 			speechEvalAudioCost = estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, speechEvalAudioMillis, log,
@@ -917,6 +920,27 @@ func estimateModalitiesTokenCost(insightsCfg *insights.InsightsConfig, modalitie
 		return 0, 0
 	}
 	return rates.cost(modalities)
+}
+
+// estimateSessionMinuteCost prices the connection time of a session the ai_agent
+// service bills per minute. The configured pricing always wins. Without any, a
+// known Deepgram-managed Standard selection is priced at Deepgram's published
+// pay-as-you-go rate: any other managed model or tier (such as Advanced) can be
+// billed differently, so it is never silently priced as Standard.
+func estimateSessionMinuteCost(insightsCfg *insights.InsightsConfig, audioMillis uint64, log *logrus.Entry, pricingKeys ...string) float64 {
+	if audioMillis == 0 {
+		return 0
+	}
+	if _, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeAIAgent, pricingKeys...); err != nil {
+		if _, service, serviceErr := insightsCfg.GetProviderAccountForService(insights.ServiceTypeAIAgent); serviceErr == nil &&
+			service != nil && service.Provider == insights.ProviderDeepgram && deepgram.UsesKnownStandardSelection(service) {
+			return (float64(audioMillis) / 60000.0) * deepgram.DefaultStandardPricePerMinute
+		}
+		log.WithError(err).Warnf("could not calculate the audio cost for %s with pricing keys %v", insights.ServiceTypeAIAgent, pricingKeys)
+		return 0
+	}
+
+	return estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, audioMillis, log, pricingKeys...)
 }
 
 // estimateAudioMillisCost returns the estimated price of an audio duration at

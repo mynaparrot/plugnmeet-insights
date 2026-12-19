@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"strings"
 	"sync"
@@ -568,6 +570,61 @@ func TestAIAgentWhiteboardSceneWithoutImageSendsContextText(t *testing.T) {
 	if !strings.Contains(contexts[0].Text, "I goed to school") ||
 		!strings.Contains(contexts[0].Text, "Prompt: write the past tense") {
 		t.Fatalf("scene graph authorship was lost: %s", contexts[0].Text)
+	}
+}
+
+// A provider without image input (the Deepgram voice agent) cannot take the
+// pixels of a snapshot, so the scene text the caption carries must still reach
+// it instead of being dropped with the image.
+func TestAIAgentWhiteboardSceneFallsBackToSceneTextWithoutImageInput(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	env.session.ImageErr = errors.New("deepgram: the voice agent does not accept images")
+
+	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:         "room",
+		Reason:         "tool_request",
+		WebpImage:      []byte{0x52, 0x49, 0x46, 0x46},
+		SceneGraphJson: `{"elements":[{"id":"el_1","type":"text","author":"participant","text":"I goed to school","x":0,"y":40}]}`,
+	})
+	if err != nil {
+		t.Fatalf("handle whiteboard scene: %v", err)
+	}
+
+	if images := env.session.Images(); len(images) != 0 {
+		t.Fatalf("images = %d, want none delivered", len(images))
+	}
+	contexts := env.session.Contexts()
+	if len(contexts) != 1 {
+		t.Fatalf("contexts = %d, want the scene text delivered once", len(contexts))
+	}
+	if contexts[0].TriggerResponse || contexts[0].Role != "user" {
+		t.Fatalf("unexpected fallback context: %+v", contexts[0])
+	}
+	if !strings.Contains(contexts[0].Text, "I goed to school") || !strings.Contains(contexts[0].Text, untrustedWorkspaceTag) {
+		t.Fatalf("fallback context = %q, want the untrusted scene text", contexts[0].Text)
+	}
+}
+
+// When neither the image nor the scene text can be delivered, the failure must
+// surface instead of a snapshot that never reached the model reading as sent.
+func TestAIAgentWhiteboardSceneReportsAnUndeliverableSnapshot(t *testing.T) {
+	env := newAgentTestEnv(t, nil, nil)
+	env.session.ImageErr = errors.New("deepgram: the voice agent does not accept images")
+	env.session.ContextErr = errors.New("deepgram: the voice agent has no passive context channel")
+
+	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:         "room",
+		Reason:         "tool_request",
+		WebpImage:      []byte{0x52, 0x49, 0x46, 0x46},
+		SceneGraphJson: `{"elements":[]}`,
+	})
+	if err == nil {
+		t.Fatal("a snapshot that reached no model must be reported")
+	}
+	for _, needle := range []string{"does not accept images", "no passive context channel"} {
+		if !strings.Contains(err.Error(), needle) {
+			t.Fatalf("error = %v, want both failures reported", err)
+		}
 	}
 }
 
@@ -1133,7 +1190,7 @@ func TestAIAgentAudioInputIsForwardedToProvider(t *testing.T) {
 func TestAIAgentRedialsOnGoAway(t *testing.T) {
 	next := fake.NewSession()
 	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
-		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+		args.NewSession = func(context.Context, string) (insights.RealtimeSession, error) { return next, nil }
 	})
 
 	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})
@@ -1500,12 +1557,108 @@ func TestAIAgentRollingSummaryRunsInBackground(t *testing.T) {
 	}
 }
 
+// TestAIAgentSummarizeWindowDefaults locks in the provider default rolling
+// summary window and the explicit context_window override.
+func TestAIAgentSummarizeWindowDefaults(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *insights.ServiceConfig
+		want    int
+	}{
+		{name: "deepgram defaults to sixteen", service: &insights.ServiceConfig{Provider: insights.ProviderDeepgram}, want: 16},
+		{name: "google keeps eight", service: &insights.ServiceConfig{Provider: insights.ProviderGoogle}, want: 8},
+		{name: "openai keeps eight", service: &insights.ServiceConfig{Provider: insights.ProviderOpenAI}, want: 8},
+		{name: "other provider keeps eight", service: &insights.ServiceConfig{Provider: insights.ProviderAzure}, want: 8},
+		{name: "deepgram explicit context_window wins", service: &insights.ServiceConfig{
+			Provider: insights.ProviderDeepgram,
+			Options:  map[string]interface{}{"context_window": "10"},
+		}, want: 10},
+		{name: "google explicit context_window wins", service: &insights.ServiceConfig{
+			Provider: insights.ProviderGoogle,
+			Options:  map[string]interface{}{"context_window": "12"},
+		}, want: 12},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := aiAgentSummarizeWindow(tc.service); got != tc.want {
+				t.Errorf("summarize window = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAIAgentCoreSummarizeWindowFallback locks in that a nonpositive window
+// falls back to the provider default instead of reverting Deepgram to eight.
+func TestAIAgentCoreSummarizeWindowFallback(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider insights.ProviderType
+		window   int
+		want     int
+	}{
+		{name: "deepgram falls back to sixteen", provider: insights.ProviderDeepgram, window: 0, want: 16},
+		{name: "google falls back to eight", provider: insights.ProviderGoogle, window: -1, want: 8},
+		{name: "explicit window wins", provider: insights.ProviderDeepgram, window: 5, want: 5},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+				args.ProviderType = tc.provider
+				args.SummarizeWindow = tc.window
+			})
+			if got := env.agent.summarizeWindow; got != tc.want {
+				t.Errorf("summarizeWindow = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAIAgentDeepgramSummarizesAtSixteenTurns locks in that Deepgram waits for
+// sixteen transcript turns before the first background rolling summary.
+func TestAIAgentDeepgramSummarizesAtSixteenTurns(t *testing.T) {
+	var calls atomic.Int32
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.ProviderType = insights.ProviderDeepgram
+		args.Summarize = func(context.Context, []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
+			calls.Add(1)
+			return "the learner practised halves", 1, 1, nil
+		}
+	})
+
+	for i := 0; i < 15; i++ {
+		env.session.Push(insights.RealtimeEvent{
+			Type:  insights.RealtimeEventTranscriptUser,
+			Text:  fmt.Sprintf("turn %d", i),
+			Final: true,
+		})
+	}
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").TotalTranscriptTurns == 15
+	}, "fifteen turns recorded")
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("summary calls at 15 turns = %d, want none before the Deepgram window", got)
+	}
+
+	env.session.Push(insights.RealtimeEvent{
+		Type:  insights.RealtimeEventTranscriptUser,
+		Text:  "turn 16",
+		Final: true,
+	})
+	waitFor(t, func() bool {
+		return calls.Load() == 1 && env.agent.TelemetrySnapshot("").SummarizedTurns == 16
+	}, "summary at sixteen turns")
+}
+
 // TestAIAgentRedialInjectsReconnectHandoff locks in that a provider reconnect
 // hands the new socket the conversation so far, so the agent does not start over.
 func TestAIAgentRedialInjectsReconnectHandoff(t *testing.T) {
 	next := fake.NewSession()
+	var dialedHandoff string
 	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
-		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+		args.NewSession = func(_ context.Context, handoff string) (insights.RealtimeSession, error) {
+			dialedHandoff = handoff
+			return next, nil
+		}
 	})
 
 	env.session.Push(
@@ -1520,6 +1673,9 @@ func TestAIAgentRedialInjectsReconnectHandoff(t *testing.T) {
 	waitFor(t, func() bool {
 		return env.agent.currentSession() == next
 	}, "session replaced")
+	if dialedHandoff != "" {
+		t.Fatalf("non-Deepgram session creation handoff = %q, want the passive injection path", dialedHandoff)
+	}
 
 	waitFor(t, func() bool {
 		for _, injected := range next.Contexts() {
@@ -1531,6 +1687,312 @@ func TestAIAgentRedialInjectsReconnectHandoff(t *testing.T) {
 		}
 		return false
 	}, "reconnect handoff injected")
+}
+
+// TestAIAgentDeepgramRollingSummaryUsesServerProvider locks in that Deepgram
+// runs its periodic rolling compaction through the server Google or OpenAI
+// provider, never its own realtime account and independently of delegation.
+func TestAIAgentDeepgramRollingSummaryUsesServerProvider(t *testing.T) {
+	const answer = "the learner practised halves"
+	encoded, _ := json.Marshal(answer)
+	generated := `{"candidates":[{"content":{"role":"model","parts":[{"text":` + string(encoded) +
+		`}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":10,"totalTokenCount":40}}`
+
+	var mu sync.Mutex
+	var requests []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.URL.Path)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(generated))
+	}))
+	t.Cleanup(server.Close)
+
+	cfg := &insights.InsightsConfig{
+		Providers: map[insights.ProviderType][]insights.ProviderAccount{
+			insights.ProviderGoogle: {{
+				ID:          "google-server",
+				Credentials: insights.CredentialsConfig{APIKey: "google-server-key"},
+				Options:     map[string]interface{}{"endpoint": server.URL},
+			}},
+		},
+	}
+	args := &AIAgentArgs{
+		Ctx:     context.Background(),
+		AppConf: &AppConfig{Insights: cfg},
+		ServiceConfig: &insights.ServiceConfig{
+			Provider: insights.ProviderDeepgram,
+			Options: map[string]interface{}{
+				insights.OptionSummarizeProvider:  "google",
+				insights.OptionSummarizeAccountID: "google-server",
+				"summarize_model":                 "gemini-rolling-summary",
+				"delegation_provider":             "openai",
+			},
+		},
+		// A custom Deepgram room key: the rolling summary must still use the
+		// server Google account, whose endpoint is the only reachable stub.
+		ProviderAccount: &insights.ProviderAccount{
+			ID:          "room-custom-deepgram",
+			Credentials: insights.CredentialsConfig{APIKey: "room-deepgram-key"},
+			Options:     map[string]interface{}{"endpoint": "https://custom-deepgram.invalid"},
+		},
+		CustomProvider: string(insights.ProviderDeepgram),
+		Logger:         logrus.NewEntry(logrus.New()),
+	}
+	rolling, err := aiAgentRollingSummarize(args, nil, args.Logger)
+	if err != nil {
+		t.Fatalf("aiAgentRollingSummarize: %v", err)
+	}
+
+	env := newAgentTestEnv(t, nil, func(a *aiAgentCoreArgs) {
+		a.ProviderType = insights.ProviderDeepgram
+		a.Summarize = rolling
+		a.SummarizeWindow = 2
+	})
+	env.session.Push(
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "what is a half", Final: true},
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptAgent, Text: "one of two equal parts", Final: true},
+	)
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").RollingSummary == answer
+	}, "Deepgram rolling summary stored")
+
+	env.session.Push(
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "what is a quarter", Final: true},
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptAgent, Text: "one of four equal parts", Final: true},
+	)
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").SummarizedTurns == 4
+	}, "second Deepgram rolling summary stored")
+
+	snapshot := env.agent.TelemetrySnapshot("")
+	if snapshot.SummaryInputTokens != 60 || snapshot.SummaryOutputTokens != 20 {
+		t.Fatalf("summary tokens = (%d, %d), want the two windows (60, 20)", snapshot.SummaryInputTokens, snapshot.SummaryOutputTokens)
+	}
+	const wantModel = "gemini-rolling-summary"
+	mu.Lock()
+	gotRequests := append([]string(nil), requests...)
+	mu.Unlock()
+	if len(gotRequests) != 2 {
+		t.Fatalf("summary requests = %d, want 2", len(gotRequests))
+	}
+	for _, path := range gotRequests {
+		if !strings.Contains(path, "/models/"+wantModel+":generateContent") {
+			t.Errorf("summary request path = %q, want the resolved summary model %q", path, wantModel)
+		}
+	}
+}
+
+func TestAIAgentRollingSummarizeProviderSelection(t *testing.T) {
+	log := logrus.NewEntry(logrus.New())
+	realtime := &fakeSummaryProvider{text: "summary"}
+
+	t.Run("deepgram without a server summary provider fails setup", func(t *testing.T) {
+		args := &AIAgentArgs{
+			Ctx:             context.Background(),
+			AppConf:         &AppConfig{Insights: &insights.InsightsConfig{}},
+			ServiceConfig:   &insights.ServiceConfig{Provider: insights.ProviderDeepgram},
+			ProviderAccount: &insights.ProviderAccount{ID: "dg"},
+			Logger:          log,
+		}
+		if _, err := aiAgentRollingSummarize(args, realtime, log); !errors.Is(err, insights.ErrAIAgentProviderMissing) {
+			t.Fatalf("err = %v, want %v", err, insights.ErrAIAgentProviderMissing)
+		}
+	})
+
+	t.Run("non-deepgram keeps the realtime provider and configured model", func(t *testing.T) {
+		args := &AIAgentArgs{
+			ServiceConfig: &insights.ServiceConfig{
+				Provider: insights.ProviderGoogle,
+				Options:  map[string]interface{}{"summarize_model": "gemini-3.8-flash"},
+			},
+			Logger: log,
+		}
+		rolling, err := aiAgentRollingSummarize(args, realtime, log)
+		if err != nil || rolling == nil {
+			t.Fatalf("rolling configured = %v, err = %v, want a configured summarizer", rolling != nil, err)
+		}
+		if _, _, _, err := rolling(context.Background(), nil); err != nil {
+			t.Fatalf("rolling call: %v", err)
+		}
+		if realtime.model != "gemini-3.8-flash" {
+			t.Errorf("model = %q, want the configured model", realtime.model)
+		}
+
+		blank, err := aiAgentRollingSummarize(&AIAgentArgs{
+			ServiceConfig: &insights.ServiceConfig{Provider: insights.ProviderGoogle},
+			Logger:        log,
+		}, realtime, log)
+		if err != nil || blank != nil {
+			t.Fatalf("blank rolling configured = %v, err = %v, want no rolling summarizer", blank != nil, err)
+		}
+	})
+}
+
+func TestAIAgentDeepgramRedialUsesExistingHandoffInInitialSession(t *testing.T) {
+	next := fake.NewSession()
+	var mu sync.Mutex
+	var dialedHandoff string
+	dials := 0
+	summaryCalls := 0
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.ProviderType = insights.ProviderDeepgram
+		args.SummarizeWindow = 8
+		args.Summarize = func(context.Context, []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
+			mu.Lock()
+			summaryCalls++
+			mu.Unlock()
+			return "unexpected summary", 1, 1, nil
+		}
+		args.NewSession = func(_ context.Context, handoff string) (insights.RealtimeSession, error) {
+			mu.Lock()
+			dials++
+			dialedHandoff = handoff
+			mu.Unlock()
+			return next, nil
+		}
+	})
+
+	env.agent.stateMu.Lock()
+	env.agent.state.rollingSummary = "the session covered halves"
+	env.agent.state.summarizedTurns = 2
+	env.agent.state.totalTranscriptTurns = 2
+	env.agent.stateMu.Unlock()
+
+	env.session.Push(
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "what is a quarter", Final: true},
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptAgent, Text: "one of four equal parts", Final: true},
+	)
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").TotalTranscriptTurns == 4
+	}, "turns recorded")
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})
+	waitFor(t, func() bool {
+		return env.agent.currentSession() == next
+	}, "session replaced")
+
+	mu.Lock()
+	gotDials, gotHandoff, gotSummaryCalls := dials, dialedHandoff, summaryCalls
+	mu.Unlock()
+	if gotDials != 1 {
+		t.Fatalf("session creation calls = %d, want 1", gotDials)
+	}
+	if gotSummaryCalls != 0 {
+		t.Fatalf("redial made %d summary calls, want none", gotSummaryCalls)
+	}
+	for _, want := range []string{
+		reconnectHandoffHeader,
+		"the session covered halves",
+		"- participant: what is a quarter",
+		"- agent: one of four equal parts",
+	} {
+		if !strings.Contains(gotHandoff, want) {
+			t.Errorf("initial session handoff missing %q:\n%s", want, gotHandoff)
+		}
+	}
+	if contexts := next.Contexts(); len(contexts) != 0 {
+		t.Fatalf("Deepgram reconnect injected passive contexts after creation: %+v", contexts)
+	}
+}
+
+func TestAIAgentDeepgramSameRoomResumeUsesInitialHandoff(t *testing.T) {
+	t.Run("resume seeds the replacement session with the existing summary and tail without a summary call", func(t *testing.T) {
+		previous := &insightsstore.AIAgentSessionTelemetry{
+			SessionID: "session-0",
+			Transcript: []insightsstore.AISessionTranscriptTurn{
+				{Role: "participant", Text: "earlier question"},
+				{Role: "agent", Text: "earlier answer"},
+				{Role: "participant", Text: "earlier follow-up"},
+				{Role: "agent", Text: "earlier reply"},
+			},
+			RollingSummary:       "the earlier session covered halves",
+			SummarizedTurns:      2,
+			TotalTranscriptTurns: 4,
+		}
+		next := fake.NewSession()
+		var mu sync.Mutex
+		var dialedHandoff string
+		summaryCalls := 0
+		env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+			args.ProviderType = insights.ProviderDeepgram
+			args.PreviousTelemetry = previous
+			args.Session = nil
+			args.Summarize = func(context.Context, []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
+				mu.Lock()
+				summaryCalls++
+				mu.Unlock()
+				return "unexpected summary", 1, 1, nil
+			}
+			args.NewSession = func(_ context.Context, handoff string) (insights.RealtimeSession, error) {
+				mu.Lock()
+				dialedHandoff = handoff
+				mu.Unlock()
+				return next, nil
+			}
+		})
+
+		session, err := env.agent.openInitialSession(env.agent.ctx)
+		if err != nil {
+			t.Fatalf("openInitialSession: %v", err)
+		}
+		env.agent.session = session
+		env.agent.Start()
+
+		mu.Lock()
+		gotHandoff, gotSummaryCalls := dialedHandoff, summaryCalls
+		mu.Unlock()
+		if gotSummaryCalls != 0 {
+			t.Fatalf("resume made %d summary calls, want none", gotSummaryCalls)
+		}
+		for _, want := range []string{
+			reconnectHandoffHeader,
+			"the earlier session covered halves",
+			"- participant: earlier follow-up",
+			"- agent: earlier reply",
+		} {
+			if !strings.Contains(gotHandoff, want) {
+				t.Errorf("resume handoff missing %q:\n%s", want, gotHandoff)
+			}
+		}
+		if contexts := next.Contexts(); len(contexts) != 0 {
+			t.Fatalf("Deepgram resume injected passive contexts: %+v", contexts)
+		}
+	})
+
+	t.Run("fresh session has no handoff", func(t *testing.T) {
+		next := fake.NewSession()
+		var mu sync.Mutex
+		var dialedHandoff string
+		env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+			args.ProviderType = insights.ProviderDeepgram
+			args.Session = nil
+			args.NewSession = func(_ context.Context, handoff string) (insights.RealtimeSession, error) {
+				mu.Lock()
+				dialedHandoff = handoff
+				mu.Unlock()
+				return next, nil
+			}
+		})
+
+		session, err := env.agent.openInitialSession(env.agent.ctx)
+		if err != nil {
+			t.Fatalf("openInitialSession: %v", err)
+		}
+		env.agent.session = session
+		env.agent.Start()
+		mu.Lock()
+		gotHandoff := dialedHandoff
+		mu.Unlock()
+		if gotHandoff != "" {
+			t.Fatalf("fresh Deepgram session handoff = %q, want none", gotHandoff)
+		}
+		if contexts := next.Contexts(); len(contexts) != 0 {
+			t.Fatalf("fresh Deepgram session injected passive contexts: %+v", contexts)
+		}
+	})
+
 }
 
 // TestAIAgentResumesPreviousSession locks in that a restart in the same room
@@ -2151,7 +2613,7 @@ func TestAIAgentThrottlesAutomaticVisionPushes(t *testing.T) {
 func TestAIAgentGivesUpWhenTheProviderKeepsClosingTheSession(t *testing.T) {
 	next := fake.NewSession()
 	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
-		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+		args.NewSession = func(context.Context, string) (insights.RealtimeSession, error) { return next, nil }
 	})
 
 	// The provider already closed the allowed number of fresh sessions.
@@ -2178,7 +2640,7 @@ func TestAIAgentGivesUpWhenTheProviderKeepsClosingTheSession(t *testing.T) {
 func TestAIAgentBacksOffBeforeRediallingAgain(t *testing.T) {
 	next := fake.NewSession()
 	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
-		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+		args.NewSession = func(context.Context, string) (insights.RealtimeSession, error) { return next, nil }
 	})
 
 	// One redial already happened, so the next one has to wait.
@@ -3676,7 +4138,7 @@ func TestAIAgentRedialDuringStopClosesTheNewSession(t *testing.T) {
 	next := &closeCountingSession{Session: fake.NewSession()}
 
 	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
-		args.NewSession = func(context.Context) (insights.RealtimeSession, error) {
+		args.NewSession = func(context.Context, string) (insights.RealtimeSession, error) {
 			close(dialStarted)
 			<-dialGate
 			return next, nil

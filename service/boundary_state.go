@@ -246,8 +246,8 @@ const (
 	// short context item instead of the whole conversation.
 	maxReconnectHandoffSummaryRunes = 1200
 	maxReconnectHandoffTurnRunes    = 240
-	maxReconnectHandoffTurns        = 12
-	maxReconnectHandoffTailTurns    = 10
+	maxReconnectHandoffTurns        = 16
+	maxReconnectHandoffTailTurns    = 16
 
 	// maxSessionStateAnchorRunes bounds the pre-compression anchor to roughly 1k
 	// tokens, so it stays a short passive note that survives the window.

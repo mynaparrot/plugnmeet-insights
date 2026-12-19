@@ -277,7 +277,12 @@ func (a *AIAgent) redial() {
 	}
 
 	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_RECONNECTING, "goaway")
-	session, err := a.newSession(a.ctx)
+	initialHandoff := a.deliversHandoffInInitialSettings()
+	var handoff string
+	if initialHandoff {
+		handoff = a.buildReconnectHandoff()
+	}
+	session, err := a.newSession(a.ctx, handoff)
 	if err != nil {
 		a.logger.WithError(err).Error("ai agent: redial failed")
 		// Never stop from a loop goroutine: Stop waits for the loops to finish.
@@ -329,9 +334,16 @@ func (a *AIAgent) redial() {
 	a.logStaticEnvelope()
 
 	// The participant keeps talking after the provider reconnected, so the new
-	// socket opens with the conversation so far. The system instruction is left
-	// untouched, so its cached prefix and the tools still hit the cache.
-	if handoff := a.buildReconnectHandoff(); handoff != "" {
+	// socket opens with the conversation so far. Deepgram already received the
+	// handoff in the initial settings of the replacement session; other providers
+	// get it as a passive injection after the session is installed.
+	if initialHandoff {
+		if handoff != "" {
+			a.noteGenerationTrigger("reconnect")
+			a.logContextInjected("reconnect_handoff", len(handoff), false, 0)
+			a.markCachedGuideDelivered()
+		}
+	} else if handoff := a.buildReconnectHandoff(); handoff != "" {
 		a.noteGenerationTrigger("reconnect")
 		a.logContextInjected("reconnect_handoff", len(handoff), false, 0)
 		if err := session.SendContextText("user", handoff, false); err != nil {

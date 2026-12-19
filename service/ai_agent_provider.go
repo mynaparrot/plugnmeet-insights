@@ -151,8 +151,11 @@ func PrepareRoomCustomProvider(ctx context.Context, store *insightsstore.Store, 
 		cfg.Endpoint = custom.GetEndpoint()
 		cfg.AuthHeader = custom.GetAuthHeader()
 		cfg.RealtimeModel = custom.GetRealtimeModel()
+		cfg.DelegationProvider = custom.GetDelegationProvider()
 		cfg.DelegationModel = custom.GetDelegationModel()
-		cfg.SummarizeModel = custom.GetSummarizeModel()
+		if !strings.EqualFold(strings.TrimSpace(cfg.Provider), AIAgentCustomProviderDeepgram) {
+			cfg.SummarizeModel = custom.GetSummarizeModel()
+		}
 	}
 
 	err := store.SaveAIAgentCustomProvider(ctx, roomId, cfg, AIAgentCustomProviderTTL(agentFeatures.GetMaxSessionSeconds()))
@@ -410,10 +413,21 @@ func ValidateAIAgentFeatures(ctx context.Context, insightsCfg *insights.Insights
 		return insights.ErrAIAgentTopicRequired
 	}
 	// a room that brings its own provider does not need the server-configured
-	// ai_agent service at all
+	// ai_agent service at all; custom Deepgram still needs a usable server
+	// summary target, inherited from the server ai_agent summary options
 	if cp := f.GetCustomProvider(); cp != nil {
 		if err := ValidateAIAgentCustomProvider(cp, log); err != nil {
 			return err
+		}
+		if strings.EqualFold(strings.TrimSpace(cp.GetProvider()), AIAgentCustomProviderDeepgram) {
+			summaryService := &insights.ServiceConfig{
+				Provider: insights.ProviderDeepgram,
+				Options:  customProviderServiceOptions(insightsCfg, insights.ProviderDeepgram, &insightsstore.AIAgentCustomProviderConfig{Provider: AIAgentCustomProviderDeepgram}),
+			}
+			if _, account, _, err := ResolveAIAgentSummaryTarget(insightsCfg, nil, summaryService, cp.GetSummarizeModel()); err != nil || account == nil {
+				log.WithError(insights.ErrAIAgentProviderMissing).Warn("custom deepgram provider refused: no usable server summary target is configured")
+				return insights.ErrAIAgentProviderMissing
+			}
 		}
 	} else if !hasRoomProvider {
 		if insightsCfg == nil {
@@ -456,6 +470,87 @@ func ResolveAIAgentProvider(ctx context.Context, insightsCfg *insights.InsightsC
 	account, serviceCfg, err := insightsCfg.GetProviderAccountForService(insights.ServiceTypeAIAgent)
 
 	return account, serviceCfg, false, err
+}
+
+// ResolveAIAgentSummaryTarget resolves the provider, account and model of a
+// summary task. A Deepgram session synthesizes on a configured server Google or
+// OpenAI account: summarize_provider selects it, and a custom summarize_model
+// requires that selection; without either option Google is preferred over
+// OpenAI. Every other provider keeps its own realtime account and the model it
+// was given.
+func ResolveAIAgentSummaryTarget(insightsCfg *insights.InsightsConfig, realtimeAccount *insights.ProviderAccount, realtimeService *insights.ServiceConfig, summarizeModel string) (insights.ProviderType, *insights.ProviderAccount, string, error) {
+	if realtimeService == nil {
+		return "", nil, "", fmt.Errorf("ai agent service is not configured")
+	}
+	model := strings.TrimSpace(summarizeModel)
+	if realtimeService.Provider != insights.ProviderDeepgram {
+		if realtimeAccount == nil {
+			return "", nil, "", insights.ErrAIAgentProviderMissing
+		}
+		return realtimeService.Provider, realtimeAccount, model, nil
+	}
+	if model == "" {
+		model = strings.TrimSpace(realtimeService.GetOptionsString("summarize_model", ""))
+	}
+	customModel := insights.ResolveOptionDefault(model, "")
+
+	providerType, account, err := resolveDeepgramSummaryAccount(insightsCfg, realtimeService, customModel != "")
+	if err != nil {
+		return "", nil, "", err
+	}
+	if customModel == "" {
+		customModel = AIAgentSummaryDefaultModel(providerType)
+		if customModel == "" {
+			return "", nil, "", insights.ErrAIAgentProviderMissing
+		}
+	}
+	return providerType, account, customModel, nil
+}
+
+// resolveDeepgramSummaryAccount selects the server account that synthesizes a
+// Deepgram summary. A custom model or an account id requires summarize_provider;
+// without one the configured Google account is preferred over OpenAI.
+func resolveDeepgramSummaryAccount(insightsCfg *insights.InsightsConfig, service *insights.ServiceConfig, customModel bool) (insights.ProviderType, *insights.ProviderAccount, error) {
+	provider := insights.ProviderType(strings.ToLower(strings.TrimSpace(service.GetOptionsString(insights.OptionSummarizeProvider, ""))))
+	accountID := strings.TrimSpace(service.GetOptionsString(insights.OptionSummarizeAccountID, ""))
+	if provider == "" {
+		if accountID != "" {
+			return "", nil, fmt.Errorf("%s requires %s", insights.OptionSummarizeAccountID, insights.OptionSummarizeProvider)
+		}
+		if customModel {
+			return "", nil, fmt.Errorf("a custom summarize_model requires %s", insights.OptionSummarizeProvider)
+		}
+		provider = aiAgentSummaryFallbackProvider(insightsCfg)
+		if provider == "" {
+			return "", nil, insights.ErrAIAgentProviderMissing
+		}
+	}
+	if provider != insights.ProviderGoogle && provider != insights.ProviderOpenAI {
+		return "", nil, fmt.Errorf("unsupported %s %q", insights.OptionSummarizeProvider, provider)
+	}
+	if insightsCfg == nil {
+		return "", nil, fmt.Errorf("%s %q needs the insights provider configuration", insights.OptionSummarizeProvider, provider)
+	}
+	account, err := insightsCfg.GetProviderAccount(provider, accountID)
+	if err != nil {
+		return "", nil, fmt.Errorf("no usable %s account for the session summary: %w", provider, err)
+	}
+	return provider, account, nil
+}
+
+// aiAgentSummaryFallbackProvider returns the configured server provider that
+// synthesizes a Deepgram session's final summary, Google before OpenAI.
+func aiAgentSummaryFallbackProvider(insightsCfg *insights.InsightsConfig) insights.ProviderType {
+	if insightsCfg == nil {
+		return ""
+	}
+	if len(insightsCfg.Providers[insights.ProviderGoogle]) > 0 {
+		return insights.ProviderGoogle
+	}
+	if len(insightsCfg.Providers[insights.ProviderOpenAI]) > 0 {
+		return insights.ProviderOpenAI
+	}
+	return ""
 }
 
 // resolveAIAgentSpeechEvalProvider returns the account and service the speech
@@ -525,11 +620,13 @@ func buildCustomProviderConfig(insightsCfg *insights.InsightsConfig, custom *ins
 	provider := insights.ProviderType(strings.ToLower(strings.TrimSpace(custom.Provider)))
 
 	accountOptions := map[string]interface{}{}
-	if endpoint := strings.TrimSpace(custom.Endpoint); endpoint != "" {
-		accountOptions["endpoint"] = endpoint
-	}
-	if header := strings.TrimSpace(custom.AuthHeader); header != "" {
-		accountOptions["auth_header"] = header
+	if provider != insights.ProviderDeepgram {
+		if endpoint := strings.TrimSpace(custom.Endpoint); endpoint != "" {
+			accountOptions["endpoint"] = endpoint
+		}
+		if header := strings.TrimSpace(custom.AuthHeader); header != "" {
+			accountOptions["auth_header"] = header
+		}
 	}
 
 	account := &insights.ProviderAccount{
@@ -558,10 +655,13 @@ func customProviderServiceOptions(insightsCfg *insights.InsightsConfig, provider
 	options := map[string]interface{}{}
 
 	if insightsCfg != nil {
-		if _, serviceCfg, err := insightsCfg.GetProviderAccountForService(insights.ServiceTypeAIAgent); err == nil &&
-			serviceCfg != nil && serviceCfg.Provider == provider {
-			for key, value := range serviceCfg.Options {
-				options[key] = value
+		if _, serviceCfg, err := insightsCfg.GetProviderAccountForService(insights.ServiceTypeAIAgent); err == nil && serviceCfg != nil {
+			if serviceCfg.Provider == provider {
+				for key, value := range serviceCfg.Options {
+					options[key] = value
+				}
+			} else if provider == insights.ProviderDeepgram {
+				copyAIAgentSummaryOptions(options, serviceCfg)
 			}
 		}
 	}
@@ -571,6 +671,9 @@ func customProviderServiceOptions(insightsCfg *insights.InsightsConfig, provider
 		}
 	}
 
+	if value := strings.ToLower(strings.TrimSpace(custom.DelegationProvider)); value != "" {
+		options["delegation_provider"] = value
+	}
 	if model := strings.TrimSpace(custom.RealtimeModel); model != "" {
 		options["realtime_model"] = model
 		options["model"] = model
@@ -580,14 +683,37 @@ func customProviderServiceOptions(insightsCfg *insights.InsightsConfig, provider
 	if model := strings.TrimSpace(custom.DelegationModel); model != "" {
 		options["delegation_model"] = model
 	}
-	if model := strings.TrimSpace(custom.SummarizeModel); model != "" {
-		options["summarize_model"] = model
+	if provider != insights.ProviderDeepgram {
+		if model := strings.TrimSpace(custom.SummarizeModel); model != "" {
+			options["summarize_model"] = model
+		}
 	}
 	if header := strings.TrimSpace(custom.AuthHeader); header != "" {
 		options["realtime_auth_header"] = header
 	}
 
 	return options
+}
+
+// copyAIAgentSummaryOptions copies the summary roles of the server ai_agent
+// service onto a custom Deepgram room. A custom summarize_model inherited from
+// a non-Deepgram Google or OpenAI service becomes explicit about its provider.
+func copyAIAgentSummaryOptions(options map[string]interface{}, server *insights.ServiceConfig) {
+	for _, key := range []string{insights.OptionSummarizeProvider, insights.OptionSummarizeAccountID, "summarize_model"} {
+		if value := strings.TrimSpace(server.GetOptionsString(key, "")); value != "" {
+			options[key] = value
+		}
+	}
+	if server.Provider != insights.ProviderGoogle && server.Provider != insights.ProviderOpenAI {
+		return
+	}
+	if insights.ResolveOptionDefault(server.GetOptionsString("summarize_model", ""), "") == "" {
+		return
+	}
+	if strings.TrimSpace(server.GetOptionsString(insights.OptionSummarizeProvider, "")) != "" {
+		return
+	}
+	options[insights.OptionSummarizeProvider] = string(server.Provider)
 }
 
 // aiAgentCustomProviderModelDefaults returns the models a provider serves when

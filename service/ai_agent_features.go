@@ -62,6 +62,7 @@ const (
 	// Shape limits of the host-supplied custom provider (BYOK/BYOP).
 	AIAgentCustomProviderGoogle      = "google"
 	aiAgentCustomProviderOpenAI      = "openai"
+	AIAgentCustomProviderDeepgram    = "deepgram"
 	aiAgentCustomProviderMaxProvider = 32
 	aiAgentCustomProviderMaxAPIKey   = 512
 	AIAgentCustomProviderMaxEndpoint = 512
@@ -361,6 +362,7 @@ func NormalizeAIAgentCustomProvider(in *plugnmeet.InsightsAIAgentCustomProvider)
 	out.Endpoint = optionalTrimmedString(out.GetEndpoint(), AIAgentCustomProviderMaxEndpoint)
 	out.AuthHeader = optionalTrimmedString(out.GetAuthHeader(), AIAgentCustomProviderMaxHeader)
 	out.RealtimeModel = optionalTrimmedString(out.GetRealtimeModel(), AIAgentCustomProviderMaxModel)
+	out.DelegationProvider = optionalTrimmedString(strings.ToLower(strings.TrimSpace(out.GetDelegationProvider())), aiAgentCustomProviderMaxProvider)
 	out.DelegationModel = optionalTrimmedString(out.GetDelegationModel(), AIAgentCustomProviderMaxModel)
 	out.SummarizeModel = optionalTrimmedString(out.GetSummarizeModel(), AIAgentCustomProviderMaxModel)
 
@@ -406,7 +408,7 @@ func optionalTrimmedString(value string, max int) *string {
 func ValidateAIAgentCustomProvider(cp *plugnmeet.InsightsAIAgentCustomProvider, log *logrus.Entry) error {
 	provider := strings.ToLower(strings.TrimSpace(cp.GetProvider()))
 	switch provider {
-	case AIAgentCustomProviderGoogle, aiAgentCustomProviderOpenAI:
+	case AIAgentCustomProviderGoogle, aiAgentCustomProviderOpenAI, AIAgentCustomProviderDeepgram:
 	default:
 		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("custom ai provider refused: unsupported provider (%s)", provider)
 		return insights.ErrAIAgentInvalidRequest
@@ -416,6 +418,18 @@ func ValidateAIAgentCustomProvider(cp *plugnmeet.InsightsAIAgentCustomProvider, 
 	if apiKey == "" || strings.ContainsAny(apiKey, "\r\n") {
 		log.WithError(insights.ErrAIAgentInvalidRequest).Warn("custom ai provider refused: the api key is empty or contains a line break")
 		return insights.ErrAIAgentInvalidRequest
+	}
+
+	if provider == AIAgentCustomProviderDeepgram {
+		if strings.TrimSpace(cp.GetEndpoint()) != "" || strings.TrimSpace(cp.GetAuthHeader()) != "" || strings.TrimSpace(cp.GetRealtimeModel()) != "" {
+			log.WithError(insights.ErrAIAgentInvalidRequest).Warn("custom ai provider refused: deepgram accepts only an api key and optional delegation settings")
+			return insights.ErrAIAgentInvalidRequest
+		}
+		if strings.TrimSpace(cp.GetSummarizeModel()) != "" {
+			log.WithError(insights.ErrAIAgentInvalidRequest).Warn("custom ai provider refused: a deepgram room cannot choose its summary model")
+			return insights.ErrAIAgentInvalidRequest
+		}
+		return nil
 	}
 
 	if endpoint := strings.TrimSpace(cp.GetEndpoint()); endpoint != "" && !IsAllowedAgentCustomProviderEndpoint(endpoint) {

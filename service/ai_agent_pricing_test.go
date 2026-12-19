@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/providers/deepgram"
 	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
@@ -1987,6 +1988,8 @@ func TestAIAgentSessionModelMatchesThePricedModel(t *testing.T) {
 		{name: "google keeps the built-in live model for a blank option", provider: insights.ProviderGoogle, options: map[string]interface{}{"realtime_model": "  "}, want: "gemini-3.8-live"},
 		// Google never runs a live model, so the generic role must not price one.
 		{name: "google ignores a live model it does not run", provider: insights.ProviderGoogle, options: map[string]interface{}{"live_model": "gpt-live-1.1", "realtime_model": "gemini-3.8-live"}, want: "gemini-3.8-live"},
+		{name: "deepgram follows the managed delegation model", provider: insights.ProviderDeepgram, options: map[string]interface{}{"delegation_provider": "openai", "delegation_model": "gpt-6-luna"}, want: "gpt-6-luna"},
+		{name: "deepgram keeps the built-in managed model", provider: insights.ProviderDeepgram, options: map[string]interface{}{"delegation_model": "default"}, want: deepgram.DefaultDelegationModel},
 	}
 
 	for _, tt := range tests {
@@ -2021,4 +2024,193 @@ func TestBuildAIAgentSessionUsagesOmitsUnusedRoles(t *testing.T) {
 	if _, ok := usages[aiAgentUsageKeyVision]; ok {
 		t.Error("a session without image reading must not carry a vision entry")
 	}
+}
+
+// The Deepgram voice agent reports no token usage: the minutes its socket stayed
+// connected are the billed usage, priced from the service pricing or, for the
+// known Standard selections only, Deepgram's published Standard rate.
+func TestBuildAIAgentSessionUsagesDeepgramConnectionMinutes(t *testing.T) {
+	log := testLogger()
+	const audioMillis = 120000 // two minutes
+
+	t.Run("the built-in selection uses the Standard rate", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent, nil, nil)
+		usage := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: audioMillis}, 0, 0, "", log)[aiAgentUsageKeySession]
+		if usage == nil {
+			t.Fatal("no session usage was reported")
+		}
+		want := 2 * deepgram.DefaultStandardPricePerMinute
+		if got := usage.GetTotalTokensEstimatedCost(); !floatEquals(got, want) {
+			t.Fatalf("cost = %v, want %v", got, want)
+		}
+		if usage.PromptTokens != 0 || usage.CompletionTokens != 0 {
+			t.Fatalf("usage = %+v, want no token counts invented", usage)
+		}
+		if got := usage.GetBreakdown()["audio_millis"]; got != audioMillis {
+			t.Fatalf("audio_millis = %d, want %d", got, audioMillis)
+		}
+	})
+
+	t.Run("the open_ai Standard selection uses the Standard rate", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent,
+			map[string]interface{}{"delegation_provider": "openai", "delegation_model": "gpt-6-luna"}, nil)
+		usage := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: audioMillis}, 0, 0, "", log)[aiAgentUsageKeySession]
+		want := 2 * deepgram.DefaultStandardPricePerMinute
+		if got := usage.GetTotalTokensEstimatedCost(); !floatEquals(got, want) {
+			t.Fatalf("cost = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("configured pricing overrides the Standard rate", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent, nil,
+			map[string]insights.ModelPricing{"realtime_model": {PricePerMinute: 0.25}})
+		usage := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: audioMillis}, 0, 0, "", log)[aiAgentUsageKeySession]
+		if got := usage.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.5) {
+			t.Fatalf("cost = %v, want the configured 0.5", got)
+		}
+	})
+
+	t.Run("a configured model rate prices its model", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent,
+			map[string]interface{}{"delegation_provider": "openai", "delegation_model": "gpt-6-luna"},
+			map[string]insights.ModelPricing{"gpt-6-luna": {PricePerMinute: 0.4}})
+		usage := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: audioMillis}, 0, 0, "", log)[aiAgentUsageKeySession]
+		if got := usage.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.8) {
+			t.Fatalf("cost = %v, want the configured 0.8", got)
+		}
+	})
+
+	t.Run("an unknown managed model is not assumed to be Standard", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent,
+			map[string]interface{}{"delegation_provider": "google", "delegation_model": "gemini-unknown"}, nil)
+		usage := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: audioMillis}, 0, 0, "", log)[aiAgentUsageKeySession]
+		if got := usage.GetTotalTokensEstimatedCost(); got != 0 {
+			t.Fatalf("cost = %v, want no guessed rate for an unknown managed model", got)
+		}
+	})
+
+	t.Run("the metadata builder prices the connection the same way", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent, nil, nil)
+		metadata := BuildAIAgentUsageMetadata(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: audioMillis}, 0, 0, "", nil, log)
+		want := 2 * deepgram.DefaultStandardPricePerMinute
+		if got := metadata.GetTokenUsage().GetTotalTokensEstimatedCost(); !floatEquals(got, want) {
+			t.Fatalf("cost = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("a room-supplied provider records the duration without a cost", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent, nil, nil)
+		usage := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: audioMillis, CustomProvider: "deepgram"}, 0, 0, "", log)[aiAgentUsageKeySession]
+		if usage.TotalTokensEstimatedCost != nil {
+			t.Fatalf("cost = %v, want no cost for a room-supplied key", usage.GetTotalTokensEstimatedCost())
+		}
+		if got := usage.GetBreakdown()["audio_millis"]; got != audioMillis {
+			t.Fatalf("audio_millis = %d, want the duration recorded", got)
+		}
+	})
+}
+
+// A Deepgram room prices its final summary at the model of the summary target:
+// summarize_provider and its selected account, else the Google-first fallback,
+// independently of delegation_provider. Configured pricing keys still win.
+func TestDeepgramSummaryDefaultPricingFollowsServerSummaryAccount(t *testing.T) {
+	log := testLogger()
+
+	t.Run("google account default", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent, nil,
+			map[string]insights.ModelPricing{google.DefaultChatModel: {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4}})
+		cfg.Providers[insights.ProviderGoogle] = []insights.ProviderAccount{{ID: "google-1"}}
+
+		if got := EffectiveModel(cfg, insights.ServiceTypeAIAgent, aiAgentSummarizePricingKey); got != google.DefaultChatModel {
+			t.Fatalf("effective model = %q, want %q", got, google.DefaultChatModel)
+		}
+		summary := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{}, testPromptTokens, testCompletionTokens, "", log)[aiAgentUsageKeySummary]
+		if summary == nil {
+			t.Fatal("the summary usage is missing")
+		}
+		if got := summary.GetPromptTokensEstimatedCost(); !floatEquals(got, 2) {
+			t.Errorf("prompt cost = %v, want 2", got)
+		}
+		if got := summary.GetCompletionTokensEstimatedCost(); !floatEquals(got, 2) {
+			t.Errorf("completion cost = %v, want 2", got)
+		}
+	})
+
+	t.Run("openai account default when no google account exists", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent, nil, nil)
+		cfg.Providers[insights.ProviderOpenAI] = []insights.ProviderAccount{{ID: "openai-1"}}
+
+		if got := EffectiveModel(cfg, insights.ServiceTypeAIAgent, aiAgentSummarizePricingKey); got != openai.DefaultSummarizeModel {
+			t.Fatalf("effective model = %q, want %q", got, openai.DefaultSummarizeModel)
+		}
+	})
+
+	t.Run("summarize_provider selects the provider default over delegation_provider", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent,
+			map[string]interface{}{
+				"summarize_provider":  "openai",
+				"delegation_provider": "google",
+			},
+			map[string]insights.ModelPricing{
+				google.DefaultChatModel:      {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4},
+				openai.DefaultSummarizeModel: {InputPricePerMillionTokens: 5, OutputPricePerMillionTokens: 10},
+			})
+		cfg.Providers[insights.ProviderGoogle] = []insights.ProviderAccount{{ID: "google-1"}}
+		cfg.Providers[insights.ProviderOpenAI] = []insights.ProviderAccount{{ID: "openai-1"}}
+
+		if got := EffectiveModel(cfg, insights.ServiceTypeAIAgent, aiAgentSummarizePricingKey); got != openai.DefaultSummarizeModel {
+			t.Fatalf("effective model = %q, want %q", got, openai.DefaultSummarizeModel)
+		}
+		summary := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{}, testPromptTokens, testCompletionTokens, "", log)[aiAgentUsageKeySummary]
+		if summary == nil {
+			t.Fatal("the summary usage is missing")
+		}
+		// 1M prompt at the openai model rate 5 and 0.5M completion at 10.
+		if got := summary.GetTotalTokensEstimatedCost(); !floatEquals(got, 10) {
+			t.Errorf("summary cost = %v, want the selected openai model rate 10", got)
+		}
+	})
+
+	t.Run("selected account keeps its provider default", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent,
+			map[string]interface{}{
+				"summarize_provider":   "google",
+				"summarize_account_id": "google-named",
+			},
+			map[string]insights.ModelPricing{
+				google.DefaultChatModel: {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4},
+			})
+		cfg.Providers[insights.ProviderGoogle] = []insights.ProviderAccount{{ID: "google-1"}, {ID: "google-named"}}
+		cfg.Providers[insights.ProviderOpenAI] = []insights.ProviderAccount{{ID: "openai-1"}}
+
+		if got := EffectiveModel(cfg, insights.ServiceTypeAIAgent, aiAgentSummarizePricingKey); got != google.DefaultChatModel {
+			t.Fatalf("effective model = %q, want %q", got, google.DefaultChatModel)
+		}
+	})
+
+	t.Run("configured summarize_model wins over the account default", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderDeepgram, insights.ServiceTypeAIAgent,
+			map[string]interface{}{
+				"summarize_provider": "google",
+				"summarize_model":    "custom-summary",
+			},
+			map[string]insights.ModelPricing{
+				"summarize_model":       {InputPricePerMillionTokens: 7, OutputPricePerMillionTokens: 9},
+				"custom-summary":        {InputPricePerMillionTokens: 3, OutputPricePerMillionTokens: 6},
+				google.DefaultChatModel: {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4},
+			})
+		cfg.Providers[insights.ProviderGoogle] = []insights.ProviderAccount{{ID: "google-1"}}
+
+		if got := EffectiveModel(cfg, insights.ServiceTypeAIAgent, aiAgentSummarizePricingKey); got != "custom-summary" {
+			t.Fatalf("effective model = %q, want the configured summarize_model", got)
+		}
+		summary := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{}, testPromptTokens, testCompletionTokens, "", log)[aiAgentUsageKeySummary]
+		if summary == nil {
+			t.Fatal("the summary usage is missing")
+		}
+		// The configured summarize_model pricing role wins over the concrete model.
+		if got := summary.GetTotalTokensEstimatedCost(); !floatEquals(got, 11.5) {
+			t.Errorf("summary cost = %v, want the summarize_model role rate 11.5", got)
+		}
+	})
 }

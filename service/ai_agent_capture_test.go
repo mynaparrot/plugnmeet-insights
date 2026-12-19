@@ -324,6 +324,39 @@ func TestAIAgentToolCaptureSnapshotCompactsProviderResultWithLargeScene(t *testi
 	}
 }
 
+// A provider without image input or a passive context channel (the Deepgram
+// voice agent) still receives the scene text through the main tool-result path.
+func TestAIAgentToolCaptureSnapshotDeliversSceneTextWithoutImageOrPassiveContext(t *testing.T) {
+	rawResult, sceneJSON, _ := captureResultFixture(t)
+	sender := &captureToolSender{
+		send: true,
+		scene: &plugnmeet.AIAgentWhiteboardSceneMsg{
+			RoomId:         "room",
+			Reason:         "tool_request",
+			SceneGraphJson: sceneJSON,
+			WebpImage:      []byte("RIFF....WEBP"),
+		},
+		result: mcp.ToolResult{OutputJSON: rawResult},
+	}
+	env := newCaptureToolTestEnv(t, sender)
+	env.session.ImageErr = errors.New("deepgram: the voice agent does not accept images")
+	env.session.ContextErr = errors.New("deepgram: the voice agent has no passive context channel")
+
+	pushToolCall(t, env, "call-1", mcp.ToolWhiteboardCaptureSnapshot,
+		`{"scope":"full_canvas","include_image":true,"reason":"tool_request"}`)
+
+	if got := len(env.session.Images()); got != 0 {
+		t.Fatalf("images = %d, want none delivered", got)
+	}
+	results := env.session.ToolResults()
+	if len(results) != 1 || results[0].ToolName != mcp.ToolWhiteboardCaptureSnapshot || results[0].IsError {
+		t.Fatalf("tool results = %+v, want one successful capture result", results)
+	}
+	if !strings.Contains(results[0].ResultJSON, "I goed to school") {
+		t.Fatalf("provider tool result lost the scene text: %s", results[0].ResultJSON)
+	}
+}
+
 func TestAIAgentToolCaptureSnapshotCompactionLogsCostDiagnostics(t *testing.T) {
 	rawResult, sceneJSON, _ := captureResultFixture(t)
 	sender := &captureToolSender{

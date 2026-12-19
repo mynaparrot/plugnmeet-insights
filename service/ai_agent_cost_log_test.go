@@ -755,7 +755,7 @@ func TestAIAgentSessionDeltaBaselineSurvivesRedial(t *testing.T) {
 	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
 		args.PreviousTelemetry = resumedUsage()
 		args.Session = nil
-		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+		args.NewSession = func(context.Context, string) (insights.RealtimeSession, error) { return next, nil }
 	})
 	logger, hook := logtest.NewNullLogger()
 	logger.SetLevel(logrus.DebugLevel)

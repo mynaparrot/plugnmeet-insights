@@ -9,9 +9,10 @@ import (
 type ProviderType string
 
 const (
-	ProviderAzure  ProviderType = "azure"
-	ProviderGoogle ProviderType = "google"
-	ProviderOpenAI ProviderType = "openai"
+	ProviderAzure    ProviderType = "azure"
+	ProviderGoogle   ProviderType = "google"
+	ProviderOpenAI   ProviderType = "openai"
+	ProviderDeepgram ProviderType = "deepgram"
 
 	// avatar providers, consumed by the realtime avatar of the AI agent
 	ProviderAnam           ProviderType = "anam"
@@ -30,6 +31,13 @@ const (
 const (
 	SummarizeModeBatch    = "batch"
 	SummarizeModeStandard = "standard"
+)
+
+// Options of the ai_agent service that select the text-summary backend of a
+// Deepgram room, mirroring speech_eval_provider/speech_eval_account_id.
+const (
+	OptionSummarizeProvider  = "summarize_provider"
+	OptionSummarizeAccountID = "summarize_account_id"
 )
 
 // ModelPricing holds pricing information for a service. The token rates are a
@@ -82,12 +90,25 @@ func (ic *InsightsConfig) Validate() error {
 		}
 	}
 
+	// The voice agent is the only service Deepgram serves, so any other service
+	// configured on it would fail on its first call.
+	for serviceType, service := range ic.Services {
+		if service != nil && service.Provider == ProviderDeepgram && serviceType != ServiceTypeAIAgent {
+			return fmt.Errorf("insights.services.%s: the %s provider only supports the %s service", serviceType, ProviderDeepgram, ServiceTypeAIAgent)
+		}
+	}
+
 	aiAgent, ok := ic.Services[ServiceTypeAIAgent]
 	if !ok || aiAgent == nil {
 		return nil
 	}
 	if _, _, err := ic.GetProviderAccountForService(ServiceTypeAIAgent); err != nil {
 		return err
+	}
+	if aiAgent.Provider == ProviderDeepgram {
+		if err := validateDeepgramSummaryConfig(ic, aiAgent); err != nil {
+			return err
+		}
 	}
 	if aiAgent.Provider != ProviderOpenAI {
 		return nil
@@ -102,6 +123,36 @@ func (ic *InsightsConfig) Validate() error {
 	}
 	if ResolveOptionDefault(aiAgent.GetOptionsString("delegation_model", ""), "") == "" {
 		return fmt.Errorf("insights.services.ai_agent: delegation_model is required when using OpenAI live model %q", model)
+	}
+	return nil
+}
+
+// validateDeepgramSummaryConfig checks the minimal summary backend contract of
+// a Deepgram room: a custom summarize model or account id requires a selected
+// provider, the selected provider must be Google or OpenAI, and with neither a
+// provider nor a custom model at least one of their accounts must exist.
+func validateDeepgramSummaryConfig(ic *InsightsConfig, aiAgent *ServiceConfig) error {
+	provider := ProviderType(strings.ToLower(strings.TrimSpace(aiAgent.GetOptionsString(OptionSummarizeProvider, ""))))
+	accountID := strings.TrimSpace(aiAgent.GetOptionsString(OptionSummarizeAccountID, ""))
+	customModel := ResolveOptionDefault(aiAgent.GetOptionsString("summarize_model", ""), "") != ""
+
+	if provider == "" {
+		if accountID != "" {
+			return fmt.Errorf("insights.services.%s: %s requires %s", ServiceTypeAIAgent, OptionSummarizeAccountID, OptionSummarizeProvider)
+		}
+		if customModel {
+			return fmt.Errorf("insights.services.%s: a custom summarize_model requires %s", ServiceTypeAIAgent, OptionSummarizeProvider)
+		}
+		if len(ic.Providers[ProviderGoogle]) == 0 && len(ic.Providers[ProviderOpenAI]) == 0 {
+			return fmt.Errorf("insights.services.%s: the %s provider requires a configured %s or %s provider account for session summary synthesis", ServiceTypeAIAgent, ProviderDeepgram, ProviderGoogle, ProviderOpenAI)
+		}
+		return nil
+	}
+	if provider != ProviderGoogle && provider != ProviderOpenAI {
+		return fmt.Errorf("insights.services.%s: %s %q is not supported by the %s provider, allowed values are %q and %q", ServiceTypeAIAgent, OptionSummarizeProvider, provider, ProviderDeepgram, ProviderGoogle, ProviderOpenAI)
+	}
+	if _, err := ic.GetProviderAccount(provider, accountID); err != nil {
+		return fmt.Errorf("insights.services.%s: %s %q: %w", ServiceTypeAIAgent, OptionSummarizeProvider, provider, err)
 	}
 	return nil
 }
@@ -141,9 +192,18 @@ func (sc *ServiceConfig) GetOptionsString(key, defaultValue string) string {
 	return defaultValue
 }
 
-// SpeechEvalDisabled reports whether the service turned the speech evaluation model off with the explicit "none" value.
+// SpeechEvalDisabled reports whether the service turns speech evaluation off:
+// an explicit "none", or a missing model on the Deepgram provider, which has no
+// speech examiner of its own.
 func SpeechEvalDisabled(service *ServiceConfig) bool {
-	return service != nil && optionIsNone(service.GetOptionsString("speech_eval_model", ""))
+	if service == nil {
+		return false
+	}
+	model := strings.TrimSpace(service.GetOptionsString("speech_eval_model", ""))
+	if service.Provider == ProviderDeepgram && model == "" {
+		return true
+	}
+	return optionIsNone(model)
 }
 
 // VisionDisabled reports whether the service turned image reading off with the explicit "none" value.

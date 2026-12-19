@@ -14,13 +14,14 @@ import (
 // It never travels with the room metadata: it is stripped before the metadata is
 // published, so the secret lives in Redis only, for the lifetime of the room.
 type AIAgentCustomProviderConfig struct {
-	Provider        string `json:"provider"`
-	APIKey          string `json:"api_key"`
-	Endpoint        string `json:"endpoint,omitempty"`
-	AuthHeader      string `json:"auth_header,omitempty"`
-	RealtimeModel   string `json:"realtime_model,omitempty"`
-	DelegationModel string `json:"delegation_model,omitempty"`
-	SummarizeModel  string `json:"summarize_model,omitempty"`
+	Provider           string `json:"provider"`
+	APIKey             string `json:"api_key"`
+	Endpoint           string `json:"endpoint,omitempty"`
+	AuthHeader         string `json:"auth_header,omitempty"`
+	RealtimeModel      string `json:"realtime_model,omitempty"`
+	DelegationProvider string `json:"delegation_provider,omitempty"`
+	DelegationModel    string `json:"delegation_model,omitempty"`
+	SummarizeModel     string `json:"summarize_model,omitempty"`
 	// AvatarProvider, AvatarAPIKey, AvatarEndpoint and AvatarAuthHeader belong
 	// to the room's own realtime avatar. They share the key with the LLM
 	// provider because both belong to the room and share its lifetime.

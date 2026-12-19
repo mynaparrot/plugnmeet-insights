@@ -2,6 +2,7 @@ package insightsservice
 
 import (
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/providers/deepgram"
 	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
 )
@@ -24,7 +25,7 @@ func EffectiveModel(insightsCfg *insights.InsightsConfig, serviceType insights.S
 	// The live roles resolve through the provider instead of their own option: a
 	// provider that ignores an option at execution must not be priced by it.
 	if serviceType == insights.ServiceTypeAIAgent && (roleKey == aiAgentRealtimePricingKey || roleKey == aiAgentLivePricingKey) {
-		if model := builtInModel(service, serviceType, roleKey); model != "" {
+		if model := builtInModel(insightsCfg, service, serviceType, roleKey); model != "" {
 			return model
 		}
 		return "default"
@@ -32,7 +33,7 @@ func EffectiveModel(insightsCfg *insights.InsightsConfig, serviceType insights.S
 	if model := insights.ResolveOptionDefault(service.GetOptionsString(roleKey, ""), ""); model != "" {
 		return model
 	}
-	if model := builtInModel(service, serviceType, roleKey); model != "" {
+	if model := builtInModel(insightsCfg, service, serviceType, roleKey); model != "" {
 		return model
 	}
 
@@ -41,7 +42,7 @@ func EffectiveModel(insightsCfg *insights.InsightsConfig, serviceType insights.S
 
 // builtInModel is the model a provider runs for a role when the role option is
 // blank or "default", "" when the provider has none.
-func builtInModel(service *insights.ServiceConfig, serviceType insights.ServiceType, roleKey string) string {
+func builtInModel(insightsCfg *insights.InsightsConfig, service *insights.ServiceConfig, serviceType insights.ServiceType, roleKey string) string {
 	switch service.Provider {
 	case insights.ProviderGoogle:
 		switch serviceType {
@@ -62,6 +63,20 @@ func builtInModel(service *insights.ServiceConfig, serviceType insights.ServiceT
 			case aiAgentSpeechEvalPricingKey:
 				return google.DefaultSpeechEvalModel
 			}
+		}
+	case insights.ProviderDeepgram:
+		if serviceType != insights.ServiceTypeAIAgent {
+			break
+		}
+		switch roleKey {
+		case aiAgentRealtimePricingKey, aiAgentLivePricingKey:
+			return deepgram.ResolveAgentModel(service)
+		case aiAgentSummarizePricingKey:
+			_, _, model, err := ResolveAIAgentSummaryTarget(insightsCfg, nil, service, service.GetOptionsString("summarize_model", ""))
+			if err != nil {
+				return ""
+			}
+			return model
 		}
 	case insights.ProviderOpenAI:
 		switch serviceType {
@@ -88,5 +103,17 @@ func builtInModel(service *insights.ServiceConfig, serviceType insights.ServiceT
 		}
 	}
 
+	return ""
+}
+
+// AIAgentSummaryDefaultModel returns the built-in summary model of a provider,
+// "" when it has none.
+func AIAgentSummaryDefaultModel(provider insights.ProviderType) string {
+	switch provider {
+	case insights.ProviderGoogle:
+		return google.DefaultChatModel
+	case insights.ProviderOpenAI:
+		return openai.DefaultSummarizeModel
+	}
 	return ""
 }

@@ -2,9 +2,13 @@ module github.com/mynaparrot/plugnmeet-insights
 
 go 1.27.4
 
+replace (
+	github.com/mynaparrot/plugnmeet-protocol => ../protocol
+)
 require (
 	github.com/Microsoft/cognitive-services-speech-sdk-go v1.53.2
 	github.com/alicebob/miniredis/v2 v2.41.0
+	github.com/deepgram/deepgram-go-sdk/v3 v3.13.0
 	github.com/gabriel-vasile/mimetype v1.4.17
 	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/google/uuid v1.6.0
@@ -41,6 +45,7 @@ require (
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
 	github.com/coder/websocket v1.8.15 // indirect
 	github.com/dennwc/iters v1.2.2 // indirect
+	github.com/dvonthenen/websocket v1.5.1-dyv.2 // indirect
 	github.com/frostbyte73/core v0.1.1 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/gammazero/deque v1.2.3 // indirect
@@ -55,6 +60,7 @@ require (
 	github.com/google/jsonschema-go v0.4.3 // indirect
 	github.com/google/s2a-go v0.1.8 // indirect
 	github.com/googleapis/enterprise-certificate-proxy v0.3.4 // indirect
+	github.com/gorilla/schema v1.3.0 // indirect
 	github.com/jxskiss/base62 v1.1.0 // indirect
 	github.com/klauspost/compress v1.20.3 // indirect
 	github.com/klauspost/cpuid/v2 v2.4.0 // indirect
@@ -125,5 +131,6 @@ require (
 	google.golang.org/grpc v1.85.0 // indirect
 	gopkg.in/hraban/opus.v2 v2.0.0-20230925203106-0188a62cb302 // indirect
 	gopkg.in/yaml.v3 v3.0.1 // indirect
+	k8s.io/klog/v2 v2.110.1 // indirect
 	mvdan.cc/sh/v3 v3.15.0 // indirect
 )

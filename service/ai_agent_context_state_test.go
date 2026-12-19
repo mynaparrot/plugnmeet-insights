@@ -323,7 +323,7 @@ func TestAIAgentSessionStateAnchorPrePayloadSendFailureAllowsRetry(t *testing.T)
 func TestAIAgentSessionStateAnchorResetsAcrossRedial(t *testing.T) {
 	next := fake.NewSession()
 	env := newGoogleAgentTestEnv(t, func(args *aiAgentCoreArgs) {
-		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+		args.NewSession = func(context.Context, string) (insights.RealtimeSession, error) { return next, nil }
 	})
 	seedSessionStateSummary(env)
 

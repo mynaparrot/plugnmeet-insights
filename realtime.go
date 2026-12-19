@@ -229,7 +229,12 @@ func (d *AIQuizDraft) AllQuestions() []AIQuizDraftQuestion {
 // this package stays free of any dependency on the services layer.
 type RealtimeSessionOptions struct {
 	SystemInstruction string
-	Voice             string
+	// ReconnectHandoff is the bounded, untrusted historical context of a
+	// replacement or resumed session. A provider that can seed it in the initial
+	// session settings (Deepgram) appends it at creation; others ignore it and
+	// keep the passive SendContextText handoff.
+	ReconnectHandoff string
+	Voice            string
 	// AgentLang is the default language of the agent's speech and text. It is
 	// carried for providers that need it; it never pins pronunciation or
 	// transcription, because those follow each word's own language.

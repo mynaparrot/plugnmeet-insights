@@ -203,7 +203,13 @@ func (a *AIAgent) deliverWhiteboardScene(session insights.RealtimeSession, msg *
 			return nil
 		}
 		a.logContextInjected("whiteboard_scene", len(untrustedWhiteboardImageCaption), false, len(msg.GetWebpImage()))
-		return session.SendImage("image/webp", msg.GetWebpImage(), untrustedWhiteboardImageCaption)
+		err := session.SendImage("image/webp", msg.GetWebpImage(), untrustedWhiteboardImageCaption)
+		if err != nil {
+			// The scene text already travelled in the capture tool result, so a
+			// provider without image input leaves nothing to deliver here.
+			a.logContextSkipped("whiteboard_scene", "image_not_delivered")
+		}
+		return err
 	}
 
 	caption := WrapUntrustedCanvasContext(msg.GetReason(), msg.GetSceneGraphJson(), nil)
@@ -217,7 +223,16 @@ func (a *AIAgent) deliverWhiteboardScene(session insights.RealtimeSession, msg *
 		caption += "\n\nNote: this snapshot arrived without element metadata, so element ids, text, and exact coordinates are unknown. Do not guess coordinates; call whiteboard_capture_snapshot with include_image=false first."
 	}
 	a.logContextInjected("whiteboard_scene", len(caption), false, len(msg.GetWebpImage()))
-	return session.SendImage("image/webp", msg.GetWebpImage(), caption)
+	if err := session.SendImage("image/webp", msg.GetWebpImage(), caption); err != nil {
+		// The pixels cannot reach a provider without image input, but the scene
+		// text the caption carries must not be lost with them: it goes out as
+		// the text-only snapshot the same scene would have been.
+		a.logContextSkipped("whiteboard_scene", "image_not_delivered")
+		if textErr := session.SendContextText("user", caption, false); textErr != nil {
+			return errors.Join(err, textErr)
+		}
+	}
+	return nil
 }
 
 // beginCaptureToolCall registers a whiteboard_capture_snapshot call before it

@@ -151,6 +151,95 @@ func TestInsightsConfigValidate(t *testing.T) {
 	}
 }
 
+func TestInsightsConfigValidateDeepgram(t *testing.T) {
+	deepgramConfig := func(serviceType ServiceType, options map[string]interface{}) *InsightsConfig {
+		return &InsightsConfig{
+			Enabled: true,
+			Providers: map[ProviderType][]ProviderAccount{
+				ProviderDeepgram: {{ID: "deepgram-1"}},
+				ProviderGoogle:   {{ID: "google-1"}},
+				ProviderOpenAI:   {{ID: "openai-1"}},
+				ProviderAzure:    {{ID: "azure-1"}},
+			},
+			Services: map[ServiceType]*ServiceConfig{
+				serviceType: {Provider: ProviderDeepgram, ID: "deepgram-1", Options: options},
+			},
+		}
+	}
+
+	withoutProviders := func(cfg *InsightsConfig, providers ...ProviderType) *InsightsConfig {
+		for _, provider := range providers {
+			delete(cfg.Providers, provider)
+		}
+		return cfg
+	}
+
+	tests := []struct {
+		name    string
+		config  *InsightsConfig
+		wantErr bool
+	}{
+		{"a google account alone satisfies the summary requirement", withoutProviders(deepgramConfig(ServiceTypeAIAgent, nil), ProviderOpenAI), false},
+		{"an openai account alone satisfies the summary requirement", withoutProviders(deepgramConfig(ServiceTypeAIAgent, nil), ProviderGoogle), false},
+		{"no google or openai account fails even with azure configured", withoutProviders(deepgramConfig(ServiceTypeAIAgent, nil), ProviderGoogle, ProviderOpenAI), true},
+		{"no summarize_model or delegation options are required", deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{}), false},
+		{"another service on deepgram is refused", deepgramConfig(ServiceTypeTranscription, nil), true},
+		{"a custom summarize_model requires summarize_provider", deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{"summarize_model": "gemini-3.1-pro"}), true},
+		{"a default summarize_model uses the fallback provider", deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{"summarize_model": " DeFaUlT "}), false},
+		{"summarize_provider without a model uses the provider default", deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{"summarize_provider": "openai"}), false},
+		{"a named summarize_account_id selects an existing account", deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{
+			"summarize_provider":   "google",
+			"summarize_account_id": "google-1",
+		}), false},
+		{"a missing summarize_account_id fails", deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{
+			"summarize_provider":   "google",
+			"summarize_account_id": "missing",
+		}), true},
+		{"summarize_account_id without summarize_provider fails", deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{"summarize_account_id": "google-1"}), true},
+		{"an unsupported summarize_provider fails", deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{"summarize_provider": "azure"}), true},
+		{"the selected provider must have an account", func() *InsightsConfig {
+			cfg := deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{"summarize_provider": "openai"})
+			return withoutProviders(cfg, ProviderOpenAI)
+		}(), true},
+		{"an arbitrary delegation_provider is not restricted", deepgramConfig(ServiceTypeAIAgent, map[string]interface{}{"delegation_provider": "acme-llm"}), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.config.Validate()
+			if tt.wantErr && err == nil {
+				t.Fatal("expected an error")
+			}
+			if !tt.wantErr && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestSpeechEvalDisabled(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *ServiceConfig
+		want    bool
+	}{
+		{name: "missing service", service: nil, want: false},
+		{name: "google keeps its default model", service: &ServiceConfig{Provider: ProviderGoogle}, want: false},
+		{name: "google explicit none", service: &ServiceConfig{Provider: ProviderGoogle, Options: map[string]interface{}{"speech_eval_model": "none"}}, want: true},
+		{name: "deepgram without a model", service: &ServiceConfig{Provider: ProviderDeepgram}, want: true},
+		{name: "deepgram with an empty model", service: &ServiceConfig{Provider: ProviderDeepgram, Options: map[string]interface{}{"speech_eval_model": "  "}}, want: true},
+		{name: "deepgram with a configured model", service: &ServiceConfig{Provider: ProviderDeepgram, Options: map[string]interface{}{"speech_eval_model": "custom-eval"}}, want: false},
+		{name: "deepgram explicit none", service: &ServiceConfig{Provider: ProviderDeepgram, Options: map[string]interface{}{"speech_eval_model": "none"}}, want: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := SpeechEvalDisabled(tt.service); got != tt.want {
+				t.Fatalf("SpeechEvalDisabled() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestSummarizeMode(t *testing.T) {
 	tests := []struct {
 		name    string

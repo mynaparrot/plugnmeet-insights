@@ -239,7 +239,7 @@ func TestAIAgentReconnectHandoffCarriesTheCachedGuide(t *testing.T) {
 
 	next := fake.NewSession()
 	env := newAgentTestEnv(t, knowledgeGuideRegistry(t, cache), func(args *aiAgentCoreArgs) {
-		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+		args.NewSession = func(context.Context, string) (insights.RealtimeSession, error) { return next, nil }
 	})
 
 	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})

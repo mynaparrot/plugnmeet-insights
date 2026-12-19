@@ -55,6 +55,9 @@ const (
 	// defaultAISummarizeWindow is how many unsummarized transcript turns trigger he background summary:
 	// eight turns are four question-answer exchanges.
 	defaultAISummarizeWindow = 8
+	// deepgramAISummarizeWindow leaves Deepgram more turns per summary, because
+	// Deepgram keeps its own conversation history in the provider socket.
+	deepgramAISummarizeWindow = 16
 	// aiAgentSummarizeTimeout bounds one background summary, so a slow model can never hold the session.
 	aiAgentSummarizeTimeout = 30 * time.Second
 
@@ -103,6 +106,24 @@ var aiAgentTeardownTimeout = 10 * time.Second
 // Without it a pause would flip a finished session back to PAUSED and report
 // success to the caller that mirrors the state.
 var errAIAgentStopped = errors.New("ai agent: the session has already stopped")
+
+// aiAgentSummarizeWindowForProvider returns the default rolling summary window
+// of a provider.
+func aiAgentSummarizeWindowForProvider(provider insights.ProviderType) int {
+	if provider == insights.ProviderDeepgram {
+		return deepgramAISummarizeWindow
+	}
+	return defaultAISummarizeWindow
+}
+
+// aiAgentSummarizeWindow resolves the explicit context_window option over the
+// provider default.
+func aiAgentSummarizeWindow(service *insights.ServiceConfig) int {
+	if service == nil {
+		return defaultAISummarizeWindow
+	}
+	return service.GetIntOption("context_window", aiAgentSummarizeWindowForProvider(service.Provider))
+}
 
 // AIAgentTransport is the room-facing messaging an AI agent needs.
 // The host application's room broadcaster implements it; tests inject a recorder.
@@ -285,6 +306,9 @@ type AIAgent struct {
 	// cost of the session; nil disables the estimate.
 	estimateCost func(t *insightsstore.AIAgentSessionTelemetry) (tokenCost, avatarCost float64)
 
+	// providerType is the realtime provider of this session, so provider-specific
+	// context delivery stays off elsewhere.
+	providerType insights.ProviderType
 	// summarize rolls the conversation summary forward in the background; nil
 	// when the service configures no summarize model.
 	summarize func(ctx context.Context, history []*plugnmeet.InsightsAITextChatContent) (summary string, promptTokens, completionTokens uint32, err error)
@@ -335,7 +359,7 @@ type AIAgent struct {
 
 	sessionMu  sync.RWMutex
 	session    insights.RealtimeSession
-	newSession func(ctx context.Context) (insights.RealtimeSession, error)
+	newSession func(ctx context.Context, handoff string) (insights.RealtimeSession, error)
 
 	loopMu sync.Mutex
 	loop   *aiAgentLoop
@@ -548,11 +572,13 @@ type aiAgentCoreArgs struct {
 	// A newer cached guide is delivered on top of it.
 	KnowledgeGuide string
 	Session        insights.RealtimeSession
-	NewSession     func(ctx context.Context) (insights.RealtimeSession, error)
-	Transport      AIAgentTransport
-	Store          *insightsstore.Store
-	Logger         *logrus.Entry
-	Registry       *mcp.Registry
+	// NewSession opens a provider session; handoff is non-empty only when the
+	// provider consumes it in the initial session settings.
+	NewSession func(ctx context.Context, handoff string) (insights.RealtimeSession, error)
+	Transport  AIAgentTransport
+	Store      *insightsstore.Store
+	Logger     *logrus.Entry
+	Registry   *mcp.Registry
 	// ClientRPC runs the tools delegated to a browser; nil disables them.
 	ClientRPC      mcp.ClientRPCSender
 	OnStopped      func(reason string)
@@ -619,6 +645,54 @@ func newAIAgentSpeechEvalProvider(args *AIAgentArgs, realtime insights.Provider,
 		Logger:          log,
 		RDS:             rds,
 	})
+}
+
+// aiAgentRollingSummarize builds the background rolling summarizer. A Deepgram
+// session keeps its history in the provider socket, so its rolling compaction
+// runs on the server Google or OpenAI provider instead.
+func aiAgentRollingSummarize(args *AIAgentArgs, provider insights.Provider, log *logrus.Entry) (func(context.Context, []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error), error) {
+	if args == nil || args.ServiceConfig == nil {
+		return nil, nil
+	}
+	model := firstNonEmpty(args.SummarizeModel, args.ServiceConfig.GetOptionsString("summarize_model", ""))
+	if args.ServiceConfig.Provider != insights.ProviderDeepgram {
+		if model == "" {
+			return nil, nil
+		}
+		return func(sumCtx context.Context, history []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
+			return provider.AIChatTextSummarize(sumCtx, model, history)
+		}, nil
+	}
+
+	var insightsCfg *insights.InsightsConfig
+	if args.AppConf != nil {
+		insightsCfg = args.AppConf.Insights
+	}
+	providerType, account, model, err := ResolveAIAgentSummaryTarget(insightsCfg, args.ProviderAccount, args.ServiceConfig, model)
+	if err != nil {
+		return nil, fmt.Errorf("ai agent: failed to resolve the summary provider: %w", err)
+	}
+	if account == nil || model == "" {
+		return nil, fmt.Errorf("ai agent: failed to resolve the summary provider: %w", insights.ErrAIAgentProviderMissing)
+	}
+	var rds redis.UniversalClient
+	if args.Store != nil {
+		rds = args.Store.GetRedisClient()
+	}
+	summaryProvider, err := NewProvider(&ProviderArgs{
+		Ctx:             args.Ctx,
+		ProviderType:    providerType,
+		ProviderAccount: account,
+		ServiceConfig:   args.ServiceConfig,
+		Logger:          log,
+		RDS:             rds,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("ai agent: failed to create the summary provider: %w", err)
+	}
+	return func(sumCtx context.Context, history []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
+		return summaryProvider.AIChatTextSummarize(sumCtx, model, history)
+	}, nil
 }
 
 // NewAIAgent connects a realtime provider session plus a visible LiveKit
@@ -739,17 +813,22 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 	opts.SystemInstruction = BuildLockedSystemInstruction(boundary)
 
 	model := aiAgentSessionModel(args.ServiceConfig)
-	newSession := func(ctx context.Context) (insights.RealtimeSession, error) {
-		return provider.CreateRealtimeSession(ctx, model, opts)
+	newSession := func(ctx context.Context, handoff string) (insights.RealtimeSession, error) {
+		sessionOpts := opts
+		if handoff != "" {
+			cloned := *opts
+			cloned.ReconnectHandoff = handoff
+			sessionOpts = &cloned
+		}
+		return provider.CreateRealtimeSession(ctx, model, sessionOpts)
 	}
 
 	// The running summary is a background text call, so the voice session never
-	// waits on it.
-	var summarize func(ctx context.Context, history []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error)
-	if model := firstNonEmpty(args.SummarizeModel, args.ServiceConfig.GetOptionsString("summarize_model", "")); model != "" {
-		summarize = func(sumCtx context.Context, history []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
-			return provider.AIChatTextSummarize(sumCtx, model, history)
-		}
+	// waits on it. Deepgram runs its rolling compaction on the server Google or
+	// OpenAI provider, because its socket has no passive context channel.
+	summarize, err := aiAgentRollingSummarize(args, provider, log)
+	if err != nil {
+		return nil, err
 	}
 
 	// No Session: the provider session is opened after the room participant and
@@ -774,7 +853,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		MaxAudioMinute:    args.Features.GetMaxAudioMinutes(),
 		CustomProvider:    args.CustomProvider,
 		Summarize:         summarize,
-		SummarizeWindow:   args.ServiceConfig.GetIntOption("context_window", defaultAISummarizeWindow),
+		SummarizeWindow:   aiAgentSummarizeWindow(args.ServiceConfig),
 		PreviousTelemetry: args.PreviousTelemetry,
 		Avatar:            args.Avatar,
 		EstimateCost:      args.EstimateCost,
@@ -827,8 +906,9 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		return nil, err
 	}
 
-	// Step 3: only now open the realtime provider session.
-	session, err := newSession(agent.ctx)
+	// Step 3: only now open the realtime provider session. A Deepgram resume
+	// ships its handoff inside the initial settings of this first session.
+	session, err := agent.openInitialSession(agent.ctx)
 	if err != nil {
 		publisher.Close()
 		roomAgent.Shutdown()
@@ -1099,6 +1179,7 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		store:              args.Store,
 		estimateCost:       args.EstimateCost,
 		customProvider:     args.CustomProvider,
+		providerType:       args.ProviderType,
 		summarize:          args.Summarize,
 		summarizeWindow:    args.SummarizeWindow,
 		inAudio:            make(chan mediasdk.PCM16Sample, aiAgentInAudioBuffer),
@@ -1111,7 +1192,7 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		},
 	}
 	if agent.summarizeWindow <= 0 {
-		agent.summarizeWindow = defaultAISummarizeWindow
+		agent.summarizeWindow = aiAgentSummarizeWindowForProvider(agent.providerType)
 	}
 	// An avatar is billed and budgeted from the moment the session starts, so a
 	// caller that builds the core directly tracks its duration too.
@@ -1234,6 +1315,47 @@ func (a *AIAgent) Learner() LearnerIdentity {
 	return a.learner
 }
 
+// deliversHandoffInInitialSettings reports that the provider consumes the
+// reconnect handoff in its session settings instead of a passive injection.
+func (a *AIAgent) deliversHandoffInInitialSettings() bool {
+	return a.providerType == insights.ProviderDeepgram
+}
+
+// openInitialSession creates the first provider session of this agent. A
+// resuming Deepgram session receives its handoff before the session is dialed,
+// so the initial Voice Agent settings carry it; a fresh session stays empty.
+func (a *AIAgent) openInitialSession(ctx context.Context) (insights.RealtimeSession, error) {
+	if a.newSession == nil {
+		return nil, errors.New("ai agent: no session factory is configured")
+	}
+	handoff := ""
+	if a.resuming && a.deliversHandoffInInitialSettings() {
+		handoff = a.buildReconnectHandoff()
+	}
+	session, err := a.newSession(ctx, handoff)
+	if err != nil {
+		return nil, err
+	}
+	if handoff != "" {
+		a.noteGenerationTrigger("resume")
+		a.logContextInjected("resume_handoff", len(handoff), false, 0)
+		a.markCachedGuideDelivered()
+	}
+	return session, nil
+}
+
+// markCachedGuideDelivered records that the active session already received the
+// newest cached knowledge guide through a handoff, so it is not sent again.
+func (a *AIAgent) markCachedGuideDelivered() {
+	guide := a.knowledgeSourceGuide(a.ctx)
+	if guide == "" {
+		return
+	}
+	a.knowledgeGuideMu.Lock()
+	a.lastDeliveredGuide = guide
+	a.knowledgeGuideMu.Unlock()
+}
+
 // Start launches the audio input loop, the provider event loop and the session budget timer. It is safe to call once.
 func (a *AIAgent) Start() {
 	if a.stopping.Load() || !a.started.CompareAndSwap(false, true) {
@@ -1261,8 +1383,9 @@ func (a *AIAgent) Start() {
 	}()
 
 	// A session restarted in the same room opens with the conversation so far,
-	// so the agent continues it instead of introducing itself again.
-	if a.resuming {
+	// so the agent continues it instead of introducing itself again. Deepgram
+	// already received this handoff in the initial settings of its session.
+	if a.resuming && !a.deliversHandoffInInitialSettings() {
 		if handoff := a.buildReconnectHandoff(); handoff != "" {
 			a.noteGenerationTrigger("resume")
 			if err := a.sendContextText("resume_handoff", handoff); err != nil {

@@ -1529,6 +1529,15 @@ func TestWhiteboardGraphSchemaTakesMathCoordinates(t *testing.T) {
 			t.Errorf("%s must be a number: %v", key, prop)
 		}
 	}
+	for _, key := range []string{"x_tick_step", "y_tick_step"} {
+		prop, _ := props[key].(map[string]any)
+		if got := fmt.Sprint(prop["minimum"]); got != "0" {
+			t.Errorf("%s minimum = %v, want 0", key, got)
+		}
+		if _, ok := prop["exclusiveMinimum"]; ok {
+			t.Errorf("%s must not use exclusiveMinimum: %v", key, prop)
+		}
+	}
 
 	series, _ := props["series"].(map[string]any)
 	if got := fmt.Sprint(series["maxItems"]); got != "4" {
