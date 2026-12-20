@@ -30,6 +30,10 @@ const (
 	minRealtimeSpeakingRate = 0.25
 	maxRealtimeSpeakingRate = 1.5
 
+	// defaultRealtimeVADSilenceDurationMs is the server_vad silence window when
+	// silence_duration_ms is unset or invalid.
+	defaultRealtimeVADSilenceDurationMs = 1000
+
 	realtimeContentTypeText  = "input_text"
 	realtimeContentTypeImage = "input_image"
 	realtimeAudioFormatPCM   = "audio/pcm"
@@ -69,7 +73,7 @@ func (p *OpenAIProvider) createRealtimeAgentSession(ctx context.Context, model s
 	}
 
 	sessionUpdate := realtime.RealtimeClientEventParamOfSessionUpdate(
-		buildRealtimeSessionConfig(model, opts, turnDetectionMode, transcriptionModel, voice),
+		buildRealtimeSessionConfig(model, opts, turnDetectionMode, transcriptionModel, voice, p.service),
 	)
 	if err = conn.Send(ctx, sessionUpdate); err != nil {
 		_ = conn.Close()
@@ -85,7 +89,7 @@ func (p *OpenAIProvider) createRealtimeAgentSession(ctx context.Context, model s
 }
 
 // buildRealtimeSessionConfig maps provider-agnostic options onto a session.update.
-func buildRealtimeSessionConfig(model string, opts *insights.RealtimeSessionOptions, turnDetectionMode, transcriptionModel, voice string) realtime.RealtimeSessionCreateRequestParam {
+func buildRealtimeSessionConfig(model string, opts *insights.RealtimeSessionOptions, turnDetectionMode, transcriptionModel, voice string, service *insights.ServiceConfig) realtime.RealtimeSessionCreateRequestParam {
 	if opts == nil {
 		opts = &insights.RealtimeSessionOptions{}
 	}
@@ -96,7 +100,7 @@ func buildRealtimeSessionConfig(model string, opts *insights.RealtimeSessionOpti
 		Audio: realtime.RealtimeAudioConfigParam{
 			Input: realtime.RealtimeAudioConfigInputParam{
 				Format:        realtimePCMFormat(),
-				TurnDetection: realtimeTurnDetection(turnDetectionMode),
+				TurnDetection: realtimeTurnDetection(turnDetectionMode, service),
 				// Near-field suppression keeps keyboard clicks and room noise out
 				// of the VAD, which reacts to them as speech.
 				NoiseReduction: realtime.RealtimeAudioConfigInputNoiseReductionParam{
@@ -145,20 +149,29 @@ func realtimePCMFormat() realtime.RealtimeAudioFormatsUnionParam {
 	}}
 }
 
+// resolveRealtimeVADSilenceDurationMs reads the silence_duration_ms option.
+// Blank, non-numeric and nonpositive values keep the 1000ms default.
+func resolveRealtimeVADSilenceDurationMs(service *insights.ServiceConfig) int64 {
+	if service == nil {
+		return defaultRealtimeVADSilenceDurationMs
+	}
+	return int64(service.GetIntOption("silence_duration_ms", defaultRealtimeVADSilenceDurationMs))
+}
+
 // realtimeTurnDetection returns an empty union (eldided) when the model must be
 // driven manually, which is what "none"/"manual"/"null" ask for.
-func realtimeTurnDetection(mode string) realtime.RealtimeAudioInputTurnDetectionUnionParam {
+func realtimeTurnDetection(mode string, service *insights.ServiceConfig) realtime.RealtimeAudioInputTurnDetectionUnionParam {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
 	case transcriptionTurnDetectionServerVAD:
 		// The louder threshold keeps short clicks and taps from ending the user
-		// turn before real speech arrives. The 1200ms silence window is a
-		// general-purpose balance across agent use cases: it allows brief
+		// turn before real speech arrives. The silence window follows the
+		// silence_duration_ms option and defaults to 1000ms: it allows brief
 		// conversational pauses, with model generation latency and participant
 		// barge-in as the safety net.
 		return realtime.RealtimeAudioInputTurnDetectionUnionParam{OfServerVad: &realtime.RealtimeAudioInputTurnDetectionServerVadParam{
 			Threshold:         param.NewOpt(0.65),
 			PrefixPaddingMs:   param.NewOpt[int64](300),
-			SilenceDurationMs: param.NewOpt[int64](1200),
+			SilenceDurationMs: param.NewOpt[int64](resolveRealtimeVADSilenceDurationMs(service)),
 			CreateResponse:    param.NewOpt(true),
 			InterruptResponse: param.NewOpt(true),
 		}}
