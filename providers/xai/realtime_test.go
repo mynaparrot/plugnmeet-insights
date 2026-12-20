@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -538,19 +539,30 @@ func TestFormatToolOutputJSONWrap(t *testing.T) {
 }
 
 type fakeRealtimeServer struct {
-	server *httptest.Server
-	dials  chan *http.Request
-	frames chan map[string]any
+	server   *httptest.Server
+	dials    chan *http.Request
+	frames   chan map[string]any
+	finished chan struct{}
+
+	finishOnce sync.Once
 }
 
 // newFakeRealtimeServer accepts one documented realtime websocket, records the
 // handshake, then replays the given server events after session.update.
 func newFakeRealtimeServer(t *testing.T, afterUpdate ...map[string]any) *fakeRealtimeServer {
 	t.Helper()
+	return newFakeRealtimeServerWithSetup(t, nil, afterUpdate...)
+}
+
+// newFakeRealtimeServerWithSetup also lets a test adjust the server end of the
+// socket before the handshake.
+func newFakeRealtimeServerWithSetup(t *testing.T, setup func(*websocket.Conn), afterUpdate ...map[string]any) *fakeRealtimeServer {
+	t.Helper()
 
 	fs := &fakeRealtimeServer{
-		dials:  make(chan *http.Request, 1),
-		frames: make(chan map[string]any, 1),
+		dials:    make(chan *http.Request, 1),
+		frames:   make(chan map[string]any, 1),
+		finished: make(chan struct{}),
 	}
 	upgrader := websocket.Upgrader{}
 	fs.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -559,7 +571,13 @@ func newFakeRealtimeServer(t *testing.T, afterUpdate ...map[string]any) *fakeRea
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() {
+			_ = conn.Close()
+			fs.finishOnce.Do(func() { close(fs.finished) })
+		}()
+		if setup != nil {
+			setup(conn)
+		}
 
 		_ = conn.WriteJSON(map[string]any{"type": eventSessionCreated, "session": map[string]any{"id": "sess_1", "model": DefaultRealtimeModel}})
 
@@ -814,6 +832,117 @@ func TestCreateRealtimeSessionUsesTheResolvedAuthHeader(t *testing.T) {
 				t.Errorf("%s header = %q, want it absent", tc.absentHeader, request.Header.Get(tc.absentHeader))
 			}
 		})
+	}
+}
+
+// Keepalive pings keep an idle session alive past the read window: the
+// server's automatic pongs extend the client's read deadline.
+func TestRealtimeSessionKeepaliveKeepsIdleSocketAlive(t *testing.T) {
+	prevPing, prevWindow := realtimePingInterval, realtimeReadWindow
+	realtimePingInterval = 15 * time.Millisecond
+	realtimeReadWindow = 100 * time.Millisecond
+	t.Cleanup(func() {
+		realtimePingInterval, realtimeReadWindow = prevPing, prevWindow
+	})
+
+	fs := newFakeRealtimeServer(t)
+	provider := newTestHTTPProvider(t, fs.server.URL+"/v1/realtime", &insights.ServiceConfig{Provider: insights.ProviderXAI})
+	session, err := provider.CreateRealtimeSession(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("CreateRealtimeSession() error = %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	// The handshake completed; the session is now idle.
+	<-fs.frames
+
+	// Well past the read window: the pongs must have kept it alive.
+	select {
+	case ev := <-session.Events():
+		t.Fatalf("pongs must keep an idle session alive, got %+v", ev)
+	case <-time.After(350 * time.Millisecond):
+	}
+}
+
+// A server that does not answer pings lets the read window expire: the session
+// reports one go_away, closes the socket, still reports final usage and leaves
+// the caller to redial.
+func TestRealtimeSessionReadTimeoutEmitsOneGoAwayAndReportsUsage(t *testing.T) {
+	prevPing, prevWindow := realtimePingInterval, realtimeReadWindow
+	realtimePingInterval = 25 * time.Millisecond
+	realtimeReadWindow = 120 * time.Millisecond
+	t.Cleanup(func() {
+		realtimePingInterval, realtimeReadWindow = prevPing, prevWindow
+	})
+
+	fs := newFakeRealtimeServerWithSetup(t, func(conn *websocket.Conn) {
+		// Ignore the client's pings instead of answering with pongs.
+		conn.SetPingHandler(func(string) error { return nil })
+	})
+	provider := newTestHTTPProvider(t, fs.server.URL+"/v1/realtime", &insights.ServiceConfig{Provider: insights.ProviderXAI})
+	session, err := provider.CreateRealtimeSession(context.Background(), "", nil)
+	if err != nil {
+		t.Fatalf("CreateRealtimeSession() error = %v", err)
+	}
+	t.Cleanup(func() { _ = session.Close() })
+
+	<-fs.frames
+	started := time.Now()
+	var first insights.RealtimeEvent
+	select {
+	case first = <-session.Events():
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the read timeout")
+	}
+	if elapsed := time.Since(started); elapsed > time.Second {
+		t.Fatalf("go_away took %v after the handshake, want it within the read window", elapsed)
+	}
+	if first.Type != insights.RealtimeEventGoAway {
+		t.Fatalf("expected go_away, got %+v", first)
+	}
+
+	events := []insights.RealtimeEvent{first}
+	timeout := time.After(2 * time.Second)
+drain:
+	for {
+		select {
+		case ev, ok := <-session.Events():
+			if !ok {
+				break drain
+			}
+			events = append(events, ev)
+		case <-timeout:
+			t.Fatal("timed out waiting for the session events to close")
+		}
+	}
+
+	goAways := 0
+	usage := false
+	for _, ev := range events {
+		switch ev.Type {
+		case insights.RealtimeEventGoAway:
+			goAways++
+		case insights.RealtimeEventError:
+			t.Fatalf("a read timeout must not report an error: %+v", ev)
+		case insights.RealtimeEventUsage:
+			if ev.AudioMillis > 0 {
+				usage = true
+			}
+		}
+	}
+	if goAways != 1 {
+		t.Fatalf("go_away events = %d, want exactly one: %+v", goAways, events)
+	}
+	if !usage {
+		t.Fatalf("final usage report missing: %+v", events)
+	}
+	select {
+	case <-fs.finished:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the server connection stayed open after the read timeout")
+	}
+	if err := session.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
 	}
 }
 

@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"os"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/sirupsen/logrus"
 )
@@ -21,6 +24,11 @@ const (
 
 var (
 	errRealtimeSessionClosed = errors.New("xai: realtime session is closed")
+
+	// Keepalive for the realtime socket; variables so tests can shorten them.
+	realtimePingInterval = 20 * time.Second
+	realtimeReadWindow   = 60 * time.Second
+	realtimeWriteTimeout = 10 * time.Second
 
 	// usageReportInterval is the period of the connected-session duration
 	// reports; a variable so tests can shorten it.
@@ -91,14 +99,18 @@ type realtimeSession struct {
 	eventsClosed bool
 
 	// sendMu serialises writes: the websocket accepts one writer at a time.
-	sendMu    sync.Mutex
-	closeOnce sync.Once
-	wg        sync.WaitGroup
+	sendMu sync.Mutex
+	// terminalOnce guards the single terminal event of a failed or expired
+	// socket, so the read loop, keepalive and max duration cannot report it
+	// twice.
+	terminalOnce sync.Once
+	closeOnce    sync.Once
+	wg           sync.WaitGroup
 }
 
 func newRealtimeSession(conn realtimeConn, logger *logrus.Entry) *realtimeSession {
 	now := time.Now
-	return &realtimeSession{
+	s := &realtimeSession{
 		conn:             conn,
 		logger:           logger,
 		events:           make(chan insights.RealtimeEvent, realtimeEventBuffer),
@@ -108,6 +120,13 @@ func newRealtimeSession(conn realtimeConn, logger *logrus.Entry) *realtimeSessio
 		pendingToolCalls: make(map[string]struct{}),
 		resumedCalls:     make(map[string]bool),
 	}
+	// Every pong (reply to our ping) extends the read window, so an idle but
+	// healthy socket is not mistaken for a dead one.
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(realtimeReadWindow))
+	})
+	s.refreshReadDeadline()
+	return s
 }
 
 func (s *realtimeSession) Events() <-chan insights.RealtimeEvent {
@@ -186,6 +205,12 @@ func (s *realtimeSession) SendToolResult(callID, toolName, resultJSON string, is
 	if s.responseActive {
 		// The server still works on a response, so the batch waits for its
 		// response.done before the outputs and the one continuation go out.
+		if settled && (needsFollowUp || deferredTriggersResponse(s.deferredEvents)) {
+			// Passive context queued before this result precedes the output that
+			// resumes or joins its turn.
+			s.deferredEvents = append(s.deferredEvents, s.deferredPassiveEvents...)
+			s.deferredPassiveEvents = nil
+		}
 		s.queueDeferred(item)
 		if settled && needsFollowUp {
 			s.queueDeferred(responseCreateEvent())
@@ -206,15 +231,21 @@ func (s *realtimeSession) SendToolResult(callID, toolName, resultJSON string, is
 		return nil
 	}
 
-	var deferred, passive []outbound
+	var deferred, passive, queued []outbound
 	triggered := false
 	if settled {
 		deferred = s.deferredEvents
 		s.deferredEvents = nil
 		triggered = deferredTriggersResponse(deferred)
-		if !needsFollowUp && !triggered {
+		if needsFollowUp || triggered {
+			// Passive context queued before this result precedes the output that
+			// resumes or joins its turn.
+			queued = s.deferredPassiveEvents
+			s.deferredPassiveEvents = nil
+		} else {
 			// Nothing resumes the conversation, so the context held back during
-			// the tool call goes out silently and the turn closes here.
+			// the tool call goes out silently after the output and the turn
+			// closes here.
 			passive = s.deferredPassiveEvents
 			s.deferredPassiveEvents = nil
 		}
@@ -236,7 +267,8 @@ func (s *realtimeSession) SendToolResult(callID, toolName, resultJSON string, is
 		"followUpResponse": followUp,
 	}).Debug("xai realtime: sending tool result")
 
-	events := make([]outbound, 0, 2+len(deferred)+len(passive))
+	events := make([]outbound, 0, 3+len(queued)+len(deferred)+len(passive))
+	events = append(events, queued...)
 	events = append(events, item)
 	events = append(events, deferred...)
 	events = append(events, passive...)
@@ -475,14 +507,15 @@ func (s *realtimeSession) completeResponse(status string) (calls []insights.Real
 }
 
 func (s *realtimeSession) send(events ...outbound) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+
 	if s.isClosed() {
 		return errRealtimeSessionClosed
 	}
 
-	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-
 	for _, ev := range events {
+		_ = s.conn.SetWriteDeadline(time.Now().Add(realtimeWriteTimeout))
 		if err := s.conn.WriteJSON(ev.event); err != nil {
 			return fmt.Errorf("xai: failed to send realtime event: %w", err)
 		}
@@ -493,6 +526,51 @@ func (s *realtimeSession) send(events ...outbound) error {
 		}
 	}
 	return nil
+}
+
+// writePing sends one keepalive ping with a write deadline, serialised with the
+// JSON writes. It never writes after the session closed.
+func (s *realtimeSession) writePing() error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+
+	if s.isClosed() {
+		return errRealtimeSessionClosed
+	}
+	deadline := time.Now().Add(realtimeWriteTimeout)
+	_ = s.conn.SetWriteDeadline(deadline)
+	return s.conn.WriteControl(websocket.PingMessage, nil, deadline)
+}
+
+// refreshReadDeadline extends the read window: any traffic of the peer proves
+// the connection alive.
+func (s *realtimeSession) refreshReadDeadline() {
+	_ = s.conn.SetReadDeadline(time.Now().Add(realtimeReadWindow))
+}
+
+// isReadTimeout reports whether a read error is the deadline of a silent
+// socket rather than another connection failure.
+func isReadTimeout(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return errors.Is(err, os.ErrDeadlineExceeded)
+}
+
+// failConnection publishes the one terminal event of a gone socket and closes
+// it, so the read loop unblocks and the agent redials. An intentional Close or
+// context cancellation has already closed done and reports nothing; whichever
+// of the read loop, keepalive or max duration notices the failure first owns
+// the event.
+func (s *realtimeSession) failConnection(ev insights.RealtimeEvent) {
+	s.terminalOnce.Do(func() {
+		if s.isClosed() {
+			return
+		}
+		s.emit(ev)
+	})
+	_ = s.shutdown()
 }
 
 func (s *realtimeSession) isClosed() bool {
@@ -565,13 +643,26 @@ func (s *realtimeSession) readLoop() {
 	}()
 
 	for {
+		s.refreshReadDeadline()
+
 		var msg serverEvent
 		if err := s.conn.ReadJSON(&msg); err != nil {
-			if !s.isClosed() {
-				s.emit(insights.RealtimeEvent{Type: insights.RealtimeEventError, Err: err})
+			if s.isClosed() {
+				return
 			}
+			if isReadTimeout(err) {
+				s.logger.WithError(err).Warn("xai realtime: socket read timed out")
+				s.failConnection(insights.RealtimeEvent{
+					Type: insights.RealtimeEventGoAway,
+					Text: "xai realtime socket read timed out",
+				})
+				return
+			}
+			s.failConnection(insights.RealtimeEvent{Type: insights.RealtimeEventError, Err: err})
 			return
 		}
+		// Any traffic of the server proves the connection alive.
+		s.refreshReadDeadline()
 		if !s.handleServerMessage(&msg) {
 			return
 		}
@@ -750,6 +841,37 @@ func (s *realtimeSession) reportUsageLoop() {
 	}
 }
 
+// keepAlive pings the socket on an interval, so a proxy does not drop an idle
+// session and a half-open connection is detected. It stops with the session.
+func (s *realtimeSession) keepAlive() {
+	defer s.wg.Done()
+
+	interval := realtimePingInterval
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-s.done:
+			return
+		case <-ticker.C:
+			if err := s.writePing(); err != nil {
+				if !s.isClosed() {
+					s.logger.WithError(err).Warn("xai realtime: keepalive ping failed")
+				}
+				s.failConnection(insights.RealtimeEvent{
+					Type: insights.RealtimeEventGoAway,
+					Text: "xai realtime keepalive failed",
+				})
+				return
+			}
+		}
+	}
+}
+
 // reportSessionUsage closes the usage accounting and records the session
 // diagnostics. Both counters are reported as usage deltas; the configured
 // pricing is authoritative for their cost.
@@ -777,10 +899,9 @@ func (s *realtimeSession) supervise(ctx context.Context, maxDuration time.Durati
 	case <-ctx.Done():
 		_ = s.shutdown()
 	case <-maxLifetime:
-		s.emit(insights.RealtimeEvent{
+		s.failConnection(insights.RealtimeEvent{
 			Type: insights.RealtimeEventGoAway,
 			Text: "max session duration reached",
 		})
-		_ = s.shutdown()
 	}
 }

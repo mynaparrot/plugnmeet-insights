@@ -62,6 +62,10 @@ const (
 type realtimeConn interface {
 	WriteJSON(v any) error
 	ReadJSON(v any) error
+	SetReadDeadline(t time.Time) error
+	SetWriteDeadline(t time.Time) error
+	SetPongHandler(h func(appData string) error)
+	WriteControl(messageType int, data []byte, deadline time.Time) error
 	Close() error
 }
 
@@ -71,7 +75,19 @@ type wsConn struct {
 
 func (c *wsConn) WriteJSON(v any) error { return c.conn.WriteJSON(v) }
 func (c *wsConn) ReadJSON(v any) error  { return c.conn.ReadJSON(v) }
-func (c *wsConn) Close() error          { return c.conn.Close() }
+func (c *wsConn) SetReadDeadline(t time.Time) error {
+	return c.conn.SetReadDeadline(t)
+}
+func (c *wsConn) SetWriteDeadline(t time.Time) error {
+	return c.conn.SetWriteDeadline(t)
+}
+func (c *wsConn) SetPongHandler(h func(appData string) error) {
+	c.conn.SetPongHandler(h)
+}
+func (c *wsConn) WriteControl(messageType int, data []byte, deadline time.Time) error {
+	return c.conn.WriteControl(messageType, data, deadline)
+}
+func (c *wsConn) Close() error { return c.conn.Close() }
 
 // CreateRealtimeSession dials a Grok Speech to Speech session. An explicit
 // model argument wins, else the service resolves its configured model.
@@ -119,9 +135,10 @@ func (p *XAIProvider) CreateRealtimeSession(ctx context.Context, model string, o
 		"tools":            len(opts.Tools),
 	}).Info("xai realtime: session configured")
 
-	s.wg.Add(2)
+	s.wg.Add(3)
 	go s.readLoop()
 	go s.reportUsageLoop()
+	go s.keepAlive()
 	go s.supervise(ctx, opts.MaxSessionDuration)
 
 	return s, nil

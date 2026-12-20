@@ -239,39 +239,74 @@ const (
 )
 
 // handleGoAway redials the provider session, backing off while the provider keeps
-// closing fresh sessions and giving up once the budget is spent.
+// closing fresh sessions and giving up once the budget is spent. A go away that
+// arrives while a redial is already pending or running coalesces into it.
 func (a *AIAgent) handleGoAway() {
 	a.redialMu.Lock()
+	if a.redialPending {
+		a.redialMu.Unlock()
+		return
+	}
 	if !a.sessionOpenedAt.IsZero() && time.Since(a.sessionOpenedAt) > aiAgentHealthySessionUptime {
 		a.consecutiveRedials = 0
 	}
 	a.consecutiveRedials++
 	count := a.consecutiveRedials
-	a.redialMu.Unlock()
-
 	if count > maxConsecutiveRedials {
+		a.redialMu.Unlock()
 		a.logger.WithField("redials", count-1).Warn("ai agent: the provider keeps closing the session, giving up")
 		// Never stop from a loop goroutine: Stop waits for the loops to finish.
 		go a.Stop("redial_limit")
 		return
 	}
+	a.redialPending = true
+	a.redialMu.Unlock()
 
 	var delay time.Duration
 	if count > 1 {
 		delay = time.Duration(count-1) * aiAgentRedialBackoffStep
 	}
+	a.scheduleRedial(delay)
+}
+
+// scheduleRedial runs the backoff and the redial under the agent's wait group,
+// so a stop waits for the whole redial instead of racing a zero-count wait. The
+// caller holds the coalescing slot.
+func (a *AIAgent) scheduleRedial(delay time.Duration) {
+	// The wait group is added to under sessionMu with the stopping check: a stop
+	// that already claimed the agent launches nothing, and an add that won the
+	// race happens before the stop's wait.
+	a.sessionMu.Lock()
+	if a.stopping.Load() || a.ctx.Err() != nil {
+		a.sessionMu.Unlock()
+		a.clearRedialPending()
+		return
+	}
+	a.wg.Add(1)
+	a.sessionMu.Unlock()
+
 	go func() {
+		defer a.wg.Done()
 		if delay > 0 {
 			timer := time.NewTimer(delay)
 			defer timer.Stop()
 			select {
 			case <-a.ctx.Done():
+				a.clearRedialPending()
 				return
 			case <-timer.C:
 			}
 		}
 		a.redial()
 	}()
+}
+
+// clearRedialPending releases the coalescing slot, so a later go away schedules
+// a redial of its own.
+func (a *AIAgent) clearRedialPending() {
+	a.redialMu.Lock()
+	a.redialPending = false
+	a.redialMu.Unlock()
 }
 
 // markProviderHealthy clears the redial budget: the session delivered audio or
@@ -286,68 +321,81 @@ func (a *AIAgent) markProviderHealthy() {
 // participant and the room state untouched.
 func (a *AIAgent) redial() {
 	if a.newSession == nil {
+		a.clearRedialPending()
 		return
 	}
 	// A session that is closing must not open a new socket, and Stop already waits for the loops.
 	if a.stopping.Load() || a.ctx.Err() != nil {
+		a.clearRedialPending()
 		return
 	}
 	if budget := a.sessionBudget(); budget > 0 && time.Since(a.startedAt) >= budget {
+		a.clearRedialPending()
 		// Never stop from a loop goroutine: Stop waits for the loops to finish.
 		go a.Stop("budget")
 		return
 	}
 
+	replaced := a.currentSession()
 	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_RECONNECTING, "goaway")
 	session, err := a.newSession(a.ctx)
 	if err != nil {
+		a.clearRedialPending()
 		a.logger.WithError(err).Error("ai agent: redial failed")
 		// Never stop from a loop goroutine: Stop waits for the loops to finish.
 		go a.Stop("error")
 		return
 	}
 
-	// Stop nils the session before it closes it, so installing here after a stop
-	// started would leak the freshly dialled socket.
-	a.sessionMu.Lock()
-	if a.stopping.Load() || a.ctx.Err() != nil {
-		a.sessionMu.Unlock()
+	// The session and its loop are installed together, so a stop that claimed the
+	// agent while the dial was in flight installs nothing and gets no half of it.
+	oldLoop, loop, installed := a.installRedialledSession(session, replaced)
+	if !installed {
+		a.clearRedialPending()
+		// Stop nils the session before it closes it, so a redial that lost the race
+		// closes the socket it just opened instead of leaking it.
 		if err := session.Close(); err != nil {
 			a.logger.WithError(err).Debug("ai agent: failed to close the redialled session")
 		}
 		return
 	}
-	old := a.session
-	a.session = session
-	a.wg.Add(1)
-	a.sessionMu.Unlock()
 
 	// A new provider session starts with its own prompt baseline, so a prompt
 	// count from the old socket cannot look like a compression drop.
 	a.resetSessionStateAnchor()
 
-	// The abort above returns before this point: a redial that lost the race with
-	// Stop must not retire the running loop or install the abandoned session.
-	a.loopMu.Lock()
-	oldLoop := a.loop
-	loop := a.trackLoop(session)
-	a.loopMu.Unlock()
-
 	a.redialMu.Lock()
 	a.sessionOpenedAt = time.Now()
 	a.redialMu.Unlock()
 
-	if old != nil {
-		if err := old.Close(); err != nil {
+	if replaced != nil {
+		if err := replaced.Close(); err != nil {
 			a.logger.WithError(err).Debug("ai agent: failed to close the replaced session")
 		}
 	}
-	if old != nil && oldLoop != nil {
-		// The retired loop must finish before its final usage is drained, so
-		// the two never persist the telemetry at the same time.
-		<-oldLoop.done
+	// The retired loop must finish before its final usage is drained, so the two
+	// never consume the same events. A loop that outlives the teardown timeout is
+	// abandoned instead: draining it would race its own reader and count twice.
+	if replaced != nil && oldLoop != nil && !waitForLoopExit(oldLoop, aiAgentTeardownTimeout) {
+		a.logger.WithField("timeout", aiAgentTeardownTimeout).Warn("ai agent: the retired session loop did not exit, skipping its usage drain")
+	} else {
+		a.drainRetiredSessionUsage(replaced)
 	}
-	a.drainRetiredSessionUsage(old)
+
+	// The slot is released once the retired loop can no longer redial, so a go
+	// away from the replacement session schedules its own redial instead of
+	// being swallowed by the one that just finished.
+	a.clearRedialPending()
+
+	// The replacement only starts when it still owns the agent: a stop that
+	// claimed it meanwhile leaves the session closed and without loop or handoff.
+	a.sessionMu.Lock()
+	if a.stopping.Load() || a.ctx.Err() != nil || a.session != session {
+		a.sessionMu.Unlock()
+		return
+	}
+	a.wg.Add(1)
+	a.sessionMu.Unlock()
 
 	go func() {
 		defer a.wg.Done()
@@ -357,6 +405,9 @@ func (a *AIAgent) redial() {
 	// The dialled session resends the same envelope, so the cost log repeats it.
 	a.logStaticEnvelope()
 
+	if !a.sessionStillCurrent(session) {
+		return
+	}
 	// The participant keeps talking after the provider reconnected, so the new
 	// socket opens with the conversation so far. The system instruction is left
 	// untouched, so its cached prefix and the tools still hit the cache.
@@ -375,6 +426,45 @@ func (a *AIAgent) redial() {
 
 	a.setState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "")
 	a.logger.Info("ai agent: redialled the provider session")
+}
+
+// installRedialledSession swaps the session the provider is about to close for
+// the freshly dialled one together with its event loop. The stopping, context
+// and current-session checks happen in the same critical section, so a stop or a
+// competing redial sees either the whole replacement or nothing.
+func (a *AIAgent) installRedialledSession(session, replaced insights.RealtimeSession) (oldLoop, loop *aiAgentLoop, installed bool) {
+	a.sessionMu.Lock()
+	if a.stopping.Load() || a.ctx.Err() != nil || a.session != replaced {
+		a.sessionMu.Unlock()
+		return nil, nil, false
+	}
+	a.loopMu.Lock()
+	oldLoop = a.loop
+	a.session = session
+	loop = a.trackLoop(session)
+	a.loopMu.Unlock()
+	a.sessionMu.Unlock()
+	return oldLoop, loop, true
+}
+
+// sessionStillCurrent reports whether a redialled session may still speak for
+// the agent: a stop or a newer session owns it otherwise.
+func (a *AIAgent) sessionStillCurrent(session insights.RealtimeSession) bool {
+	if a.stopping.Load() || a.ctx.Err() != nil {
+		return false
+	}
+	return a.currentSession() == session
+}
+
+// waitForLoopExit bounds the wait for a retired event loop, so a wedged
+// provider event stream cannot hold the redial.
+func waitForLoopExit(loop *aiAgentLoop, timeout time.Duration) bool {
+	select {
+	case <-loop.done:
+		return true
+	case <-time.After(timeout):
+		return false
+	}
 }
 
 // trackLoop installs loop as the current event loop and retires the previous one.

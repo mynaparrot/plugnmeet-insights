@@ -282,7 +282,9 @@ type AIAgent struct {
 	maxAudio           time.Duration
 	// store persists the session telemetry; nil in tests without a store.
 	store *insightsstore.Store
-
+	// persistMu orders telemetry saves, so a running save finishes before Stop's
+	// final one. It is acquired before stateMu, never the other way around.
+	persistMu sync.Mutex
 	// estimateCost prices a telemetry snapshot, so the flush carries the live
 	// cost of the session; nil disables the estimate.
 	estimateCost func(t *insightsstore.AIAgentSessionTelemetry) (tokenCost, avatarCost float64)
@@ -352,6 +354,9 @@ type AIAgent struct {
 	// pendingThinking defers THINKING until the audio already queued is heard,
 	// so a filler acknowledgement finishes before the status leaves SPEAKING.
 	pendingThinking bool
+	// finalized marks the final snapshot as flushed: usage from a goroutine that
+	// outlived the teardown timeout must not change it or overwrite it.
+	finalized bool
 
 	learnerMu sync.Mutex
 	learner   LearnerIdentity
@@ -367,6 +372,10 @@ type AIAgent struct {
 	redialMu           sync.Mutex
 	consecutiveRedials int
 	sessionOpenedAt    time.Time
+	// redialPending covers everything one go away scheduled: the backoff, the
+	// dial, the retirement of the old session and its drain. Concurrent go aways
+	// coalesce into it instead of redialling the same session twice.
+	redialPending bool
 
 	paused atomic.Bool
 
@@ -1362,6 +1371,9 @@ func (a *AIAgent) Stop(reason string) {
 	if a.teardown(session) {
 		a.drainRetiredSessionUsage(session)
 	}
+	// The record below is final: usage from a goroutine that outlived the
+	// teardown timeout must not change the counters or overwrite the snapshot.
+	a.finalize()
 	// Flush before logUsage so the stored snapshot matches what is logged.
 	a.persistTelemetry(reason)
 	a.logUsage()
@@ -1487,6 +1499,12 @@ func (a *AIAgent) AvatarProvider() string { return a.avatarProvider }
 
 func (a *AIAgent) markSpeaking() {
 	a.stateMu.Lock()
+	// STOPPED is terminal: trailing audio must not resurrect SPEAKING or rearm
+	// its fallback.
+	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		a.stateMu.Unlock()
+		return
+	}
 	// A running tool owns the label, so trailing audio only flags the playout:
 	// finishToolCall is what gives way to the next state.
 	toolRunning := a.state.tool != ""
@@ -1696,6 +1714,12 @@ func (a *AIAgent) enterThinking() {
 	}
 
 	a.stateMu.Lock()
+	// STOPPED is terminal: a late thinking report must not resurrect THINKING or
+	// schedule its fallback.
+	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		a.stateMu.Unlock()
+		return
+	}
 	// A running tool owns the status: only finishToolCall gives way to the
 	// answer. It is checked before the playout deferral, otherwise a THINKING
 	// report that arrives while the audio of the tool's turn still plays out
@@ -1769,6 +1793,13 @@ func (a *AIAgent) stopSpeakTimerLocked() {
 
 func (a *AIAgent) setState(state plugnmeet.AIAgentRuntimeState, reason string) {
 	a.stateMu.Lock()
+	// STOPPED is terminal: a loop, tool or redial that outlives the stop must not
+	// publish a live state again.
+	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED &&
+		state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		a.stateMu.Unlock()
+		return
+	}
 	if state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING {
 		a.stopSpeakTimerLocked()
 	}
@@ -1789,6 +1820,13 @@ func (a *AIAgent) setState(state plugnmeet.AIAgentRuntimeState, reason string) {
 
 func (a *AIAgent) setToolState(state plugnmeet.AIAgentRuntimeState, tool string) {
 	a.stateMu.Lock()
+	// STOPPED is terminal: a tool event that outlives the stop must not publish
+	// a live state again.
+	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED &&
+		state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		a.stateMu.Unlock()
+		return
+	}
 	a.pendingThinking = false
 	changed := a.state.state != state || a.state.tool != tool || a.state.reason != ""
 	a.state.state = state

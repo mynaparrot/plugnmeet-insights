@@ -12,9 +12,7 @@ const (
 	ProviderAzure  ProviderType = "azure"
 	ProviderGoogle ProviderType = "google"
 	ProviderOpenAI ProviderType = "openai"
-	// ProviderXAI is the xAI provider of the AI agent: realtime speech to speech
-	// plus summarization, speech evaluation and image transcription.
-	ProviderXAI ProviderType = "xai"
+	ProviderXAI    ProviderType = "xai"
 
 	// avatar providers, consumed by the realtime avatar of the AI agent
 	ProviderAnam           ProviderType = "anam"

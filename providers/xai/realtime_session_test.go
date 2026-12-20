@@ -7,14 +7,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/mynaparrot/plugnmeet-insights"
 )
+
+type fakeControl struct {
+	messageType int
+	deadline    time.Time
+}
 
 // fakeConn records writes and replays scripted server events through the same
 // JSON codec the websocket uses.
@@ -25,28 +32,59 @@ type fakeConn struct {
 	block     chan struct{}
 	closed    bool
 	writeFail error
+	readFail  error
+
+	// writeEntered and writeRelease hold one JSON write in flight, so a test
+	// can prove a ping waits for the send mutex.
+	writeEntered     chan struct{}
+	writeRelease     chan struct{}
+	writeEnteredOnce sync.Once
+
+	readDeadlines   []time.Time
+	writeDeadlines  []time.Time
+	pongHandler     func(appData string) error
+	controls        []fakeControl
+	controlAttempts int
+	controlFail     error
 }
 
 func (c *fakeConn) WriteJSON(v any) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	if c.writeFail != nil {
-		return c.writeFail
+		err := c.writeFail
+		c.mu.Unlock()
+		return err
 	}
 	data, err := json.Marshal(v)
 	if err != nil {
+		c.mu.Unlock()
 		return err
 	}
 	var event map[string]any
 	if err := json.Unmarshal(data, &event); err != nil {
+		c.mu.Unlock()
 		return err
 	}
 	c.sent = append(c.sent, event)
+	entered, release := c.writeEntered, c.writeRelease
+	c.mu.Unlock()
+
+	if entered != nil {
+		c.writeEnteredOnce.Do(func() { close(entered) })
+	}
+	if release != nil {
+		<-release
+	}
 	return nil
 }
 
 func (c *fakeConn) ReadJSON(v any) error {
 	c.mu.Lock()
+	if c.readFail != nil {
+		err := c.readFail
+		c.mu.Unlock()
+		return err
+	}
 	if len(c.incoming) == 0 {
 		block := c.block
 		c.mu.Unlock()
@@ -66,6 +104,37 @@ func (c *fakeConn) ReadJSON(v any) error {
 	return json.Unmarshal(data, v)
 }
 
+func (c *fakeConn) SetReadDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.readDeadlines = append(c.readDeadlines, t)
+	return nil
+}
+
+func (c *fakeConn) SetWriteDeadline(t time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.writeDeadlines = append(c.writeDeadlines, t)
+	return nil
+}
+
+func (c *fakeConn) SetPongHandler(h func(appData string) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pongHandler = h
+}
+
+func (c *fakeConn) WriteControl(messageType int, data []byte, deadline time.Time) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.controlAttempts++
+	if c.controlFail != nil {
+		return c.controlFail
+	}
+	c.controls = append(c.controls, fakeControl{messageType: messageType, deadline: deadline})
+	return nil
+}
+
 func (c *fakeConn) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -78,6 +147,62 @@ func (c *fakeConn) Close() error {
 		c.block = nil
 	}
 	return nil
+}
+
+func (c *fakeConn) isClosed() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closed
+}
+
+func (c *fakeConn) readDeadlineList() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]time.Time, len(c.readDeadlines))
+	copy(out, c.readDeadlines)
+	return out
+}
+
+func (c *fakeConn) lastReadDeadline() time.Time {
+	deadlines := c.readDeadlineList()
+	if len(deadlines) == 0 {
+		return time.Time{}
+	}
+	return deadlines[len(deadlines)-1]
+}
+
+func (c *fakeConn) writeDeadlineList() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]time.Time, len(c.writeDeadlines))
+	copy(out, c.writeDeadlines)
+	return out
+}
+
+func (c *fakeConn) pongHandlerFunc() func(string) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.pongHandler
+}
+
+func (c *fakeConn) controlMessages() []fakeControl {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := make([]fakeControl, len(c.controls))
+	copy(out, c.controls)
+	return out
+}
+
+func (c *fakeConn) controlCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.controls)
+}
+
+func (c *fakeConn) controlAttemptCount() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.controlAttempts
 }
 
 func (c *fakeConn) sentEvents() []map[string]any {
@@ -689,6 +814,193 @@ func TestRealtimeSessionPassiveContextSettlesWithTheToolOutput(t *testing.T) {
 	events := drainRealtimeEvents(t, s.Events())
 	if len(events) != 1 || events[0].Type != insights.RealtimeEventTurnComplete {
 		t.Fatalf("the silent settle must close the turn: %+v", events)
+	}
+}
+
+// Passive context queued while a read-only call is pending precedes the result
+// that resumes the turn, so the model sees the scene before its output.
+func TestRealtimeSessionPassiveContextPrecedesReadOnlyToolResult(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestRealtimeSession(conn)
+
+	toolTurn(t, s, true, "whiteboard_capture_snapshot")
+	if err := s.SendContextText("user", "the whiteboard scene", false); err != nil {
+		t.Fatalf("SendContextText() error = %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("passive context must wait for the pending tool call: %v", sent)
+	}
+
+	if err := s.SendToolResult("call_1", "whiteboard_capture_snapshot", `{"scene":"board"}`, false); err != nil {
+		t.Fatalf("SendToolResult() error = %v", err)
+	}
+	sent := conn.sentEvents()
+	if got := sentTypes(sent); len(got) != 3 ||
+		got[0] != "conversation.item.create" || got[1] != "conversation.item.create" || got[2] != "response.create" {
+		t.Fatalf("unexpected settle order: %v", got)
+	}
+	if role := sentItem(t, sent[0])["role"]; role != "system" {
+		t.Fatalf("passive scene role = %v, want system", role)
+	}
+	if text := itemText(t, sentItem(t, sent[0])); text != "the whiteboard scene" {
+		t.Fatalf("first item = %q, want the queued passive scene", text)
+	}
+	if output := sentItem(t, sent[1]); output["type"] != "function_call_output" || output["call_id"] != "call_1" {
+		t.Fatalf("the tool output must follow the queued scene: %v", output)
+	}
+	if countSentType(sent, "response.create") != 1 {
+		t.Fatalf("exactly one continuation is legal: %v", sent)
+	}
+	if got := s.totalTextItems(); got != 1 {
+		t.Fatalf("text items = %d, want the one scene message", got)
+	}
+	if !s.TakeToolResultResumed("call_1") {
+		t.Fatal("the read result must report its generation")
+	}
+}
+
+// Parallel calls hold passive context until the final result settles, then send
+// it before the settling output and the single continuation.
+func TestRealtimeSessionParallelToolCallsHoldPassiveContextUntilSettled(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestRealtimeSession(conn)
+
+	toolTurn(t, s, true, "get_poll_results", "whiteboard_write_content")
+	if err := s.SendContextText("user", "the whiteboard scene", false); err != nil {
+		t.Fatalf("SendContextText() error = %v", err)
+	}
+	if err := s.SendToolResult("call_1", "get_poll_results", `{"votes":3}`, false); err != nil {
+		t.Fatalf("first SendToolResult() error = %v", err)
+	}
+	sent := conn.sentEvents()
+	if len(sent) != 1 || sent[0]["type"] != "conversation.item.create" {
+		t.Fatalf("only the first output may go out before the batch settles: %v", sentTypes(sent))
+	}
+	if output := sentItem(t, sent[0]); output["type"] != "function_call_output" || output["call_id"] != "call_1" {
+		t.Fatalf("unexpected first output: %v", output)
+	}
+	if s.TakeToolResultResumed("call_1") {
+		t.Fatal("an unsettled result must not report a generation")
+	}
+
+	if err := s.SendToolResult("call_2", "whiteboard_write_content", `{"ok":true}`, false); err != nil {
+		t.Fatalf("second SendToolResult() error = %v", err)
+	}
+	sent = conn.sentEvents()
+	if got := sentTypes(sent); len(got) != 4 ||
+		got[0] != "conversation.item.create" || got[1] != "conversation.item.create" ||
+		got[2] != "conversation.item.create" || got[3] != "response.create" {
+		t.Fatalf("unexpected final batch order: %v", got)
+	}
+	if text := itemText(t, sentItem(t, sent[1])); text != "the whiteboard scene" {
+		t.Fatalf("the held passive scene must precede the settling output: %q", text)
+	}
+	if output := sentItem(t, sent[2]); output["type"] != "function_call_output" || output["call_id"] != "call_2" {
+		t.Fatalf("the final output must follow the scene: %v", output)
+	}
+	if countSentType(sent, "response.create") != 1 {
+		t.Fatalf("exactly one continuation is legal: %v", sent)
+	}
+	if got := s.totalTextItems(); got != 1 {
+		t.Fatalf("text items = %d, want the one scene message", got)
+	}
+}
+
+// A read-only result that waits for a running response keeps the passive scene
+// ahead of its output and single continuation when response.done releases them.
+func TestRealtimeSessionPassiveContextPrecedesDeferredToolResult(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestRealtimeSession(conn)
+
+	toolTurn(t, s, true, "whiteboard_capture_snapshot")
+	if err := s.SendContextText("user", "the whiteboard scene", false); err != nil {
+		t.Fatalf("SendContextText() error = %v", err)
+	}
+	handleServerFrame(t, s, serverFrame(eventResponseCreated, map[string]any{
+		"response": map[string]any{"id": "resp_2", "status": "in_progress"},
+	}))
+	if err := s.SendToolResult("call_1", "whiteboard_capture_snapshot", `{"scene":"board"}`, false); err != nil {
+		t.Fatalf("SendToolResult() error = %v", err)
+	}
+	if sent := conn.sentEvents(); len(sent) != 0 {
+		t.Fatalf("the deferred result must wait for response.done: %v", sent)
+	}
+	if s.TakeToolResultResumed("call_1") {
+		t.Fatal("a deferred result must not claim the running generation")
+	}
+
+	handleServerFrame(t, s, responseDoneFrame(responseStatusCompleted, 0))
+	sent := conn.sentEvents()
+	if got := sentTypes(sent); len(got) != 3 ||
+		got[0] != "conversation.item.create" || got[1] != "conversation.item.create" || got[2] != "response.create" {
+		t.Fatalf("unexpected deferred settle order: %v", got)
+	}
+	if text := itemText(t, sentItem(t, sent[0])); text != "the whiteboard scene" {
+		t.Fatalf("first item = %q, want the queued passive scene", text)
+	}
+	if output := sentItem(t, sent[1]); output["type"] != "function_call_output" || output["call_id"] != "call_1" {
+		t.Fatalf("the tool output must follow the queued scene: %v", output)
+	}
+	if countSentType(sent, "response.create") != 1 {
+		t.Fatalf("exactly one continuation is legal: %v", sent)
+	}
+	if got := s.totalTextItems(); got != 1 {
+		t.Fatalf("text items = %d, want the one scene message", got)
+	}
+}
+
+// Passive context that arrives after the result must not be moved ahead of the
+// output or the continuation it already queued.
+func TestRealtimeSessionPassiveContextAfterToolResultStaysQueued(t *testing.T) {
+	conn := &fakeConn{}
+	s := newTestRealtimeSession(conn)
+
+	toolTurn(t, s, true, "whiteboard_capture_snapshot")
+	if err := s.SendContextText("user", "the scene before the result", false); err != nil {
+		t.Fatalf("SendContextText() error = %v", err)
+	}
+	handleServerFrame(t, s, serverFrame(eventResponseCreated, map[string]any{
+		"response": map[string]any{"id": "resp_2", "status": "in_progress"},
+	}))
+	if err := s.SendToolResult("call_1", "whiteboard_capture_snapshot", `{"scene":"board"}`, false); err != nil {
+		t.Fatalf("SendToolResult() error = %v", err)
+	}
+	if err := s.SendContextText("user", "the scene after the result", false); err != nil {
+		t.Fatalf("SendContextText() error = %v", err)
+	}
+
+	handleServerFrame(t, s, responseDoneFrame(responseStatusCompleted, 0))
+	sent := conn.sentEvents()
+	if got := sentTypes(sent); len(got) != 3 || got[2] != "response.create" {
+		t.Fatalf("only the context queued before the result may precede it: %v", got)
+	}
+	if text := itemText(t, sentItem(t, sent[0])); text != "the scene before the result" {
+		t.Fatalf("first item = %q, want the pre-result scene", text)
+	}
+	if output := sentItem(t, sent[1]); output["type"] != "function_call_output" {
+		t.Fatalf("second item must be the tool output: %v", output)
+	}
+	if got := s.totalTextItems(); got != 1 {
+		t.Fatalf("text items = %d, want only the sent pre-result scene", got)
+	}
+
+	// With no response running, the late scene flushes silently after the turn.
+	handleServerFrame(t, s, serverFrame(eventResponseCreated, map[string]any{
+		"response": map[string]any{"id": "resp_3", "status": "in_progress"},
+	}))
+	handleServerFrame(t, s, responseDoneFrame(responseStatusCompleted, 0))
+	sent = conn.sentEvents()
+	if len(sent) != 4 || sent[3]["type"] != "conversation.item.create" {
+		t.Fatalf("the late scene must flush silently after the continuation: %v", sentTypes(sent))
+	}
+	if text := itemText(t, sentItem(t, sent[3])); text != "the scene after the result" {
+		t.Fatalf("late scene = %q", text)
+	}
+	if countSentType(sent, "response.create") != 1 {
+		t.Fatalf("the late scene must not request a response: %v", sent)
+	}
+	if got := s.totalTextItems(); got != 2 {
+		t.Fatalf("text items = %d, want both sent scenes", got)
 	}
 }
 
@@ -1380,5 +1692,247 @@ func TestRealtimeSessionMaxDurationEmitsGoAway(t *testing.T) {
 
 	if !conn.closed {
 		t.Fatal("max duration must close the socket")
+	}
+}
+
+// A normal JSON send carries a write deadline, so a stalled socket cannot
+// block the caller forever.
+func TestRealtimeSessionSendSetsWriteDeadlines(t *testing.T) {
+	prevTimeout := realtimeWriteTimeout
+	realtimeWriteTimeout = time.Minute
+	t.Cleanup(func() { realtimeWriteTimeout = prevTimeout })
+
+	conn := &fakeConn{}
+	s := newTestRealtimeSession(conn)
+
+	before := time.Now()
+	if err := s.SendAudio([]byte{1, 2}); err != nil {
+		t.Fatalf("SendAudio() error = %v", err)
+	}
+
+	deadlines := conn.writeDeadlineList()
+	if len(deadlines) != 1 {
+		t.Fatalf("write deadlines = %d, want one per JSON write", len(deadlines))
+	}
+	if !deadlines[0].After(before) || deadlines[0].After(before.Add(2*realtimeWriteTimeout)) {
+		t.Fatalf("write deadline = %v, want one within %v of the send", deadlines[0], realtimeWriteTimeout)
+	}
+}
+
+// A keepalive ping shares the write mutex with the JSON sends, so it waits for
+// an in-flight send, and carries its own write deadline.
+func TestRealtimeSessionPingIsSerializedWithSendsAndHasADeadline(t *testing.T) {
+	prevTimeout := realtimeWriteTimeout
+	realtimeWriteTimeout = time.Minute
+	t.Cleanup(func() { realtimeWriteTimeout = prevTimeout })
+
+	conn := &fakeConn{
+		writeEntered: make(chan struct{}),
+		writeRelease: make(chan struct{}),
+	}
+	s := newTestRealtimeSession(conn)
+
+	sendDone := make(chan error, 1)
+	go func() { sendDone <- s.SendAudio([]byte{1, 2}) }()
+	select {
+	case <-conn.writeEntered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the JSON send to start")
+	}
+
+	pingDone := make(chan error, 1)
+	go func() { pingDone <- s.writePing() }()
+
+	select {
+	case err := <-pingDone:
+		close(conn.writeRelease)
+		t.Fatalf("ping wrote while a JSON send was in flight: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if got := conn.controlCount(); got != 0 {
+		close(conn.writeRelease)
+		t.Fatalf("control frames = %d while the send is in flight, want none", got)
+	}
+
+	close(conn.writeRelease)
+	if err := <-sendDone; err != nil {
+		t.Fatalf("SendAudio() error = %v", err)
+	}
+	if err := <-pingDone; err != nil {
+		t.Fatalf("writePing() error = %v", err)
+	}
+
+	controls := conn.controlMessages()
+	if len(controls) != 1 || controls[0].messageType != websocket.PingMessage {
+		t.Fatalf("controls = %+v, want one websocket ping", controls)
+	}
+	if remaining := time.Until(controls[0].deadline); remaining <= 0 || remaining > realtimeWriteTimeout {
+		t.Fatalf("ping deadline = %v (remaining %v), want one within %v", controls[0].deadline, remaining, realtimeWriteTimeout)
+	}
+	if deadlines := conn.writeDeadlineList(); len(deadlines) != 2 {
+		t.Fatalf("write deadlines = %d, want one for the send and one for the ping", len(deadlines))
+	}
+}
+
+// A pong extends the read window, so a server reply keeps an otherwise idle
+// socket alive.
+func TestRealtimeSessionPongExtendsReadDeadline(t *testing.T) {
+	prevWindow := realtimeReadWindow
+	realtimeReadWindow = 100 * time.Millisecond
+	t.Cleanup(func() { realtimeReadWindow = prevWindow })
+
+	conn := &fakeConn{}
+	newTestRealtimeSession(conn)
+
+	handler := conn.pongHandlerFunc()
+	if handler == nil {
+		t.Fatal("the session installed no pong handler")
+	}
+	initial := conn.lastReadDeadline()
+	if initial.IsZero() {
+		t.Fatal("the session set no initial read deadline")
+	}
+
+	time.Sleep(5 * time.Millisecond)
+	if err := handler("pong"); err != nil {
+		t.Fatalf("pong handler error = %v", err)
+	}
+	refreshed := conn.lastReadDeadline()
+	if !refreshed.After(initial) {
+		t.Fatalf("read deadline = %v after pong, want it extended past %v", refreshed, initial)
+	}
+	if remaining := time.Until(refreshed); remaining <= 0 || remaining > realtimeReadWindow {
+		t.Fatalf("refreshed read window = %v, want it within %v", remaining, realtimeReadWindow)
+	}
+}
+
+// A failed keepalive ping reports one go_away and closes the socket; the read
+// loop unblocked by the close must not add a second terminal event.
+func TestRealtimeSessionPingFailureEmitsOneGoAway(t *testing.T) {
+	prevPing := realtimePingInterval
+	realtimePingInterval = 10 * time.Millisecond
+	t.Cleanup(func() { realtimePingInterval = prevPing })
+
+	conn := &fakeConn{
+		block:       make(chan struct{}),
+		controlFail: errors.New("ping write failed"),
+	}
+	s := newTestRealtimeSession(conn)
+	s.wg.Add(2)
+	go s.readLoop()
+	go s.keepAlive()
+	t.Cleanup(func() { _ = s.Close() })
+
+	select {
+	case ev := <-s.Events():
+		if ev.Type != insights.RealtimeEventGoAway {
+			t.Fatalf("expected go_away, got %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the go_away event")
+	}
+
+	var rest []insights.RealtimeEvent
+	timeout := time.After(2 * time.Second)
+drain:
+	for {
+		select {
+		case ev, ok := <-s.Events():
+			if !ok {
+				break drain
+			}
+			rest = append(rest, ev)
+		case <-timeout:
+			t.Fatal("timed out waiting for the event stream to close")
+		}
+	}
+	for _, ev := range rest {
+		if ev.Type == insights.RealtimeEventGoAway || ev.Type == insights.RealtimeEventError {
+			t.Fatalf("duplicate terminal event after ping failure: %+v", ev)
+		}
+	}
+	if !conn.isClosed() {
+		t.Fatal("a failed ping must close the socket")
+	}
+	if conn.controlAttemptCount() == 0 {
+		t.Fatal("the keepalive made no ping attempt")
+	}
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+}
+
+// Close stops the keepalive before it returns, and no ping is written after
+// the session closed.
+func TestRealtimeSessionCloseStopsKeepalive(t *testing.T) {
+	prevPing := realtimePingInterval
+	realtimePingInterval = 5 * time.Millisecond
+	t.Cleanup(func() { realtimePingInterval = prevPing })
+
+	conn := &fakeConn{}
+	s := newTestRealtimeSession(conn)
+	s.wg.Add(1)
+	go s.keepAlive()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for conn.controlCount() == 0 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if conn.controlCount() == 0 {
+		t.Fatal("the keepalive sent no ping")
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close() error = %v", err)
+	}
+	after := conn.controlCount()
+	time.Sleep(40 * time.Millisecond)
+	if got := conn.controlCount(); got != after {
+		t.Fatalf("pings after Close = %d, want %d", got, after)
+	}
+	if events := drainRealtimeEvents(t, s.Events()); len(events) != 0 {
+		t.Fatalf("an intentional Close must emit no terminal event: %+v", events)
+	}
+}
+
+// A read timeout racing max duration still emits one go_away and closes the
+// socket.
+func TestRealtimeSessionMaxDurationCoordinatesTerminalEvent(t *testing.T) {
+	conn := &fakeConn{readFail: os.ErrDeadlineExceeded}
+	s := newTestRealtimeSession(conn)
+	s.wg.Add(1)
+	go s.readLoop()
+	go s.supervise(context.Background(), 5*time.Millisecond)
+
+	var events []insights.RealtimeEvent
+	timeout := time.After(2 * time.Second)
+drain:
+	for {
+		select {
+		case ev, ok := <-s.Events():
+			if !ok {
+				break drain
+			}
+			events = append(events, ev)
+		case <-timeout:
+			t.Fatal("timed out waiting for the session events to close")
+		}
+	}
+	s.wg.Wait()
+
+	goAways := 0
+	for _, ev := range events {
+		switch ev.Type {
+		case insights.RealtimeEventGoAway:
+			goAways++
+		case insights.RealtimeEventError:
+			t.Fatalf("a read timeout must not report an error: %+v", ev)
+		}
+	}
+	if goAways != 1 {
+		t.Fatalf("go_away events = %d, want exactly one: %+v", goAways, events)
+	}
+	if !conn.isClosed() {
+		t.Fatal("the terminal event must close the socket")
 	}
 }
