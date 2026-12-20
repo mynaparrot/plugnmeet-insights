@@ -187,6 +187,7 @@ type aiAgentRuntimeState struct {
 	cacheWriteAudioInputTokens uint64
 	cacheWriteImageInputTokens uint64
 	audioMillis                uint64
+	textItems                  uint64
 	// delegationInputTokens and delegationOutputTokens belong to the delegated
 	// text model of a live session, so they never mix with the session tokens.
 	delegationInputTokens  uint32
@@ -247,6 +248,7 @@ type aiAgentLoop struct {
 	session insights.RealtimeSession
 	events  <-chan insights.RealtimeEvent
 	stop    chan struct{}
+	done    chan struct{}
 }
 
 // AIAgent is the visible in-room voice assistant: it joins the LiveKit room as a
@@ -280,7 +282,9 @@ type AIAgent struct {
 	maxAudio           time.Duration
 	// store persists the session telemetry; nil in tests without a store.
 	store *insightsstore.Store
-
+	// persistMu orders telemetry saves, so a running save finishes before Stop's
+	// final one. It is acquired before stateMu, never the other way around.
+	persistMu sync.Mutex
 	// estimateCost prices a telemetry snapshot, so the flush carries the live
 	// cost of the session; nil disables the estimate.
 	estimateCost func(t *insightsstore.AIAgentSessionTelemetry) (tokenCost, avatarCost float64)
@@ -306,6 +310,9 @@ type AIAgent struct {
 	// customProvider names the host's own provider the session runs on, whose
 	// usage has no platform cost; empty for the platform provider.
 	customProvider string
+	// providerType is the realtime provider of the session, so provider-specific
+	// context behavior stays off everywhere else.
+	providerType insights.ProviderType
 
 	// The realtime avatar publishing the lip-synced video of the agent. The
 	// provider bot joins the room as the agent's native twin, so the agent audio
@@ -347,6 +354,9 @@ type AIAgent struct {
 	// pendingThinking defers THINKING until the audio already queued is heard,
 	// so a filler acknowledgement finishes before the status leaves SPEAKING.
 	pendingThinking bool
+	// finalized marks the final snapshot as flushed: usage from a goroutine that
+	// outlived the teardown timeout must not change it or overwrite it.
+	finalized bool
 
 	learnerMu sync.Mutex
 	learner   LearnerIdentity
@@ -362,6 +372,10 @@ type AIAgent struct {
 	redialMu           sync.Mutex
 	consecutiveRedials int
 	sessionOpenedAt    time.Time
+	// redialPending covers everything one go away scheduled: the backoff, the
+	// dial, the retirement of the old session and its drain. Concurrent go aways
+	// coalesce into it instead of redialling the same session twice.
+	redialPending bool
 
 	paused atomic.Bool
 
@@ -621,6 +635,19 @@ func newAIAgentSpeechEvalProvider(args *AIAgentArgs, realtime insights.Provider,
 	})
 }
 
+// reconcileCapabilities drops a capability the registry never registered, so
+// the instruction can never point at a tool the model does not have. Only the
+// AI Chat surface can diverge: the room flag enables it while the tool also
+// needs the chat backend behind it.
+func reconcileCapabilities(caps mcp.RoomCapabilities, registry *mcp.Registry) mcp.RoomCapabilities {
+	if caps.AIChatWrite {
+		if _, ok := registry.Get(mcp.ToolSendAIChatMessage); !ok {
+			caps.AIChatWrite = false
+		}
+	}
+	return caps
+}
+
 // NewAIAgent connects a realtime provider session plus a visible LiveKit
 // participant and starts the agent's loops.
 //
@@ -727,6 +754,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		boundary.DisableSpeechEvaluation = true
 	}
 	registry := mcp.BuildRoomToolRegistry(args.Features, deps)
+	boundary.Capabilities = reconcileCapabilities(boundary.Capabilities, registry)
 
 	// Only the small cached guides are read here: no source is fetched. The
 	// instruction is built once the registry exists, so it carries both the
@@ -1099,6 +1127,7 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		store:              args.Store,
 		estimateCost:       args.EstimateCost,
 		customProvider:     args.CustomProvider,
+		providerType:       args.ProviderType,
 		summarize:          args.Summarize,
 		summarizeWindow:    args.SummarizeWindow,
 		inAudio:            make(chan mediasdk.PCM16Sample, aiAgentInAudioBuffer),
@@ -1339,7 +1368,12 @@ func (a *AIAgent) Stop(reason string) {
 	a.session = nil
 	a.sessionMu.Unlock()
 
-	a.teardown(session)
+	if a.teardown(session) {
+		a.drainRetiredSessionUsage(session)
+	}
+	// The record below is final: usage from a goroutine that outlived the
+	// teardown timeout must not change the counters or overwrite the snapshot.
+	a.finalize()
 	// Flush before logUsage so the stored snapshot matches what is logged.
 	a.persistTelemetry(reason)
 	a.logUsage()
@@ -1355,7 +1389,7 @@ func (a *AIAgent) Stop(reason string) {
 // teardown releases the resources of the session, bounded by
 // aiAgentTeardownTimeout: a wedged SDK, socket or wait group is abandoned instead
 // of blocking the stop of the room.
-func (a *AIAgent) teardown(session insights.RealtimeSession) {
+func (a *AIAgent) teardown(session insights.RealtimeSession) bool {
 	released := make(chan struct{})
 	go func() {
 		defer close(released)
@@ -1390,8 +1424,10 @@ func (a *AIAgent) teardown(session insights.RealtimeSession) {
 
 	select {
 	case <-released:
+		return true
 	case <-time.After(aiAgentTeardownTimeout):
 		a.logger.WithField("timeout", aiAgentTeardownTimeout).Warn("ai agent: teardown timed out, continuing the stop")
+		return false
 	}
 }
 
@@ -1463,6 +1499,12 @@ func (a *AIAgent) AvatarProvider() string { return a.avatarProvider }
 
 func (a *AIAgent) markSpeaking() {
 	a.stateMu.Lock()
+	// STOPPED is terminal: trailing audio must not resurrect SPEAKING or rearm
+	// its fallback.
+	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		a.stateMu.Unlock()
+		return
+	}
 	// A running tool owns the label, so trailing audio only flags the playout:
 	// finishToolCall is what gives way to the next state.
 	toolRunning := a.state.tool != ""
@@ -1672,6 +1714,12 @@ func (a *AIAgent) enterThinking() {
 	}
 
 	a.stateMu.Lock()
+	// STOPPED is terminal: a late thinking report must not resurrect THINKING or
+	// schedule its fallback.
+	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		a.stateMu.Unlock()
+		return
+	}
 	// A running tool owns the status: only finishToolCall gives way to the
 	// answer. It is checked before the playout deferral, otherwise a THINKING
 	// report that arrives while the audio of the tool's turn still plays out
@@ -1745,6 +1793,13 @@ func (a *AIAgent) stopSpeakTimerLocked() {
 
 func (a *AIAgent) setState(state plugnmeet.AIAgentRuntimeState, reason string) {
 	a.stateMu.Lock()
+	// STOPPED is terminal: a loop, tool or redial that outlives the stop must not
+	// publish a live state again.
+	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED &&
+		state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		a.stateMu.Unlock()
+		return
+	}
 	if state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_SPEAKING {
 		a.stopSpeakTimerLocked()
 	}
@@ -1765,6 +1820,13 @@ func (a *AIAgent) setState(state plugnmeet.AIAgentRuntimeState, reason string) {
 
 func (a *AIAgent) setToolState(state plugnmeet.AIAgentRuntimeState, tool string) {
 	a.stateMu.Lock()
+	// STOPPED is terminal: a tool event that outlives the stop must not publish
+	// a live state again.
+	if a.state.state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED &&
+		state != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		a.stateMu.Unlock()
+		return
+	}
 	a.pendingThinking = false
 	changed := a.state.state != state || a.state.tool != tool || a.state.reason != ""
 	a.state.state = state

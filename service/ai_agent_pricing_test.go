@@ -2,12 +2,14 @@ package insightsservice
 
 import (
 	"math"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
+	"github.com/mynaparrot/plugnmeet-insights/providers/xai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
@@ -1640,6 +1642,39 @@ func TestBuildAIAgentSessionUsagesSpeechEvalDefaultModel(t *testing.T) {
 	}
 }
 
+// The examiner option is shared across providers: a configured model wins, the
+// "default" keyword stays the fallback pricing key, and a blank or "none"
+// option falls back to the provider's own default model.
+func TestAIAgentSpeechEvalModelOptionResolution(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider insights.ProviderType
+		options  map[string]interface{}
+		want     string
+	}{
+		{name: "google configured model", provider: insights.ProviderGoogle, options: map[string]interface{}{aiAgentSpeechEvalPricingKey: "gemini-custom"}, want: "gemini-custom"},
+		{name: "google default keyword", provider: insights.ProviderGoogle, options: map[string]interface{}{aiAgentSpeechEvalPricingKey: "default"}, want: "default"},
+		{name: "google blank option", provider: insights.ProviderGoogle, want: google.DefaultSpeechEvalModel},
+		{name: "google none option", provider: insights.ProviderGoogle, options: map[string]interface{}{aiAgentSpeechEvalPricingKey: "none"}, want: google.DefaultSpeechEvalModel},
+		{name: "openai configured model", provider: insights.ProviderOpenAI, options: map[string]interface{}{aiAgentSpeechEvalPricingKey: "gpt-custom"}, want: "gpt-custom"},
+		{name: "openai default keyword", provider: insights.ProviderOpenAI, options: map[string]interface{}{aiAgentSpeechEvalPricingKey: "default"}, want: "default"},
+		{name: "openai blank option", provider: insights.ProviderOpenAI, want: string(openai.DefaultSpeechEvalModel)},
+		{name: "openai none option", provider: insights.ProviderOpenAI, options: map[string]interface{}{aiAgentSpeechEvalPricingKey: "none"}, want: string(openai.DefaultSpeechEvalModel)},
+		{name: "xai configured model", provider: insights.ProviderXAI, options: map[string]interface{}{aiAgentSpeechEvalPricingKey: "grok-custom"}, want: "grok-custom"},
+		{name: "xai default keyword", provider: insights.ProviderXAI, options: map[string]interface{}{aiAgentSpeechEvalPricingKey: "default"}, want: "default"},
+		{name: "xai blank option", provider: insights.ProviderXAI, want: xai.DefaultAuxModel},
+		{name: "xai none option", provider: insights.ProviderXAI, options: map[string]interface{}{aiAgentSpeechEvalPricingKey: "none"}, want: xai.DefaultAuxModel},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := newProviderServicePricingConfig(tt.provider, insights.ServiceTypeAIAgent, tt.options, nil)
+			if got := aiAgentSpeechEvalModel(cfg, testLogger()); got != tt.want {
+				t.Errorf("aiAgentSpeechEvalModel() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // An explicit speech_eval_provider=azure prices the examiner duration at the
 // concrete "azure" key, not at the realtime Google model the session keeps.
 func TestBuildAIAgentSessionUsagesSpeechEvalAzurePricingOverride(t *testing.T) {
@@ -1731,6 +1766,112 @@ func TestBuildAIAgentSessionUsagesVision(t *testing.T) {
 	if got := vision.GetTotalTokensEstimatedCost(); !floatEquals(got, 6) {
 		t.Errorf("vision cost = %v, want the explicit vision_model price 6", got)
 	}
+}
+
+func TestAIAgentVisionPricingKeys(t *testing.T) {
+	log := testLogger()
+
+	t.Run("google and openai keep the baseline key order", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			provider       insights.ProviderType
+			options        map[string]interface{}
+			summarizeModel string
+			want           []string
+		}{
+			{
+				name:     "google defaults",
+				provider: insights.ProviderGoogle,
+				want:     []string{aiAgentVisionPricingKey, "", aiAgentSummarizePricingKey, google.DefaultChatModel, "default"},
+			},
+			{
+				name:           "google configured vision and explicit summary",
+				provider:       insights.ProviderGoogle,
+				options:        map[string]interface{}{"vision_model": "gemini-3.8-flash"},
+				summarizeModel: "gemini-3.1-flash-lite",
+				want:           []string{aiAgentVisionPricingKey, "gemini-3.8-flash", aiAgentSummarizePricingKey, "gemini-3.1-flash-lite", "default"},
+			},
+			{
+				name:     "google configured default keyword",
+				provider: insights.ProviderGoogle,
+				options:  map[string]interface{}{"vision_model": "default"},
+				want:     []string{aiAgentVisionPricingKey, "default", aiAgentSummarizePricingKey, google.DefaultChatModel, "default"},
+			},
+			{
+				name:     "openai defaults",
+				provider: insights.ProviderOpenAI,
+				want:     []string{aiAgentVisionPricingKey, "", aiAgentSummarizePricingKey, openai.DefaultSummarizeModel, "default"},
+			},
+			{
+				name:           "openai configured vision and explicit summary",
+				provider:       insights.ProviderOpenAI,
+				options:        map[string]interface{}{"vision_model": "gpt-5.4-mini"},
+				summarizeModel: "gpt-5.4",
+				want:           []string{aiAgentVisionPricingKey, "gpt-5.4-mini", aiAgentSummarizePricingKey, "gpt-5.4", "default"},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := newProviderServicePricingConfig(tt.provider, insights.ServiceTypeAIAgent, tt.options, nil)
+				if got := aiAgentVisionPricingKeys(cfg, tt.summarizeModel, log); !slices.Equal(got, tt.want) {
+					t.Errorf("aiAgentVisionPricingKeys() = %v, want %v", got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("xai adds the effective vision model without duplicates", func(t *testing.T) {
+		tests := []struct {
+			name           string
+			options        map[string]interface{}
+			summarizeModel string
+			want           []string
+		}{
+			{
+				name:           "the default model is appended",
+				summarizeModel: "grok-summary",
+				want:           []string{aiAgentVisionPricingKey, "", aiAgentSummarizePricingKey, "grok-summary", xai.DefaultAuxModel, "default"},
+			},
+			{
+				name:    "the default model is not duplicated",
+				options: map[string]interface{}{"vision_model": "default"},
+				want:    []string{aiAgentVisionPricingKey, "default", aiAgentSummarizePricingKey, xai.DefaultAuxModel, "default"},
+			},
+			{
+				name:    "the configured concrete model is not duplicated",
+				options: map[string]interface{}{"vision_model": "grok-vision"},
+				want:    []string{aiAgentVisionPricingKey, "grok-vision", aiAgentSummarizePricingKey, xai.DefaultAuxModel, "default"},
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, tt.options, nil)
+				if got := aiAgentVisionPricingKeys(cfg, tt.summarizeModel, log); !slices.Equal(got, tt.want) {
+					t.Errorf("aiAgentVisionPricingKeys() = %v, want %v", got, tt.want)
+				}
+			})
+		}
+	})
+
+	t.Run("xai default and custom vision model pricing", func(t *testing.T) {
+		telemetry := &insightsstore.AIAgentSessionTelemetry{VisionInputTokens: 1000000, VisionOutputTokens: 500000}
+
+		defaultCfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			xai.DefaultAuxModel: {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 6},
+		})
+		vision := BuildAIAgentSessionUsages(defaultCfg, telemetry, 0, 0, "grok-summary", log)[aiAgentUsageKeyVision]
+		if got := vision.GetTotalTokensEstimatedCost(); !floatEquals(got, 5) {
+			t.Errorf("default vision model cost = %v, want 5", got)
+		}
+
+		customCfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent,
+			map[string]interface{}{"vision_model": "grok-vision"},
+			map[string]insights.ModelPricing{"grok-vision": {InputPricePerMillionTokens: 3, OutputPricePerMillionTokens: 7}})
+		vision = BuildAIAgentSessionUsages(customCfg, telemetry, 0, 0, "", log)[aiAgentUsageKeyVision]
+		if got := vision.GetTotalTokensEstimatedCost(); !floatEquals(got, 6.5) {
+			t.Errorf("configured vision model cost = %v, want 6.5", got)
+		}
+	})
 }
 
 // A deployment that prices only the concrete models the provider runs, without
@@ -2020,5 +2161,456 @@ func TestBuildAIAgentSessionUsagesOmitsUnusedRoles(t *testing.T) {
 	}
 	if _, ok := usages[aiAgentUsageKeyVision]; ok {
 		t.Error("a session without image reading must not carry a vision entry")
+	}
+}
+
+// The xai session runs its configured Grok Voice model and is billed per minute
+// of connected time: its duration prices through the realtime role.
+func TestAIAgentXAISessionModelAndMinutePricing(t *testing.T) {
+	log := testLogger()
+
+	t.Run("session model resolution", func(t *testing.T) {
+		tests := []struct {
+			name    string
+			options map[string]interface{}
+			want    string
+		}{
+			{name: "no model option uses the default model", want: xai.DefaultRealtimeModel},
+			{name: "a default option uses the default model", options: map[string]interface{}{"realtime_model": "default"}, want: xai.DefaultRealtimeModel},
+			{name: "a configured realtime model is executed and priced", options: map[string]interface{}{"realtime_model": "grok-voice-2.0"}, want: "grok-voice-2.0"},
+			{name: "a configured generic model is executed and priced", options: map[string]interface{}{"model": "grok-voice-2.0"}, want: "grok-voice-2.0"},
+			{name: "a live model option does not change the model", options: map[string]interface{}{"live_model": "grok-voice-latest"}, want: xai.DefaultRealtimeModel},
+			{
+				name:    "the realtime model wins over the generic and live options",
+				options: map[string]interface{}{"live_model": "grok-voice-latest", "realtime_model": "grok-voice-2.0", "model": "grok-voice-1.0"},
+				want:    "grok-voice-2.0",
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, tt.options, nil)
+				_, service, err := cfg.GetProviderAccountForService(insights.ServiceTypeAIAgent)
+				if err != nil {
+					t.Fatalf("GetProviderAccountForService() error = %v", err)
+				}
+
+				if got := aiAgentSessionModel(service); got != tt.want {
+					t.Errorf("session model = %q, want %q", got, tt.want)
+				}
+				if got := EffectiveModel(cfg, insights.ServiceTypeAIAgent, aiAgentLivePricingKey); got != tt.want {
+					t.Errorf("live pricing model = %q, want %q", got, tt.want)
+				}
+				if got := EffectiveModel(cfg, insights.ServiceTypeAIAgent, aiAgentRealtimePricingKey); got != tt.want {
+					t.Errorf("realtime pricing model = %q, want %q", got, tt.want)
+				}
+				if got := aiAgentRealtimeModel(cfg); got != tt.want {
+					t.Errorf("priced model = %q, want the session model %q", got, tt.want)
+				}
+			})
+		}
+
+		// The realtime role is configurable while every auxiliary role defaults
+		// to grok-4.7; an explicit option still wins.
+		service := &insights.ServiceConfig{Provider: insights.ProviderXAI}
+		for _, role := range []string{aiAgentSummarizePricingKey, aiAgentSpeechEvalPricingKey, aiAgentVisionPricingKey} {
+			if got := EffectiveModel(newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, nil), insights.ServiceTypeAIAgent, role); got != xai.DefaultAuxModel {
+				t.Errorf("%s pricing model = %q, want the xai default %q", role, got, xai.DefaultAuxModel)
+			}
+			if got := EffectiveModel(newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, map[string]interface{}{role: "default"}, nil), insights.ServiceTypeAIAgent, role); got != xai.DefaultAuxModel {
+				t.Errorf("%s default keyword pricing model = %q, want %q", role, got, xai.DefaultAuxModel)
+			}
+			if got := EffectiveModel(newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, map[string]interface{}{role: "configured-model"}, nil), insights.ServiceTypeAIAgent, role); got != "configured-model" {
+				t.Errorf("%s configured pricing model = %q, want the configured model", role, got)
+			}
+		}
+		if model := aiAgentSessionModel(service); model != xai.DefaultRealtimeModel {
+			t.Errorf("session model = %q, want %q", model, xai.DefaultRealtimeModel)
+		}
+	})
+
+	t.Run("auxiliary token pricing", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			"grok-4.7":          {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 2},
+			"summarize_model":   {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 2},
+			"speech_eval_model": {InputPricePerMillionTokens: 3, AudioInputPricePerMillionTokens: 5, OutputPricePerMillionTokens: 4},
+			"vision_model":      {InputPricePerMillionTokens: 6, OutputPricePerMillionTokens: 7},
+			"default":           {InputPricePerMillionTokens: 9, OutputPricePerMillionTokens: 9},
+		})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{
+			SummaryInputTokens:         1000000,
+			SummaryOutputTokens:        500000,
+			SpeechEvalInputTokens:      1000000,
+			SpeechEvalAudioInputTokens: 500000,
+			SpeechEvalOutputTokens:     500000,
+			VisionInputTokens:          1000000,
+			VisionOutputTokens:         500000,
+		}
+		usages := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)
+		if got := usages[aiAgentUsageKeySummary].GetTotalTokensEstimatedCost(); !floatEquals(got, 2) {
+			t.Errorf("summary cost = %v, want 2", got)
+		}
+		if got := usages[aiAgentUsageKeySpeechEval].GetTotalTokensEstimatedCost(); !floatEquals(got, 6) {
+			t.Errorf("speech eval cost = %v, want 6", got)
+		}
+		if got := usages[aiAgentUsageKeyVision].GetTotalTokensEstimatedCost(); !floatEquals(got, 9.5) {
+			t.Errorf("vision cost = %v, want 9.5", got)
+		}
+
+		// The concrete grok-4.7 model name prices every auxiliary role too.
+		modelCfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			xai.DefaultAuxModel: {InputPricePerMillionTokens: 1, OutputPricePerMillionTokens: 3},
+		})
+		modelUsages := BuildAIAgentSessionUsages(modelCfg, &insightsstore.AIAgentSessionTelemetry{
+			SummaryInputTokens:  1000000,
+			SummaryOutputTokens: 500000,
+			VisionInputTokens:   1000000,
+			VisionOutputTokens:  500000,
+		}, 0, 0, "", log)
+		if got := modelUsages[aiAgentUsageKeySummary].GetTotalTokensEstimatedCost(); !floatEquals(got, 2.5) {
+			t.Errorf("summary cost at the model name = %v, want 2.5", got)
+		}
+		if got := modelUsages[aiAgentUsageKeyVision].GetTotalTokensEstimatedCost(); !floatEquals(got, 2.5) {
+			t.Errorf("vision cost at the model name = %v, want 2.5", got)
+		}
+	})
+
+	t.Run("minute pricing", func(t *testing.T) {
+		pricing := map[string]insights.ModelPricing{
+			"realtime_model": {PricePerMinute: 0.08},
+			"default":        {PricePerMinute: 9},
+		}
+		cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, pricing)
+
+		session := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: 60000}, 0, 0, "", log)[aiAgentUsageKeySession]
+		if session == nil {
+			t.Fatal("the session usage is missing")
+		}
+		if got := session.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.08) {
+			t.Errorf("one minute costs %v, want the configured 0.08", got)
+		}
+		if got := session.GetBreakdown()["audio_millis"]; got != 60000 {
+			t.Errorf("audio_millis breakdown = %d, want 60000", got)
+		}
+
+		// The end-of-session metadata prices the same duration the same way.
+		metadata := BuildAIAgentUsageMetadata(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: 30000}, 0, 0, "", nil, log)
+		if got := metadata.GetTokenUsage().GetTotalTokensEstimatedCost(); !floatEquals(got, 0.04) {
+			t.Errorf("half a minute costs %v, want 0.04", got)
+		}
+		if got := metadata.GetTokenUsage().GetPromptTokens(); got != 0 {
+			t.Errorf("prompt tokens = %d, want none for a duration-priced session", got)
+		}
+	})
+
+	t.Run("the default model name prices the role", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			xai.DefaultRealtimeModel: {PricePerMinute: 0.08},
+			"default":                {PricePerMinute: 9},
+		})
+
+		session := BuildAIAgentSessionUsages(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: 60000}, 0, 0, "", log)[aiAgentUsageKeySession]
+		if session == nil {
+			t.Fatal("the session usage is missing")
+		}
+		if got := session.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.08) {
+			t.Errorf("session cost = %v, want the resolved model rate 0.08", got)
+		}
+	})
+}
+
+// Ordinary text items are priced at the same realtime/live role and concrete
+// model keys as the per-minute rate, and the fee is added exactly once to every
+// total while prompt and completion costs stay token-only.
+func TestAIAgentTextItemPricing(t *testing.T) {
+	log := testLogger()
+
+	t.Run("duration and items across all totals", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			"realtime_model": {PricePerMinute: 0.08, PricePerTextItem: 0.004},
+			"default":        {PricePerMinute: 9, PricePerTextItem: 9},
+		})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{AudioMillis: 60000, TextItems: 5}
+
+		session := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySession]
+		if session == nil {
+			t.Fatal("the session usage is missing")
+		}
+		// 60000 ms at 0.08/min = 0.08, 5 items at 0.004 = 0.02.
+		if got := session.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.10) {
+			t.Errorf("session total cost = %v, want 0.10", got)
+		}
+		if session.PromptTokensEstimatedCost != nil || session.CompletionTokensEstimatedCost != nil {
+			t.Errorf("a duration session must keep prompt/completion costs token-only: %+v", session)
+		}
+		if got := session.GetBreakdown()["audio_millis"]; got != 60000 {
+			t.Errorf("audio_millis = %d, want 60000", got)
+		}
+		if got := session.GetBreakdown()["text_items"]; got != 5 {
+			t.Errorf("text_items = %d, want 5", got)
+		}
+		if got := session.GetBreakdown()["text_items_cost_micros"]; got != 20000 {
+			t.Errorf("text_items_cost_micros = %d, want 20000", got)
+		}
+
+		metadata := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+		if got := metadata.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.10) {
+			t.Errorf("metadata total cost = %v, want 0.10", got)
+		}
+		if metadata.GetPromptTokens() != 0 || metadata.GetCompletionTokens() != 0 {
+			t.Errorf("items must not change token counts: %+v", metadata)
+		}
+		if got := metadata.GetBreakdown()["text_items"]; got != 5 {
+			t.Errorf("metadata text_items = %d, want 5", got)
+		}
+		if got := metadata.GetBreakdown()["text_items_cost_micros"]; got != 20000 {
+			t.Errorf("metadata text_items_cost_micros = %d, want 20000", got)
+		}
+
+		tokenCost, avatarCost := EstimateAIAgentLiveCost(cfg, telemetry, log)
+		if !floatEquals(tokenCost, 0.10) || avatarCost != 0 {
+			t.Errorf("live cost = (%v, %v), want (0.10, 0)", tokenCost, avatarCost)
+		}
+	})
+
+	t.Run("token-based session keeps prompt and completion token-only", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			"realtime_model": {InputPricePerMillionTokens: 2, OutputPricePerMillionTokens: 4, PricePerTextItem: 0.004},
+		})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{InputTokens: 1000, OutputTokens: 500, TextItems: 3}
+
+		session := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySession]
+		if session == nil {
+			t.Fatal("the session usage is missing")
+		}
+		if got := session.GetPromptTokensEstimatedCost(); !floatEquals(got, 0.002) {
+			t.Errorf("prompt cost = %v, want 0.002", got)
+		}
+		if got := session.GetCompletionTokensEstimatedCost(); !floatEquals(got, 0.002) {
+			t.Errorf("completion cost = %v, want 0.002", got)
+		}
+		// 0.002 + 0.002 + 3*0.004 = 0.016.
+		if got := session.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.016) {
+			t.Errorf("session total cost = %v, want 0.016", got)
+		}
+		if got := session.GetBreakdown()["text_items"]; got != 3 {
+			t.Errorf("text_items = %d, want 3", got)
+		}
+		if got := session.GetBreakdown()["text_items_cost_micros"]; got != 12000 {
+			t.Errorf("text_items_cost_micros = %d, want 12000", got)
+		}
+
+		metadata := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+		if got := metadata.GetPromptTokensEstimatedCost(); !floatEquals(got, 0.002) {
+			t.Errorf("metadata prompt cost = %v, want 0.002", got)
+		}
+		if got := metadata.GetCompletionTokensEstimatedCost(); !floatEquals(got, 0.002) {
+			t.Errorf("metadata completion cost = %v, want 0.002", got)
+		}
+		if got := metadata.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.016) {
+			t.Errorf("metadata total cost = %v, want 0.016", got)
+		}
+		if got := metadata.GetTotalTokens(); got != 1500 {
+			t.Errorf("metadata total tokens = %d, want 1500", got)
+		}
+		if tokenCost, _ := EstimateAIAgentLiveCost(cfg, telemetry, log); !floatEquals(tokenCost, 0.016) {
+			t.Errorf("live cost = %v, want 0.016", tokenCost)
+		}
+	})
+
+	t.Run("missing rate leaves the item cost zero", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			"realtime_model": {PricePerMinute: 0.08},
+		})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{AudioMillis: 60000, TextItems: 5}
+
+		session := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySession]
+		if session == nil {
+			t.Fatal("the session usage is missing")
+		}
+		if got := session.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.08) {
+			t.Errorf("session total cost = %v, want 0.08", got)
+		}
+		if got := session.GetBreakdown()["text_items"]; got != 5 {
+			t.Errorf("text_items = %d, want 5", got)
+		}
+		if got := session.GetBreakdown()["text_items_cost_micros"]; got != 0 {
+			t.Errorf("text_items_cost_micros = %d, want 0", got)
+		}
+
+		metadata := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+		if got := metadata.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.08) {
+			t.Errorf("metadata total cost = %v, want 0.08", got)
+		}
+		if tokenCost, _ := EstimateAIAgentLiveCost(cfg, telemetry, log); !floatEquals(tokenCost, 0.08) {
+			t.Errorf("live cost = %v, want 0.08", tokenCost)
+		}
+	})
+
+	t.Run("role and concrete model keys resolve the item rate", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			options      map[string]interface{}
+			pricing      map[string]insights.ModelPricing
+			wantItemCost float64
+		}{
+			{
+				name:         "realtime_model role",
+				pricing:      map[string]insights.ModelPricing{"realtime_model": {PricePerMinute: 0.08, PricePerTextItem: 0.004}},
+				wantItemCost: 0.02,
+			},
+			{
+				name:         "live_model role",
+				pricing:      map[string]insights.ModelPricing{"live_model": {PricePerMinute: 0.08, PricePerTextItem: 0.005}},
+				wantItemCost: 0.025,
+			},
+			{
+				name:         "concrete model name",
+				pricing:      map[string]insights.ModelPricing{xai.DefaultRealtimeModel: {PricePerMinute: 0.08, PricePerTextItem: 0.006}},
+				wantItemCost: 0.03,
+			},
+			{
+				name:         "default fallback",
+				pricing:      map[string]insights.ModelPricing{"default": {PricePerTextItem: 0.001}},
+				wantItemCost: 0.005,
+			},
+		}
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, tt.options, tt.pricing)
+				telemetry := &insightsstore.AIAgentSessionTelemetry{AudioMillis: 60000, TextItems: 5}
+				usages := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)
+				session := usages[aiAgentUsageKeySession]
+				if session == nil {
+					t.Fatal("the session usage is missing")
+				}
+				wantTotal := 0.08 + tt.wantItemCost
+				if _, ok := tt.pricing["default"]; ok && len(tt.pricing) == 1 {
+					wantTotal = tt.wantItemCost
+				}
+				if got := session.GetTotalTokensEstimatedCost(); !floatEquals(got, wantTotal) {
+					t.Errorf("session total cost = %v, want %v", got, wantTotal)
+				}
+				if got := session.GetBreakdown()["text_items_cost_micros"]; got != int64(math.Round(tt.wantItemCost*1000000)) {
+					t.Errorf("text_items_cost_micros = %d, want %d", got, int64(math.Round(tt.wantItemCost*1000000)))
+				}
+				metadata := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+				if got := metadata.GetTotalTokensEstimatedCost(); !floatEquals(got, wantTotal) {
+					t.Errorf("metadata total cost = %v, want %v", got, wantTotal)
+				}
+			})
+		}
+	})
+
+	t.Run("custom provider keeps usage but zero platform cost", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			"realtime_model": {PricePerMinute: 0.08, PricePerTextItem: 0.004},
+		})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{AudioMillis: 60000, TextItems: 5, CustomProvider: "xai"}
+
+		session := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySession]
+		if session == nil {
+			t.Fatal("the session usage is missing")
+		}
+		if !aiAgentUsageCostsAreOmitted(session) {
+			t.Errorf("a custom provider session must carry no cost: %+v", session)
+		}
+		if got := session.GetBreakdown()["text_items"]; got != 5 {
+			t.Errorf("text_items = %d, want the retained usage 5", got)
+		}
+		if got, ok := session.GetBreakdown()["text_items_cost_micros"]; !ok || got != 0 {
+			t.Errorf("text_items_cost_micros = (%d, %v), want a zero cost component", got, ok)
+		}
+
+		metadata := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+		if !aiAgentUsageCostsAreOmitted(metadata) {
+			t.Errorf("custom provider metadata must carry no cost: %+v", metadata)
+		}
+		if got := metadata.GetBreakdown()["text_items"]; got != 5 {
+			t.Errorf("metadata text_items = %d, want 5", got)
+		}
+		if got := metadata.GetBreakdown()["custom_provider_xai"]; got != 1 {
+			t.Errorf("custom_provider_xai = %d, want 1", got)
+		}
+		if tokenCost, avatarCost := EstimateAIAgentLiveCost(cfg, telemetry, log); tokenCost != 0 || avatarCost != 0 {
+			t.Errorf("custom provider live cost = (%v, %v), want none", tokenCost, avatarCost)
+		}
+	})
+
+	t.Run("zero items keep the legacy breakdown", func(t *testing.T) {
+		cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+			"realtime_model": {PricePerMinute: 0.08, PricePerTextItem: 0.004},
+		})
+		telemetry := &insightsstore.AIAgentSessionTelemetry{AudioMillis: 60000}
+
+		session := BuildAIAgentSessionUsages(cfg, telemetry, 0, 0, "", log)[aiAgentUsageKeySession]
+		if session == nil {
+			t.Fatal("the session usage is missing")
+		}
+		if got := session.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.08) {
+			t.Errorf("session total cost = %v, want 0.08", got)
+		}
+		for _, key := range []string{"text_items", "text_items_cost_micros"} {
+			if _, ok := session.GetBreakdown()[key]; ok {
+				t.Errorf("zero items must not add %q: %v", key, session.GetBreakdown())
+			}
+		}
+		metadata := BuildAIAgentUsageMetadata(cfg, telemetry, 0, 0, "", nil, log).GetTokenUsage()
+		for _, key := range []string{"text_items", "text_items_cost_micros"} {
+			if _, ok := metadata.GetBreakdown()[key]; ok {
+				t.Errorf("zero items must not add %q to metadata: %v", key, metadata.GetBreakdown())
+			}
+		}
+	})
+}
+
+// The artifact keeps the item breakdown through protojson and an old artifact
+// JSON without the new keys still decodes; no protocol change is involved.
+func TestAIAgentTextItemArtifactRoundTrip(t *testing.T) {
+	cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+		"realtime_model": {PricePerMinute: 0.08, PricePerTextItem: 0.004},
+	})
+	metadata := BuildAIAgentUsageMetadata(cfg, &insightsstore.AIAgentSessionTelemetry{AudioMillis: 60000, TextItems: 5}, 0, 0, "", nil, testLogger())
+
+	content, err := protojson.MarshalOptions{UseProtoNames: true}.Marshal(metadata)
+	if err != nil {
+		t.Fatalf("marshal metadata: %v", err)
+	}
+	if !strings.Contains(string(content), `"text_items"`) || !strings.Contains(string(content), `"text_items_cost_micros"`) {
+		t.Fatalf("artifact JSON lost the item breakdown: %s", content)
+	}
+
+	decoded := new(plugnmeet.RoomArtifactMetadata)
+	if err := protojson.Unmarshal(content, decoded); err != nil {
+		t.Fatalf("unmarshal metadata: %v", err)
+	}
+	usage := decoded.GetTokenUsage()
+	if got := usage.GetBreakdown()["text_items"]; got != 5 {
+		t.Errorf("decoded text_items = %d, want 5", got)
+	}
+	if got := usage.GetBreakdown()["text_items_cost_micros"]; got != 20000 {
+		t.Errorf("decoded text_items_cost_micros = %d, want 20000", got)
+	}
+	if got := usage.GetBreakdown()["audio_millis"]; got != 60000 {
+		t.Errorf("decoded audio_millis = %d, want 60000", got)
+	}
+	if got := usage.GetTotalTokensEstimatedCost(); !floatEquals(got, 0.10) {
+		t.Errorf("decoded total cost = %v, want 0.10", got)
+	}
+
+	// An artifact stored before the item breakdown still decodes and reads zero.
+	oldJSON := []byte(`{"token_usage":{"total_tokens":0,"breakdown":{"audio_millis":"60000"},"total_tokens_estimated_cost":0.08}}`)
+	legacy := new(plugnmeet.RoomArtifactMetadata)
+	if err := protojson.Unmarshal(oldJSON, legacy); err != nil {
+		t.Fatalf("old artifact JSON must remain valid: %v", err)
+	}
+	if got := legacy.GetTokenUsage().GetBreakdown()["audio_millis"]; got != 60000 {
+		t.Errorf("legacy audio_millis = %d, want 60000", got)
+	}
+	if _, ok := legacy.GetTokenUsage().GetBreakdown()["text_items"]; ok {
+		t.Error("a legacy artifact must not invent a text_items key")
+	}
+	if got := legacy.GetTokenUsage().GetBreakdown()["text_items"]; got != 0 {
+		t.Errorf("a legacy artifact text_items = %d, want zero", got)
 	}
 }

@@ -310,6 +310,24 @@ func TestResolveAIAgentSummarizeModel(t *testing.T) {
 	if got := ResolveAIAgentSummarizeModel(cfg); got != "" {
 		t.Errorf("model = %q, want none without the ai_agent service", got)
 	}
+
+	// xAI follows the same option-only rule as every other provider: without a
+	// configured summarize_model there is no synthesis, and an explicit model is
+	// returned as configured.
+	for _, provider := range []insights.ProviderType{insights.ProviderGoogle, insights.ProviderOpenAI, insights.ProviderXAI} {
+		omitted := &insights.InsightsConfig{Services: map[insights.ServiceType]*insights.ServiceConfig{
+			insights.ServiceTypeAIAgent: service(provider, ""),
+		}}
+		if got := ResolveAIAgentSummarizeModel(omitted); got != "" {
+			t.Errorf("%s omitted summarize_model = %q, want none", provider, got)
+		}
+	}
+	xaiCfg := &insights.InsightsConfig{Services: map[insights.ServiceType]*insights.ServiceConfig{
+		insights.ServiceTypeAIAgent: service(insights.ProviderXAI, "grok-4.7"),
+	}}
+	if got := ResolveAIAgentSummarizeModel(xaiCfg); got != "grok-4.7" {
+		t.Errorf("model = %q, want the configured xai summarize model", got)
+	}
 }
 
 // TestMergeAIAgentUserInfo locks in that a later partial lookup never erases a

@@ -194,6 +194,7 @@ func TestAIAgentSessionTelemetryRoundTrip(t *testing.T) {
 		InputTokens:            1234,
 		OutputTokens:           567,
 		AudioMillis:            42000,
+		TextItems:              12,
 		ToolsUsed:              map[string]int{"whiteboard_write_content": 3},
 		Transcript: []AISessionTranscriptTurn{
 			{Role: "participant", Text: "what is a quarter"},
@@ -230,6 +231,28 @@ func TestAIAgentSessionTelemetryRoundTrip(t *testing.T) {
 	}
 	if got, _ := s.GetAIAgentSessionTelemetry(ctx, "room-other"); got != nil {
 		t.Error("another room must not see the telemetry")
+	}
+}
+
+// A telemetry record stored before text_items existed decodes with the count
+// at zero instead of failing the read.
+func TestAIAgentSessionTelemetryLegacyWithoutTextItems(t *testing.T) {
+	s, rc := newMCPTestService(t)
+	ctx := context.Background()
+
+	legacy := `{"session_id":"session-legacy","audio_millis":42000,"turns_count":2}`
+	if err := rc.Set(ctx, aiAgentTelemetryKey("room-legacy"), legacy, s.defaultTTL).Err(); err != nil {
+		t.Fatal(err)
+	}
+	telemetry, err := s.GetAIAgentSessionTelemetry(ctx, "room-legacy")
+	if err != nil || telemetry == nil {
+		t.Fatalf("legacy telemetry = %+v (err %v), want a readable record", telemetry, err)
+	}
+	if telemetry.SessionID != "session-legacy" || telemetry.AudioMillis != 42000 || telemetry.TurnsCount != 2 {
+		t.Errorf("legacy telemetry = %+v, want the stored counters", telemetry)
+	}
+	if telemetry.TextItems != 0 {
+		t.Errorf("legacy TextItems = %d, want zero", telemetry.TextItems)
 	}
 }
 

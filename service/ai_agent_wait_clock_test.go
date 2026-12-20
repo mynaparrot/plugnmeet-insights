@@ -1160,6 +1160,101 @@ func TestManageUserWaitClockToolInput(t *testing.T) {
 	}
 }
 
+// xAI only delivers a passive note once the response in flight is over, so the wait clock note would land stale at
+// the end of the participant's own turn: the speech start still re-paces the clock, it only injects nothing.
+func TestAIAgentXAIWaitClockSpeechStartKeepsTheStateWithoutThePassiveNote(t *testing.T) {
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.ProviderType = insights.ProviderXAI
+	})
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+	env.agent.waitClock.mu.Lock()
+	armedAt := env.agent.waitClock.armedAt
+	env.agent.waitClock.mu.Unlock()
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventInterrupted})
+	waitFor(t, func() bool {
+		return env.agent.participantAudioActive.Load()
+	}, "the participant speech start")
+	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING, "listening while the participant speaks")
+
+	if hasWaitClockContext(env, "Active wait clock") {
+		t.Fatalf("the passive wait clock note reached xAI: %v", env.session.Contexts())
+	}
+	env.agent.waitClock.mu.Lock()
+	rearmedAt, pending := env.agent.waitClock.armedAt, env.agent.waitClock.timer != nil
+	idle, deferrals := env.agent.waitClock.consecutiveIdle, env.agent.waitClock.speechDeferrals
+	modelWait, started := env.agent.waitClock.modelWait, env.agent.waitClock.conversationStarted
+	env.agent.waitClock.mu.Unlock()
+	if !rearmedAt.After(armedAt) || !pending {
+		t.Fatalf("the speech start did not postpone the armed check-in: armed at %s, pending = %t", rearmedAt, pending)
+	}
+	if idle != 0 || deferrals != 0 {
+		t.Fatalf("the speech start left idle=%d deferrals=%d, want both reset", idle, deferrals)
+	}
+	if modelWait != 4*time.Second {
+		t.Fatalf("the speech start changed the arm wait to %s, want the greeting_reply wait", modelWait)
+	}
+	if !started {
+		t.Fatal("the speech start did not record the conversation as started")
+	}
+}
+
+// The triggered check-in is a prompt the model has to answer, so xAI keeps it: only the passive speech note is dropped.
+func TestAIAgentXAIWaitClockCheckInStillFires(t *testing.T) {
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.ProviderType = insights.ProviderXAI
+	})
+	t.Cleanup(env.agent.stopWaitClockTimers)
+
+	pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+		`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+	finishTurn(t, env)
+	waitForClockArmed(t, env.agent)
+
+	env.agent.disarmWaitClockTimer()
+	env.agent.onWaitClockFired()
+	if !hasWaitClockContext(env, "expected wait time") || !hasWaitClockContext(env, "manage_user_wait_clock") {
+		t.Fatalf("xAI lost the triggered check-in: %v", env.session.Contexts())
+	}
+}
+
+// Every other provider keeps the passive note on participant speech, so the pacing advice reaches the model with
+// the participant's words.
+func TestAIAgentWaitClockSpeechStartSendsThePassiveNote(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider insights.ProviderType
+	}{
+		{name: "default"},
+		{name: "gemini", provider: insights.ProviderGoogle},
+		{name: "openai", provider: insights.ProviderOpenAI},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+				args.ProviderType = tt.provider
+			})
+			t.Cleanup(env.agent.stopWaitClockTimers)
+
+			pushToolCall(t, env, "call-1", mcp.ToolManageUserWaitClock,
+				`{"action":"set","expected_user_wait_seconds":4,"reason":"greeting_reply"}`)
+			finishTurn(t, env)
+			waitForClockArmed(t, env.agent)
+
+			env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventInterrupted})
+			waitFor(t, func() bool {
+				return hasWaitClockContext(env, "Active wait clock")
+			}, "the passive wait clock note on participant speech")
+		})
+	}
+}
+
 // assertNoOpeningGreeting fails when either greeting prompt reached the provider.
 func assertNoOpeningGreeting(t *testing.T, env *agentTestEnv) {
 	t.Helper()

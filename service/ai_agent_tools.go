@@ -14,6 +14,7 @@ import (
 
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	"github.com/mynaparrot/plugnmeet-insights/providers/xai"
 )
 
 // aiAgentLogPayloadRunes bounds the tool arguments and output written to the debug log.
@@ -202,8 +203,11 @@ func (a *AIAgent) deliverWhiteboardScene(session insights.RealtimeSession, msg *
 			a.logContextSkipped("whiteboard_scene", "tool_result_carries_scene")
 			return nil
 		}
+		if err := session.SendImage("image/webp", msg.GetWebpImage(), untrustedWhiteboardImageCaption); err != nil {
+			return err
+		}
 		a.logContextInjected("whiteboard_scene", len(untrustedWhiteboardImageCaption), false, len(msg.GetWebpImage()))
-		return session.SendImage("image/webp", msg.GetWebpImage(), untrustedWhiteboardImageCaption)
+		return nil
 	}
 
 	caption := WrapUntrustedCanvasContext(msg.GetReason(), msg.GetSceneGraphJson(), nil)
@@ -216,8 +220,19 @@ func (a *AIAgent) deliverWhiteboardScene(session insights.RealtimeSession, msg *
 		// would have to guess ids and coordinates from pixels.
 		caption += "\n\nNote: this snapshot arrived without element metadata, so element ids, text, and exact coordinates are unknown. Do not guess coordinates; call whiteboard_capture_snapshot with include_image=false first."
 	}
-	a.logContextInjected("whiteboard_scene", len(caption), false, len(msg.GetWebpImage()))
-	return session.SendImage("image/webp", msg.GetWebpImage(), caption)
+	err := session.SendImage("image/webp", msg.GetWebpImage(), caption)
+	if err == nil {
+		a.logContextInjected("whiteboard_scene", len(caption), false, len(msg.GetWebpImage()))
+		return nil
+	}
+	// xAI rejects image input explicitly. Without scene metadata there is no
+	// usable fallback, so the original error stands; otherwise the same caption
+	// carries the scene as text.
+	if !errors.Is(err, xai.ErrImageNotSupported) || !hasSceneGraph {
+		return err
+	}
+	a.logContextInjected("whiteboard_scene", len(caption), false, 0)
+	return session.SendContextText("user", caption, false)
 }
 
 // beginCaptureToolCall registers a whiteboard_capture_snapshot call before it

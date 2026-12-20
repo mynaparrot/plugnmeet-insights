@@ -4,6 +4,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
+	"github.com/mynaparrot/plugnmeet-insights/providers/xai"
 )
 
 // EffectiveModel returns the model a role of a service actually runs: the
@@ -84,6 +85,19 @@ func builtInModel(service *insights.ServiceConfig, serviceType insights.ServiceT
 				return openai.DefaultSummarizeModel
 			case aiAgentSpeechEvalPricingKey:
 				return openai.DefaultSpeechEvalModel
+			}
+		}
+	case insights.ProviderXAI:
+		if serviceType == insights.ServiceTypeAIAgent {
+			switch roleKey {
+			case aiAgentRealtimePricingKey, aiAgentLivePricingKey:
+				return xai.ResolveRealtimeModel(service)
+			case aiAgentSummarizePricingKey:
+				return xai.ResolveSummarizeModel(service)
+			case aiAgentSpeechEvalPricingKey:
+				return xai.ResolveSpeechEvalModel(service)
+			case aiAgentVisionPricingKey:
+				return xai.ResolveVisionModel(service)
 			}
 		}
 	}

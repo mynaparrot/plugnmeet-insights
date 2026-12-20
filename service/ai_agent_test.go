@@ -24,6 +24,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights/mcp"
 	avatarservice "github.com/mynaparrot/plugnmeet-insights/providers/avatar"
 	"github.com/mynaparrot/plugnmeet-insights/providers/fake"
+	"github.com/mynaparrot/plugnmeet-insights/providers/xai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/redis/go-redis/v9"
@@ -167,6 +168,33 @@ func (t *recordingTransport) lastStateMsg() *plugnmeet.AIAgentStateMsg {
 		return nil
 	}
 	return t.states[len(t.states)-1]
+}
+
+// statesSnapshot returns the broadcast states in order.
+func (t *recordingTransport) statesSnapshot() []plugnmeet.AIAgentRuntimeState {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	states := make([]plugnmeet.AIAgentRuntimeState, 0, len(t.states))
+	for _, msg := range t.states {
+		states = append(states, msg.GetState())
+	}
+	return states
+}
+
+// completedRedials counts the RECONNECTING to LISTENING transitions: the start
+// of an agent only ever broadcasts the latter.
+func (t *recordingTransport) completedRedials() int {
+	completed, reconnecting := 0, false
+	for _, state := range t.statesSnapshot() {
+		switch {
+		case state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_RECONNECTING:
+			reconnecting = true
+		case state == plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING && reconnecting:
+			completed++
+			reconnecting = false
+		}
+	}
+	return completed
 }
 
 type agentTestEnv struct {
@@ -583,6 +611,90 @@ func TestAIAgentWhiteboardSceneIgnoresEmptySnapshot(t *testing.T) {
 
 	if contexts, images := env.session.Contexts(), env.session.Images(); len(contexts) != 0 || len(images) != 0 {
 		t.Fatalf("empty snapshot must be ignored, got %d contexts and %d images", len(contexts), len(images))
+	}
+}
+
+// imageErrorSession fails every image like an xAI session that cannot see
+// pixels, so the whiteboard fallback contract is observable without a socket.
+type imageErrorSession struct {
+	*fake.Session
+	err error
+}
+
+func (s *imageErrorSession) SendImage(string, []byte, string) error {
+	return s.err
+}
+
+func whiteboardImageErrorEnv(t *testing.T, sendErr error) *agentTestEnv {
+	t.Helper()
+	session := &imageErrorSession{err: sendErr}
+	return newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		session.Session = args.Session.(*fake.Session)
+		args.Session = session
+	})
+}
+
+func TestAIAgentWhiteboardSceneFallsBackToContextWhenImageUnsupported(t *testing.T) {
+	env := whiteboardImageErrorEnv(t, xai.ErrImageNotSupported)
+
+	reason := "page_change"
+	sceneGraph := `{"elements":[{"id":"el_1","type":"text","author":"participant","text":"I goed to school","x":0,"y":40}]}`
+	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:         "room",
+		Reason:         reason,
+		WebpImage:      []byte{0x52, 0x49, 0x46, 0x46},
+		SceneGraphJson: sceneGraph,
+	})
+	if err != nil {
+		t.Fatalf("handle whiteboard scene: %v", err)
+	}
+
+	if images := env.session.Images(); len(images) != 0 {
+		t.Fatalf("rejected image must not be recorded as sent, got %d", len(images))
+	}
+	contexts := env.session.Contexts()
+	if len(contexts) != 1 {
+		t.Fatalf("expected 1 fallback context, got %d", len(contexts))
+	}
+	if contexts[0].Role != "user" || contexts[0].TriggerResponse {
+		t.Fatalf("unexpected context role/trigger: %+v", contexts[0])
+	}
+	if want := WrapUntrustedCanvasContext(reason, sceneGraph, nil); contexts[0].Text != want {
+		t.Fatalf("fallback context = %q, want the untrusted scene caption %q", contexts[0].Text, want)
+	}
+}
+
+func TestAIAgentWhiteboardImageUnsupportedWithoutMetadataKeepsImageError(t *testing.T) {
+	env := whiteboardImageErrorEnv(t, xai.ErrImageNotSupported)
+
+	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:    "room",
+		Reason:    "page_change",
+		WebpImage: []byte{0x52, 0x49, 0x46, 0x46},
+	})
+	if !errors.Is(err, xai.ErrImageNotSupported) {
+		t.Fatalf("handle whiteboard scene error = %v, want %v", err, xai.ErrImageNotSupported)
+	}
+	if contexts, images := env.session.Contexts(), env.session.Images(); len(contexts) != 0 || len(images) != 0 {
+		t.Fatalf("a metadata-less image must not fall back, got %d contexts and %d images", len(contexts), len(images))
+	}
+}
+
+func TestAIAgentWhiteboardImageErrorOtherThanUnsupportedDoesNotFallBack(t *testing.T) {
+	sendErr := errors.New("realtime socket closed")
+	env := whiteboardImageErrorEnv(t, sendErr)
+
+	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:         "room",
+		Reason:         "page_change",
+		WebpImage:      []byte{0x52, 0x49, 0x46, 0x46},
+		SceneGraphJson: `{"elements":[]}`,
+	})
+	if !errors.Is(err, sendErr) {
+		t.Fatalf("handle whiteboard scene error = %v, want %v", err, sendErr)
+	}
+	if contexts, images := env.session.Contexts(), env.session.Images(); len(contexts) != 0 || len(images) != 0 {
+		t.Fatalf("a non-image-unsupported error must not fall back, got %d contexts and %d images", len(contexts), len(images))
 	}
 }
 
@@ -1498,6 +1610,59 @@ func TestAIAgentRollingSummaryRunsInBackground(t *testing.T) {
 		t.Errorf("summary tokens = (%d, %d), want the cumulative (60, 20)",
 			snapshot.SummaryInputTokens, snapshot.SummaryOutputTokens)
 	}
+}
+
+// TestAIAgentConfiguredRollingSummaryReachesReconnectHandoff locks in that an
+// xAI room with a configured summarize_model summarizes, and that the rolling
+// summary reaches the reconnect handoff.
+func TestAIAgentConfiguredRollingSummaryReachesReconnectHandoff(t *testing.T) {
+	const summaryText = "the learner practised halves"
+
+	service := &insights.ServiceConfig{
+		Provider: insights.ProviderXAI,
+		Options:  map[string]interface{}{"summarize_model": xai.DefaultAuxModel},
+	}
+	model := firstNonEmpty("", service.GetOptionsString("summarize_model", ""))
+	if model != xai.DefaultAuxModel {
+		t.Fatalf("summarize model = %q, want the configured %q", model, xai.DefaultAuxModel)
+	}
+	provider := &fakeSummaryProvider{text: summaryText}
+	summarize := func(ctx context.Context, history []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
+		return provider.AIChatTextSummarize(ctx, model, history)
+	}
+
+	next := fake.NewSession()
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.ProviderType = insights.ProviderXAI
+		args.Summarize = summarize
+		args.SummarizeWindow = 2
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+	})
+
+	env.session.Push(
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "what is a half", Final: true},
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptAgent, Text: "one of two equal parts", Final: true},
+	)
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").RollingSummary == summaryText
+	}, "the xAI rolling summary stored")
+	if provider.model != xai.DefaultAuxModel {
+		t.Errorf("summarize model = %q, want the configured %q", provider.model, xai.DefaultAuxModel)
+	}
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})
+	waitFor(t, func() bool {
+		return env.agent.currentSession() == next
+	}, "session replaced")
+
+	waitFor(t, func() bool {
+		for _, injected := range next.Contexts() {
+			if strings.Contains(injected.Text, reconnectHandoffHeader) && strings.Contains(injected.Text, summaryText) {
+				return true
+			}
+		}
+		return false
+	}, "the rolling summary reaches the reconnect handoff")
 }
 
 // TestAIAgentRedialInjectsReconnectHandoff locks in that a provider reconnect
@@ -3568,6 +3733,159 @@ func (s *closeCountingSession) closeCount() int {
 	return s.closes
 }
 
+// closeUsageSession emits events only while Close runs, like an xAI session
+// that reports its final usage after the event loop has already stopped.
+type closeUsageSession struct {
+	*fake.Session
+	closeEvents []insights.RealtimeEvent
+	once        sync.Once
+}
+
+func (s *closeUsageSession) Close() error {
+	s.once.Do(func() {
+		for _, ev := range s.closeEvents {
+			s.Session.Push(ev)
+		}
+		_ = s.Session.Close()
+	})
+	return nil
+}
+
+// The final usage an xAI session emits while Close runs must still reach the
+// telemetry and live cost exactly once, and no stale transcript may ride along.
+func TestAIAgentStopCapturesFinalUsageFromClose(t *testing.T) {
+	store := newLiveCostStore(t)
+	cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+		"realtime_model": {PricePerMinute: 0.08, PricePerTextItem: 0.004},
+	})
+	log := testLogger()
+	session := &closeUsageSession{
+		Session: fake.NewSession(),
+		closeEvents: []insights.RealtimeEvent{
+			{Type: insights.RealtimeEventUsage, AudioMillis: 9000, TextItems: 2},
+			{Type: insights.RealtimeEventTranscriptUser, Text: "stale retired turn", Final: true},
+		},
+	}
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.Session = session
+		args.ProviderType = insights.ProviderXAI
+		args.Store = store
+		args.EstimateCost = func(telemetry *insightsstore.AIAgentSessionTelemetry) (float64, float64) {
+			return EstimateAIAgentLiveCost(cfg, telemetry, log)
+		}
+	})
+
+	session.Session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventUsage, AudioMillis: 3000, TextItems: 1})
+	env.agent.Start()
+	waitFor(t, func() bool {
+		snapshot := env.agent.TelemetrySnapshot("")
+		return snapshot.AudioMillis == 3000 && snapshot.TextItems == 1
+	}, "the periodic usage processed")
+
+	env.agent.Stop("test_done")
+
+	snapshot := env.agent.TelemetrySnapshot("")
+	if snapshot.AudioMillis != 12000 || snapshot.TextItems != 3 {
+		t.Fatalf("usage = %d ms/%d items, want 12000 ms and 3 items exactly once", snapshot.AudioMillis, snapshot.TextItems)
+	}
+	for _, turn := range snapshot.Transcript {
+		if strings.Contains(turn.Text, "stale retired turn") {
+			t.Fatalf("a retired session transcript leaked into the record: %+v", snapshot.Transcript)
+		}
+	}
+	// 12000 ms at 0.08/min = 0.016; 3 items at 0.004 = 0.012.
+	if !floatEquals(snapshot.EstimatedTokenCost, 0.028) || !floatEquals(snapshot.EstimatedTotalCost, 0.028) {
+		t.Errorf("estimated cost = (%v, %v), want 0.028", snapshot.EstimatedTokenCost, snapshot.EstimatedTotalCost)
+	}
+
+	ctx := context.Background()
+	saved, err := store.GetAIAgentSessionTelemetry(ctx, env.agent.RoomID())
+	if err != nil || saved == nil {
+		t.Fatalf("saved telemetry = %+v (err %v)", saved, err)
+	}
+	if saved.AudioMillis != 12000 || saved.TextItems != 3 || !floatEquals(saved.EstimatedTokenCost, 0.028) {
+		t.Errorf("saved telemetry = %+v, want the final audio/items and cost", saved)
+	}
+	costs, err := store.GetInsightsLiveCost(ctx, env.agent.RoomID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !floatEquals(costs[insightsstore.LiveCostFieldAIAgent], 0.028) {
+		t.Errorf("live ai_agent cost = %v, want 0.028", costs[insightsstore.LiveCostFieldAIAgent])
+	}
+
+	// A second stop must not count the final usage again.
+	env.agent.Stop("again")
+	if snapshot = env.agent.TelemetrySnapshot(""); snapshot.AudioMillis != 12000 || snapshot.TextItems != 3 {
+		t.Errorf("repeated stop changed usage to %d ms/%d items", snapshot.AudioMillis, snapshot.TextItems)
+	}
+}
+
+// A redial closes the retired session before opening the new one, so its final
+// usage must be drained once and never lost or counted twice.
+func TestAIAgentRedialCapturesRetiredSessionFinalUsageOnce(t *testing.T) {
+	store := newLiveCostStore(t)
+	cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+		"realtime_model": {PricePerMinute: 0.08, PricePerTextItem: 0.004},
+	})
+	log := testLogger()
+	old := &closeUsageSession{
+		Session: fake.NewSession(),
+		closeEvents: []insights.RealtimeEvent{
+			{Type: insights.RealtimeEventUsage, AudioMillis: 7000, TextItems: 2},
+			{Type: insights.RealtimeEventTranscriptUser, Text: "stale retired turn", Final: true},
+		},
+	}
+	next := &closeUsageSession{
+		Session: fake.NewSession(),
+		closeEvents: []insights.RealtimeEvent{
+			{Type: insights.RealtimeEventUsage, AudioMillis: 5000, TextItems: 1},
+		},
+	}
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.Session = old
+		args.ProviderType = insights.ProviderXAI
+		args.Store = store
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+		args.EstimateCost = func(telemetry *insightsstore.AIAgentSessionTelemetry) (float64, float64) {
+			return EstimateAIAgentLiveCost(cfg, telemetry, log)
+		}
+	})
+	env.agent.Start()
+
+	old.Session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})
+	waitFor(t, func() bool {
+		return env.agent.currentSession() == next
+	}, "session replaced on go away")
+	waitFor(t, func() bool {
+		snapshot := env.agent.TelemetrySnapshot("")
+		return snapshot.AudioMillis == 7000 && snapshot.TextItems == 2
+	}, "retired session final usage drained")
+
+	env.agent.Stop("test_done")
+
+	snapshot := env.agent.TelemetrySnapshot("")
+	if snapshot.AudioMillis != 12000 || snapshot.TextItems != 3 {
+		t.Fatalf("usage = %d ms/%d items, want both sessions' 12000 ms and 3 items once", snapshot.AudioMillis, snapshot.TextItems)
+	}
+	for _, turn := range snapshot.Transcript {
+		if strings.Contains(turn.Text, "stale retired turn") {
+			t.Fatalf("a retired session transcript leaked into the record: %+v", snapshot.Transcript)
+		}
+	}
+	// 12000 ms at 0.08/min = 0.016; 3 items at 0.004 = 0.012.
+	if !floatEquals(snapshot.EstimatedTokenCost, 0.028) {
+		t.Errorf("estimated token cost = %v, want 0.028", snapshot.EstimatedTokenCost)
+	}
+	saved, err := store.GetAIAgentSessionTelemetry(context.Background(), env.agent.RoomID())
+	if err != nil || saved == nil {
+		t.Fatalf("saved telemetry = %+v (err %v)", saved, err)
+	}
+	if saved.AudioMillis != 12000 || saved.TextItems != 3 {
+		t.Errorf("saved telemetry = %+v, want both sessions' usage once", saved)
+	}
+}
+
 // A session whose Close never returns must not hold the stop of the room: Stop
 // gives up after aiAgentTeardownTimeout, still flushes and still reports the stop.
 func TestAIAgentStopIsBoundedByTheTeardownTimeout(t *testing.T) {
@@ -3716,5 +4034,412 @@ func TestAIAgentRedialDuringStopClosesTheNewSession(t *testing.T) {
 	}
 	if env.agent.currentSession() != nil {
 		t.Error("a session installed after the stop was never closed")
+	}
+}
+
+// closeEventSession emits events while Close runs, like an xAI session that
+// reports its final usage after its event loop stopped. It can signal that the
+// close started and wait for a release, so a test can pin a redial or a stop
+// inside the close of the session it is retiring.
+type closeEventSession struct {
+	*fake.Session
+	events  []insights.RealtimeEvent
+	started chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	closes  int
+}
+
+func (s *closeEventSession) Close() error {
+	s.mu.Lock()
+	s.closes++
+	first := s.closes == 1
+	s.mu.Unlock()
+	if first {
+		if s.started != nil {
+			close(s.started)
+		}
+		if s.release != nil {
+			<-s.release
+		}
+		for _, ev := range s.events {
+			s.Push(ev)
+		}
+	}
+	return s.Session.Close()
+}
+
+func (s *closeEventSession) closeCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closes
+}
+
+// A stop that lands after the redial installed the replacement session must
+// leave it closed exactly once, without a loop, handoff or live state.
+func TestAIAgentStopAfterRedialInstallLeavesNoLoopOrHandoff(t *testing.T) {
+	old := &closeEventSession{
+		Session: fake.NewSession(),
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	next := &closeCountingSession{Session: fake.NewSession()}
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.Session = old
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+	})
+	env.agent.Start()
+
+	old.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})
+	select {
+	case <-old.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the redial never closed the replaced session")
+	}
+	if env.agent.currentSession() != next {
+		t.Fatal("the replacement session was not installed before the stop")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		env.agent.Stop("room_ended")
+		close(stopped)
+	}()
+	// The stop broadcasts STOPPED before it waits for the redial, so this pins the
+	// redial's resume after the stop claimed the agent.
+	waitForAgentState(t, env, plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED, "the stop to claim the agent")
+	// The redial resumes while the stop is in progress: it must not start a loop,
+	// send the handoff or publish a live state for the session the stop owns.
+	close(old.release)
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not return after the redial finished")
+	}
+
+	if got := next.closeCount(); got != 1 {
+		t.Errorf("the replacement session closed %d times, want the stop to close it once", got)
+	}
+	if contexts := next.Contexts(); len(contexts) != 0 {
+		t.Errorf("the stopped session was handed %d reconnect handoffs, want none", len(contexts))
+	}
+	if got := env.transport.lastState(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+		t.Errorf("last state = %v, want STOPPED", got)
+	}
+	// The loop of the rejected session never ran, so its goroutine never closed it.
+	env.agent.loopMu.Lock()
+	loop := env.agent.loop
+	env.agent.loopMu.Unlock()
+	if loop == nil {
+		t.Fatal("the replacement session has no loop")
+	}
+	select {
+	case <-loop.done:
+		t.Error("a loop was started for the session the stop rejected")
+	default:
+	}
+}
+
+// STOPPED is terminal: a late LISTENING or RECONNECTING must not resurrect the
+// state of a stopped agent.
+func TestAIAgentStoppedStateIsTerminal(t *testing.T) {
+	env := newUnstartedAgentTestEnv(t, nil, nil)
+	env.agent.Stop("room_ended")
+
+	before := len(env.transport.statesSnapshot())
+	for _, state := range []plugnmeet.AIAgentRuntimeState{
+		plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_RECONNECTING,
+		plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_LISTENING,
+		plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_THINKING,
+		plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_PAUSED,
+	} {
+		env.agent.setState(state, "")
+		if got := env.agent.Status().GetState().GetState(); got != plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_STOPPED {
+			t.Errorf("state after a late %v = %v, want STOPPED", state, got)
+		}
+	}
+	if got := len(env.transport.statesSnapshot()); got != before {
+		t.Errorf("a late state was broadcast %d extra times, want none", got-before)
+	}
+
+	beforeStatus := env.agent.Status().GetState()
+	env.agent.setToolState(plugnmeet.AIAgentRuntimeState_AI_AGENT_RUNTIME_STATE_DRAWING, "whiteboard_draw_diagram")
+	status := env.agent.Status().GetState()
+	if status.GetState() != beforeStatus.GetState() ||
+		status.GetToolInProgress() != beforeStatus.GetToolInProgress() ||
+		status.GetReason() != beforeStatus.GetReason() {
+		t.Errorf("late tool transition changed the state to %v/%q/%q, want %v/%q/%q",
+			status.GetState(), status.GetToolInProgress(), status.GetReason(),
+			beforeStatus.GetState(), beforeStatus.GetToolInProgress(), beforeStatus.GetReason())
+	}
+	if got := len(env.transport.statesSnapshot()); got != before {
+		t.Errorf("a late tool transition was broadcast %d extra times, want none", got-before)
+	}
+
+	terminalStatus := env.agent.Status().GetState()
+	env.agent.stateMu.Lock()
+	if env.agent.speakTimer != nil {
+		env.agent.stateMu.Unlock()
+		t.Fatal("Stop left a fallback timer armed")
+	}
+	env.agent.stateMu.Unlock()
+
+	assertTerminal := func(name string) {
+		t.Helper()
+		status := env.agent.Status().GetState()
+		if status.GetState() != terminalStatus.GetState() ||
+			status.GetIsSpeaking() != terminalStatus.GetIsSpeaking() ||
+			status.GetToolInProgress() != terminalStatus.GetToolInProgress() ||
+			status.GetReason() != terminalStatus.GetReason() {
+			t.Errorf("%s changed the stopped status to %v/%v/%q/%q, want %v/%v/%q/%q",
+				name,
+				status.GetState(), status.GetIsSpeaking(), status.GetToolInProgress(), status.GetReason(),
+				terminalStatus.GetState(), terminalStatus.GetIsSpeaking(), terminalStatus.GetToolInProgress(), terminalStatus.GetReason())
+		}
+		env.agent.stateMu.Lock()
+		timerScheduled := env.agent.speakTimer != nil
+		pendingThinking := env.agent.pendingThinking
+		env.agent.stateMu.Unlock()
+		if timerScheduled {
+			t.Errorf("%s scheduled a fallback timer after the stop", name)
+		}
+		if pendingThinking {
+			t.Errorf("%s deferred THINKING after the stop", name)
+		}
+		if got := len(env.transport.statesSnapshot()); got != before {
+			t.Errorf("%s was broadcast %d extra times, want none", name, got-before)
+		}
+	}
+
+	env.agent.markSpeaking()
+	assertTerminal("a late speaking report")
+	env.agent.enterThinking()
+	assertTerminal("a late thinking report")
+}
+
+// The final usage of the session a redial retires reaches the final in-memory
+// and persisted snapshot exactly once, with the stop's own end reason.
+func TestAIAgentRedialRetiredFinalUsageReachesTheFinalSnapshotOnce(t *testing.T) {
+	store := newLiveCostStore(t)
+	old := &closeEventSession{
+		Session: fake.NewSession(),
+		events:  []insights.RealtimeEvent{{Type: insights.RealtimeEventUsage, AudioMillis: 7000, TextItems: 2}},
+	}
+	next := &closeEventSession{Session: fake.NewSession()}
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.Session = old
+		args.ProviderType = insights.ProviderXAI
+		args.Store = store
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+	})
+	env.agent.Start()
+
+	old.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})
+	waitFor(t, func() bool { return env.transport.completedRedials() == 1 }, "the redial to finish")
+	if got := env.agent.TelemetrySnapshot(""); got.AudioMillis != 7000 || got.TextItems != 2 {
+		t.Fatalf("usage after the redial = %d ms/%d items, want the retired session's final usage once", got.AudioMillis, got.TextItems)
+	}
+
+	env.agent.Stop("room_ended")
+
+	final := env.agent.TelemetrySnapshot("")
+	if final.AudioMillis != 7000 || final.TextItems != 2 {
+		t.Errorf("final usage = %d ms/%d items, want the retired session's 7000/2 once", final.AudioMillis, final.TextItems)
+	}
+	saved, err := store.GetAIAgentSessionTelemetry(context.Background(), env.agent.RoomID())
+	if err != nil || saved == nil {
+		t.Fatalf("saved telemetry = %+v (err %v)", saved, err)
+	}
+	if saved.EndReason != "room_ended" || saved.EndedAt == 0 {
+		t.Errorf("saved end = %q at %d, want the stop's reason and a finalized time", saved.EndReason, saved.EndedAt)
+	}
+	if saved.AudioMillis != 7000 || saved.TextItems != 2 {
+		t.Errorf("saved usage = %d ms/%d items, want the retired session's 7000/2 once", saved.AudioMillis, saved.TextItems)
+	}
+}
+
+// A usage report from a goroutine that outlived the teardown timeout must not
+// change the final snapshot or overwrite the end reason Stop already flushed.
+func TestAIAgentLateUsageAfterTeardownTimeoutCannotChangeTheFinalSnapshot(t *testing.T) {
+	previous := aiAgentTeardownTimeout
+	aiAgentTeardownTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { aiAgentTeardownTimeout = previous })
+
+	store := newLiveCostStore(t)
+	blocking := &blockingCloseSession{Session: fake.NewSession(), release: make(chan struct{})}
+	t.Cleanup(func() { close(blocking.release) })
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.Session = blocking
+		args.Store = store
+	})
+
+	env.agent.Stop("error")
+	if got := env.agent.TelemetrySnapshot(""); got.AudioMillis != 0 || got.TextItems != 0 {
+		t.Fatalf("final usage = %d ms/%d items, want none before the late report", got.AudioMillis, got.TextItems)
+	}
+	saved, err := store.GetAIAgentSessionTelemetry(context.Background(), env.agent.RoomID())
+	if err != nil || saved == nil {
+		t.Fatalf("saved telemetry = %+v (err %v)", saved, err)
+	}
+	if saved.EndReason != "error" || saved.EndedAt == 0 {
+		t.Fatalf("saved end = %q at %d, want the stop's reason", saved.EndReason, saved.EndedAt)
+	}
+
+	// The teardown timed out, so a session goroutine reports its usage afterwards.
+	env.agent.recordUsage(insights.RealtimeEvent{Type: insights.RealtimeEventUsage, AudioMillis: 9000, TextItems: 3})
+
+	if got := env.agent.TelemetrySnapshot(""); got.AudioMillis != 0 || got.TextItems != 0 {
+		t.Errorf("late usage changed the final snapshot to %d ms/%d items", got.AudioMillis, got.TextItems)
+	}
+	after, err := store.GetAIAgentSessionTelemetry(context.Background(), env.agent.RoomID())
+	if err != nil || after == nil {
+		t.Fatalf("saved telemetry after the late usage = %+v (err %v)", after, err)
+	}
+	if after.AudioMillis != 0 || after.TextItems != 0 {
+		t.Errorf("late usage reached the saved record: %d ms/%d items", after.AudioMillis, after.TextItems)
+	}
+	if after.EndReason != "error" || after.EndedAt != saved.EndedAt {
+		t.Errorf("late usage changed the saved end to %q at %d, want %q at %d", after.EndReason, after.EndedAt, saved.EndReason, saved.EndedAt)
+	}
+}
+
+// Go aways that arrive while a redial is in flight coalesce into one dial, and a
+// go away from the replacement session still dials again.
+func TestAIAgentConcurrentGoAwayCoalescesIntoOneDial(t *testing.T) {
+	first := fake.NewSession()
+	second := fake.NewSession()
+	var dials atomic.Int32
+	dialStarted := make(chan struct{})
+	dialGate := make(chan struct{})
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) {
+			if dials.Add(1) == 1 {
+				close(dialStarted)
+				<-dialGate
+				return first, nil
+			}
+			return second, nil
+		}
+	})
+
+	// Three go aways arrive while the first dial is still in flight; the turn
+	// behind them proves the loop handled all three before the dial returns.
+	env.session.Push(
+		insights.RealtimeEvent{Type: insights.RealtimeEventGoAway},
+		insights.RealtimeEvent{Type: insights.RealtimeEventGoAway},
+		insights.RealtimeEvent{Type: insights.RealtimeEventGoAway},
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "sentinel", Final: true},
+	)
+	select {
+	case <-dialStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the first go away never dialled")
+	}
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").TotalTranscriptTurns == 1
+	}, "the queued go aways to be handled")
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("dials while the redial was pending = %d, want the go aways coalesced into one", got)
+	}
+
+	close(dialGate)
+	waitFor(t, func() bool { return env.transport.completedRedials() == 1 }, "the redial to finish")
+	if got := dials.Load(); got != 1 {
+		t.Fatalf("dials after the redial finished = %d, want 1", got)
+	}
+
+	// The replacement is a session of its own, so its go away dials again instead
+	// of being swallowed by the redial that just completed.
+	first.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})
+	waitFor(t, func() bool { return env.agent.currentSession() == second }, "the replacement session to redial")
+	waitFor(t, func() bool { return env.transport.completedRedials() == 2 }, "the second redial to finish")
+	if got := dials.Load(); got != 2 {
+		t.Errorf("dials = %d, want one per failed session", got)
+	}
+}
+
+// A retired loop that outlives the teardown timeout must not hold the redial,
+// and its usage must not be drained alongside the loop still reading it.
+func TestAIAgentRedialSkipsTheDrainWhenTheRetiredLoopOutlivesTheTimeout(t *testing.T) {
+	previous := aiAgentTeardownTimeout
+	aiAgentTeardownTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { aiAgentTeardownTimeout = previous })
+
+	old := &closeEventSession{
+		Session: fake.NewSession(),
+		events:  []insights.RealtimeEvent{{Type: insights.RealtimeEventUsage, AudioMillis: 7000, TextItems: 2}},
+	}
+	next := fake.NewSession()
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.Session = old
+		args.ProviderType = insights.ProviderXAI
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+	})
+	env.agent.loopMu.Lock()
+	env.agent.loop = &aiAgentLoop{session: old, events: old.Events(), stop: make(chan struct{}), done: make(chan struct{})}
+	env.agent.loopMu.Unlock()
+
+	redialed := make(chan struct{})
+	startedAt := time.Now()
+	go func() {
+		env.agent.redial()
+		close(redialed)
+	}()
+	select {
+	case <-redialed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the redial blocked on the retired loop")
+	}
+	if elapsed := time.Since(startedAt); elapsed < aiAgentTeardownTimeout {
+		t.Errorf("the redial returned after %v, want it to wait the teardown timeout at least", elapsed)
+	}
+	if env.agent.currentSession() != next {
+		t.Fatal("the redial did not install the replacement session")
+	}
+	if got := env.agent.TelemetrySnapshot(""); got.AudioMillis != 0 || got.TextItems != 0 {
+		t.Errorf("usage = %d ms/%d items, want the drain skipped while the retired loop is alive", got.AudioMillis, got.TextItems)
+	}
+}
+
+// A retired loop that exits lets the redial drain its final usage once.
+func TestAIAgentRedialDrainsOnceAfterTheRetiredLoopExits(t *testing.T) {
+	old := &closeEventSession{
+		Session: fake.NewSession(),
+		events:  []insights.RealtimeEvent{{Type: insights.RealtimeEventUsage, AudioMillis: 7000, TextItems: 2}},
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	next := fake.NewSession()
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.Session = old
+		args.ProviderType = insights.ProviderXAI
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+	})
+	retired := &aiAgentLoop{session: old, events: old.Events(), stop: make(chan struct{}), done: make(chan struct{})}
+	env.agent.loopMu.Lock()
+	env.agent.loop = retired
+	env.agent.loopMu.Unlock()
+
+	redialed := make(chan struct{})
+	go func() {
+		env.agent.redial()
+		close(redialed)
+	}()
+	select {
+	case <-old.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the redial never closed the replaced session")
+	}
+	// The loop exits while the redial waits for it, so its usage is drained.
+	close(old.release)
+	close(retired.done)
+	select {
+	case <-redialed:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the redial did not return after the retired loop exited")
+	}
+
+	if got := env.agent.TelemetrySnapshot(""); got.AudioMillis != 7000 || got.TextItems != 2 {
+		t.Errorf("usage = %d ms/%d items, want the retired session's final usage once", got.AudioMillis, got.TextItems)
 	}
 }

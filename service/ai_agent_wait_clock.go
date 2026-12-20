@@ -743,7 +743,9 @@ func (a *AIAgent) onWaitClockUserSpeech() {
 	}
 	wc.mu.Unlock()
 
-	if note != "" {
+	// xAI only delivers a passive note once the response in flight is over, so here it would land stale at the
+	// end of the participant's own turn. The pacing reset above is what the wait clock needs there.
+	if note != "" && a.providerType != insights.ProviderXAI {
 		if err := a.SendContext(note, waitClockContextSource); err != nil {
 			a.logger.WithError(err).Debug("ai agent: failed to inject the wait clock context")
 		}

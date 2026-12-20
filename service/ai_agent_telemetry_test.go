@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -223,5 +224,88 @@ func TestAIAgentRollingSummaryDoesNotPersistAfterStop(t *testing.T) {
 	// The late work still reached the live state, only the write was refused.
 	if _, _, notes, _ := rollingSummaryUsage(env.agent); len(notes) != 1 {
 		t.Errorf("notes = %v, want the late note in the state", notes)
+	}
+}
+
+// TestAIAgentFinalTelemetryWaitsForInFlightSave locks in that a running save
+// cannot finish after Stop's final one and overwrite the finalized record.
+func TestAIAgentFinalTelemetryWaitsForInFlightSave(t *testing.T) {
+	store := newLiveCostStore(t)
+	ctx := context.Background()
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) { args.Store = store })
+	roomId := env.agent.RoomID()
+
+	// A running flush holds the save lock across its store write, so the older
+	// snapshot below stays in flight until the lock is released.
+	older := env.agent.TelemetrySnapshot("")
+	saveStarted := make(chan struct{})
+	releaseSave := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseSave) }) }
+	t.Cleanup(release)
+
+	olderDone := make(chan struct{})
+	var olderErr error
+	go func() {
+		defer close(olderDone)
+		env.agent.persistMu.Lock()
+		close(saveStarted)
+		<-releaseSave
+		olderErr = store.SaveAIAgentSessionTelemetry(ctx, roomId, older)
+		env.agent.persistMu.Unlock()
+	}()
+	select {
+	case <-saveStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the in-flight save never took the telemetry save lock")
+	}
+
+	// The in-flight snapshot predates this state.
+	env.agent.stateMu.Lock()
+	env.agent.state.turnsCount = 2
+	env.agent.stateMu.Unlock()
+
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		env.agent.Stop("budget")
+	}()
+	waitFor(t, env.agent.isFinalized, "Stop to finalize the session")
+
+	// Stop finalized but the in-flight save still holds the lock, so the final
+	// flush cannot reach the store yet.
+	select {
+	case <-stopped:
+		t.Fatal("Stop finished while the in-flight save still held the telemetry save lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if stored, err := store.GetAIAgentSessionTelemetry(ctx, roomId); err != nil {
+		t.Fatal(err)
+	} else if stored != nil {
+		t.Fatalf("stored telemetry = %+v, want none while the in-flight save holds the lock", stored)
+	}
+
+	release()
+	select {
+	case <-olderDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the in-flight save did not finish after release")
+	}
+	if olderErr != nil {
+		t.Fatalf("the in-flight save failed: %v", olderErr)
+	}
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not finish")
+	}
+
+	saved, err := store.GetAIAgentSessionTelemetry(ctx, roomId)
+	if err != nil || saved == nil {
+		t.Fatalf("saved telemetry = %+v (err %v)", saved, err)
+	}
+	if saved.EndReason != "budget" || saved.EndedAt == 0 || saved.TurnsCount != 2 {
+		t.Fatalf("stored record = end %q at %d with %d turns, want the finalized snapshot",
+			saved.EndReason, saved.EndedAt, saved.TurnsCount)
 	}
 }

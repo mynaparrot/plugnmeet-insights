@@ -169,6 +169,7 @@ func TestBuildRealtimeSessionConfigDefaults(t *testing.T) {
 		transcriptionTurnDetectionSemanticVAD,
 		defaultRealtimeInputTranscriptionModel,
 		defaultRealtimeAgentVoice,
+		nil,
 	)
 
 	if cfg.Model != realtime.RealtimeSessionCreateRequestModelGPTRealtime2_1Mini {
@@ -248,6 +249,7 @@ func TestBuildRealtimeSessionConfigOptions(t *testing.T) {
 		transcriptionTurnDetectionServerVAD,
 		"whisper-1",
 		"cedar",
+		nil,
 	)
 
 	if cfg.Model != realtime.RealtimeSessionCreateRequestModel("gpt-realtime-2.1") {
@@ -277,7 +279,7 @@ func TestBuildRealtimeSessionConfigOptions(t *testing.T) {
 	if got := serverVad.PrefixPaddingMs.Or(0); got != 300 {
 		t.Fatalf("unexpected server vad prefix padding: %v", got)
 	}
-	if got := serverVad.SilenceDurationMs.Or(0); got != 1200 {
+	if got := serverVad.SilenceDurationMs.Or(0); got != 1000 {
 		t.Fatalf("unexpected server vad silence duration: %v", got)
 	}
 	if !serverVad.CreateResponse.Or(false) || !serverVad.InterruptResponse.Or(false) {
@@ -302,6 +304,77 @@ func TestBuildRealtimeSessionConfigOptions(t *testing.T) {
 	}
 }
 
+func TestBuildRealtimeSessionConfigSilenceDuration(t *testing.T) {
+	tests := []struct {
+		name         string
+		mode         string
+		service      *insights.ServiceConfig
+		wantSilence  int64
+		wantSemantic bool
+	}{
+		{name: "server_vad omitted uses the default", mode: transcriptionTurnDetectionServerVAD, wantSilence: 1000},
+		{name: "server_vad empty options use the default", mode: transcriptionTurnDetectionServerVAD, service: &insights.ServiceConfig{}, wantSilence: 1000},
+		{name: "server_vad blank uses the default", mode: transcriptionTurnDetectionServerVAD, service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "  "}}, wantSilence: 1000},
+		{name: "server_vad default keyword uses the default", mode: transcriptionTurnDetectionServerVAD, service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "default"}}, wantSilence: 1000},
+		{name: "server_vad configured value is honored", mode: transcriptionTurnDetectionServerVAD, service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "900"}}, wantSilence: 900},
+		{name: "server_vad zero uses the default", mode: transcriptionTurnDetectionServerVAD, service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "0"}}, wantSilence: 1000},
+		{name: "server_vad negative uses the default", mode: transcriptionTurnDetectionServerVAD, service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "-100"}}, wantSilence: 1000},
+		{name: "server_vad invalid uses the default", mode: transcriptionTurnDetectionServerVAD, service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "fast"}}, wantSilence: 1000},
+		{name: "semantic_vad default stays semantic", mode: transcriptionTurnDetectionSemanticVAD, wantSemantic: true},
+		{name: "semantic_vad ignores the silence option", mode: transcriptionTurnDetectionSemanticVAD, service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "900"}}, wantSemantic: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := buildRealtimeSessionConfig(
+				defaultRealtimeAgentModel,
+				&insights.RealtimeSessionOptions{},
+				tt.mode,
+				defaultRealtimeInputTranscriptionModel,
+				defaultRealtimeAgentVoice,
+				tt.service,
+			)
+			detection := cfg.Audio.Input.TurnDetection
+			if tt.wantSemantic {
+				semantic := detection.OfSemanticVad
+				if semantic == nil {
+					t.Fatal("semantic_vad must configure semantic vad")
+				}
+				if detection.OfServerVad != nil {
+					t.Fatal("semantic_vad must not configure server vad")
+				}
+				if semantic.Eagerness != "auto" {
+					t.Fatalf("unexpected semantic vad eagerness: %s", semantic.Eagerness)
+				}
+				if !semantic.CreateResponse.Or(false) || !semantic.InterruptResponse.Or(false) {
+					t.Fatalf("semantic vad must create and interrupt responses: %+v", semantic)
+				}
+				return
+			}
+
+			serverVad := detection.OfServerVad
+			if serverVad == nil {
+				t.Fatal("server_vad must configure server vad")
+			}
+			if detection.OfSemanticVad != nil {
+				t.Fatal("server_vad must not configure semantic vad")
+			}
+			if got := serverVad.SilenceDurationMs.Or(0); got != tt.wantSilence {
+				t.Fatalf("server vad silence duration = %v, want %d", got, tt.wantSilence)
+			}
+			if got := serverVad.Threshold.Or(0); got != 0.65 {
+				t.Fatalf("unexpected server vad threshold: %v", got)
+			}
+			if got := serverVad.PrefixPaddingMs.Or(0); got != 300 {
+				t.Fatalf("unexpected server vad prefix padding: %v", got)
+			}
+			if !serverVad.CreateResponse.Or(false) || !serverVad.InterruptResponse.Or(false) {
+				t.Fatalf("server vad must create and interrupt responses: %+v", serverVad)
+			}
+		})
+	}
+}
+
 func TestBuildRealtimeSessionConfigDisabledFeatures(t *testing.T) {
 	cfg := buildRealtimeSessionConfig(
 		defaultRealtimeAgentModel,
@@ -309,6 +382,7 @@ func TestBuildRealtimeSessionConfigDisabledFeatures(t *testing.T) {
 		transcriptionTurnDetectionNone,
 		defaultRealtimeInputTranscriptionModel,
 		"",
+		nil,
 	)
 
 	if cfg.Audio.Input.TurnDetection.OfSemanticVad != nil || cfg.Audio.Input.TurnDetection.OfServerVad != nil {
@@ -327,6 +401,7 @@ func TestBuildRealtimeSessionConfigDisabledFeatures(t *testing.T) {
 		transcriptionTurnDetectionManual,
 		"none",
 		defaultRealtimeAgentVoice,
+		nil,
 	)
 	if noTranscription.Audio.Input.Transcription.Model != "" {
 		t.Fatalf("transcription must stay off, got %s", noTranscription.Audio.Input.Transcription.Model)

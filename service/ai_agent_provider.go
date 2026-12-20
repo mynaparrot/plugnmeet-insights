@@ -11,6 +11,7 @@ import (
 
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-insights/mcp"
+	"github.com/mynaparrot/plugnmeet-insights/providers/xai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 )
 
@@ -607,6 +608,13 @@ func aiAgentCustomProviderModelDefaults(provider insights.ProviderType) map[stri
 			"model":            AIAgentCustomOpenAILiveModel,
 			"delegation_model": AIAgentCustomOpenAITextModel,
 			"summarize_model":  AIAgentCustomOpenAITextModel,
+		}
+	case insights.ProviderXAI:
+		return map[string]string{
+			"realtime_model":    xai.DefaultRealtimeModel,
+			"summarize_model":   xai.DefaultAuxModel,
+			"speech_eval_model": xai.DefaultAuxModel,
+			"vision_model":      xai.DefaultAuxModel,
 		}
 	}
 

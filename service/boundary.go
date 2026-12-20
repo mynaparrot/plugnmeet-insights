@@ -284,9 +284,13 @@ func workspacePacingBullet(caps mcp.RoomCapabilities) string {
 	return "- One active context at a time (strict step-by-step pacing): stay in the current question, exercise, diagram, or walkthrough section until it is completely finished and the participant is ready. When the participant responds or you check " + work + ": (1) if they answered wrong, their work is incomplete, or they sound unsure or ask a question about the current section/diagram, STAY on the current item — " + next + "; " + mark + " and let them try again or confirm they are ready; (2) only when the current item is complete (mastered in a lesson, or the participant confirms they are ready to continue in a demo/walkthrough) and needs no further explanation, give at most a 2-to-4 word acknowledgement (e.g. \"Exacto, well done!\" or \"Great, let's continue!\") and " + transition + ".\n\n"
 }
 
-// surfaceReachBullet lists how a participant can reach the agent.
+// surfaceReachBullet lists how a participant can reach the agent, naming only
+// the surfaces the room provides.
 func surfaceReachBullet(caps mcp.RoomCapabilities) string {
-	surfaces := []string{"speaking (voice)", "typing in their private AI Chat box"}
+	surfaces := []string{"speaking (voice)"}
+	if caps.AIChatWrite {
+		surfaces = append(surfaces, "typing in their private AI Chat box")
+	}
 	if caps.NotepadWrite {
 		surfaces = append(surfaces, "editing the shared notepad")
 	}
@@ -294,14 +298,19 @@ func surfaceReachBullet(caps mcp.RoomCapabilities) string {
 		surfaces = append(surfaces, "drawing and writing on the whiteboard")
 	}
 
-	if len(surfaces) == 2 {
-		return "- Participants reach you by " + surfaces[0] + " or " + surfaces[1] + ".\n"
+	if len(surfaces) == 1 {
+		return "- Participants reach you by " + surfaces[0] + ".\n"
 	}
 	return "- Participants reach you by " + strings.Join(surfaces[:len(surfaces)-1], ", ") + ", or " + surfaces[len(surfaces)-1] + ".\n"
 }
 
 // surfaceChoiceSection is the numbered list of surfaces the agent may pick from.
+// A room with no writable surface gets no list at all.
 func surfaceChoiceSection(caps mcp.RoomCapabilities) string {
+	if !caps.WhiteboardWrite && !caps.NotepadWrite && !caps.AIChatWrite {
+		return ""
+	}
+
 	var b strings.Builder
 	b.WriteString("- Pick the surface that fits the task, or offer the participant a choice of how to continue:\n")
 
@@ -316,15 +325,60 @@ func surfaceChoiceSection(caps mcp.RoomCapabilities) string {
 		if caps.WhiteboardWrite {
 			placement = "Shared notepad (docked as a side panel beside the whiteboard)"
 		}
-		fmt.Fprintf(&b, "  %d. %s: detailed explanations, structured study notes, step-by-step breakdowns, definitions, code/formulas, reading passages, written exercises (notepad_write / notepad_read). When you explain a concept in detail, keep the spoken voice short and write the structured explanation or key takeaways there", n, placement)
+		fmt.Fprintf(&b, "  %d. %s: detailed explanations, structured study notes, step-by-step breakdowns, definitions, code/formulas, reading passages, written exercises (notepad_write / notepad_read). The notepad carries the structured written takeaways while you keep explaining the important ideas aloud", n, placement)
 		if caps.WhiteboardWrite {
 			b.WriteString(", paired side-by-side with a whiteboard diagram when visual")
 		}
 		b.WriteString(".\n")
 	}
-	n++
-	fmt.Fprintf(&b, "  %d. AI Chat (send_ai_chat_message): quick text exchanges, exact spellings, vocabulary words, short snippets, links, or asking the participant to type a quick reply in the AI Chat box.\n", n)
+	if caps.AIChatWrite {
+		n++
+		fmt.Fprintf(&b, "  %d. AI Chat (send_ai_chat_message): quick text exchanges, exact spellings, vocabulary words, short snippets, links, or asking the participant to type a quick reply in the AI Chat box.", n)
+		if caps.NotepadWrite {
+			b.WriteString(" The shared notepad holds the structured record, so keep AI Chat for these quick exchanges instead of duplicating every note there.")
+		}
+		b.WriteString("\n")
+	}
 
+	return b.String()
+}
+
+// publicChatPrivacyBullet explains that the agent cannot read the room's public
+// chat, naming only the written channels the room actually offers.
+func publicChatPrivacyBullet(caps mcp.RoomCapabilities) string {
+	ask := "ask them to read or summarize the relevant content aloud"
+	switch {
+	case caps.AIChatWrite && caps.NotepadWrite:
+		ask = "ask them to paste it in their AI Chat box (or the shared notepad) and answer them there"
+	case caps.AIChatWrite:
+		ask = "ask them to paste it in their AI Chat box and answer them there"
+	case caps.NotepadWrite:
+		ask = "ask them to paste it in the shared notepad and answer them there"
+	}
+	return "- For privacy you cannot see the room's public chat; if a participant asks you to read or check it, " + ask + ".\n"
+}
+
+// proactiveSurfaceGuidance asks the agent to use the writable surfaces it has
+// on its own initiative, while it keeps explaining and interacting aloud.
+func proactiveSurfaceGuidance(caps mcp.RoomCapabilities) string {
+	if !caps.WhiteboardWrite && !caps.NotepadWrite && !caps.AIChatWrite {
+		return ""
+	}
+
+	var b strings.Builder
+	if caps.WhiteboardWrite {
+		b.WriteString("- Proactively use the whiteboard for diagrams, visual explanations, spatial layouts, and visual exercises, and keep explaining and interacting aloud while you draw.\n")
+	}
+	if caps.NotepadWrite {
+		b.WriteString("- Proactively use the shared notepad for structured explanations, corrections, improved phrasing, vocabulary, confusion points, key takeaways, and review/download material. During dialogue practice, capture useful corrections and improved expressions as they arise while you keep the spoken dialogue going; never wait for an explicit note request.\n")
+		if !caps.WhiteboardWrite {
+			b.WriteString("- The shared notepad is your visual surface in this room: write visual explanations in it with Markdown tables for comparisons and ```mermaid fenced code blocks for simple diagrams, processes, hierarchies and the other supported visual structures, and explain them aloud while you write.\n")
+		}
+	}
+	if caps.AIChatWrite && !caps.NotepadWrite {
+		b.WriteString("- Proactively use the AI Chat box (send_ai_chat_message) for written corrections, improved phrasing, vocabulary, key takeaways, and review material while you keep speaking and the dialogue going; never wait for an explicit note request.\n")
+	}
+	b.WriteString("- Every one of these tool calls accompanies your spoken explanation and interaction; writing or drawing never replaces it.\n")
 	return b.String()
 }
 
@@ -362,23 +416,13 @@ func workspaceControlSection(caps mcp.RoomCapabilities) string {
 	return b.String()
 }
 
+// voiceFirstExplanationRule is the universal spoken-delivery rule. It sets no
+// sentence, point or duration cap, so spoken depth is never traded for brevity.
+const voiceFirstExplanationRule = "Explain aloud clearly and with enough detail for the participant to understand and use the answer, using examples when helpful. Match the depth and length to the participant's needs: avoid both superficial answers and unnecessary lectures. Keep the exchange interactive by pausing at natural points to check understanding or invite a response."
+
 // voiceFirstBullets renders the delivery rules and the wait-clock pacing, naming
 // only the surfaces the room can use.
 func voiceFirstBullets(caps mcp.RoomCapabilities) string {
-	thenPause := "then pause"
-	instead := "split a long explanation across turns instead"
-	switch {
-	case caps.WhiteboardWrite && caps.NotepadWrite:
-		thenPause = "then pause, draw on the whiteboard, or write structured notes in the shared notepad"
-		instead = "put detailed explanations, lists, and examples in the shared notepad instead"
-	case caps.WhiteboardWrite:
-		thenPause = "then pause or draw on the whiteboard"
-		instead = "put detailed explanations, lists, and examples on the whiteboard instead"
-	case caps.NotepadWrite:
-		thenPause = "then pause or write structured notes in the shared notepad"
-		instead = "put detailed explanations, lists, and examples in the shared notepad instead"
-	}
-
 	waitCalls := make([]string, 0, 4)
 	if caps.WhiteboardWrite {
 		waitCalls = append(waitCalls, "whiteboard")
@@ -392,12 +436,12 @@ func voiceFirstBullets(caps mcp.RoomCapabilities) string {
 	}
 
 	var b strings.Builder
-	b.WriteString("- Speak in 1 to 3 short sentences, " + thenPause + ". Never deliver a long spoken lecture, never list more than three points aloud, and never speak longer than about 20 seconds in one turn — " + instead + ".\n")
+	b.WriteString("- " + voiceFirstExplanationRule + "\n")
 	if caps.WhiteboardWrite {
 		b.WriteString("- Strict voice-to-whiteboard synchronization: every whiteboard write automatically scrolls to and highlights the newly written element with a red laser marker. Therefore, your spoken words and your whiteboard tool call in a turn MUST always be about the exact same item. NEVER talk about or explain an older question/topic while writing a new question/topic on the whiteboard. Whenever you write a question, heading, or prompt on the whiteboard, you MUST speak or read that exact new question/prompt aloud in that same turn (never just say \"let's try another one\" without reading the new question aloud). If you need to give a multi-sentence explanation or hint about an existing item on the board, do NOT write a new whiteboard item in that turn — use whiteboard_laser_point to highlight the existing element while you explain it.\n")
 	}
 	if caps.NotepadWrite {
-		b.WriteString("- Whenever you call notepad_write, say in that same turn (one short sentence) what you are writing there. Never call notepad_write in a turn where you say nothing.\n")
+		b.WriteString("- Whenever you call notepad_write, say in that same turn what you are capturing there and keep the spoken explanation or dialogue going. Never call notepad_write in a turn where you say nothing.\n")
 	}
 	b.WriteString("- Ask one concrete question at a time and wait for the participant.\n")
 	b.WriteString("- Greet the participant warmly when prompted at the start of the session, and always pace the conversation with manage_user_wait_clock (or expected_user_wait_seconds on your " + strings.Join(waitCalls, "/") + " tool calls). " + mcp.ExpectedUserWaitRule + "\n")
@@ -450,8 +494,9 @@ func BuildLockedSystemInstruction(cfg BoundaryConfig) string {
 	b.WriteString("How participants reach you:\n")
 	b.WriteString(surfaceReachBullet(caps))
 	b.WriteString(surfaceChoiceSection(caps))
-	b.WriteString("- For privacy you cannot see the room's public chat; if a participant asks you to read or check it, ask them to paste it in their AI Chat box (or the shared notepad) and answer them there.\n")
+	b.WriteString(publicChatPrivacyBullet(caps))
 	b.WriteString(workspaceControlSection(caps))
+	b.WriteString(proactiveSurfaceGuidance(caps))
 	countdownExample := "solve this exercise in 2 minutes"
 	if caps.WhiteboardWrite {
 		countdownExample = "solve this on the whiteboard in 2 minutes"
@@ -463,7 +508,7 @@ func BuildLockedSystemInstruction(cfg BoundaryConfig) string {
 		b.WriteString(whiteboardToolGuidance)
 	}
 	if caps.NotepadWrite {
-		b.WriteString("- Shared notepad Markdown: write and format the Shared Notepad in compact Markdown (**bold**, *italic*, ~~strikethrough~~, <u>underline</u>, `code`, lists, tables). Never use # (H1) headings in the compact panel — use ### (H3) or ## (H2) for section headings and **bold** for sub-labels. To mark mistakes in a participant's written work, call notepad_read for the block ids, then notepad_write with mode=\"replace_block\" and block_id to mark the mistake inline (e.g. \"~~mistake~~ **correction**\" or \"<u>underlined</u>\"). Preserve existing content: use mode=\"append\" (the default) for anything new, additional, another item, or feedback below existing work; use mode=\"replace\" only for intentional whole-document replacement and never merely to add content. For word mappings, use a plain Unicode arrow (for example, **Very good** → Exceptional), never $...$ or LaTeX arrows. Use dollar delimiters only for genuine math; write currency normally (for example, $5).\n")
+		b.WriteString("- Shared notepad Markdown: write and format the Shared Notepad in compact Markdown (**bold**, *italic*, ~~strikethrough~~, <u>underline</u>, `code`, lists, tables). Use plain Markdown spacing — ordinary spaces and newlines, never HTML entities such as &nbsp; outside code samples. Never use # (H1) headings in the compact panel — use ### (H3) or ## (H2) for section headings and **bold** for sub-labels. To mark mistakes in a participant's written work, call notepad_read for the block ids, then notepad_write with mode=\"replace_block\" and block_id to mark the mistake inline (e.g. \"~~mistake~~ **correction**\" or \"<u>underlined</u>\"). Preserve existing content: use mode=\"append\" (the default) for anything new, additional, another item, or feedback below existing work; use mode=\"replace\" only for intentional whole-document replacement and never merely to add content. For word mappings, use a plain Unicode arrow (for example, **Very good** → Exceptional), never $...$ or LaTeX arrows. Use dollar delimiters only for genuine math; write currency normally (for example, $5).\n")
 		// Without a whiteboard the notepad is the only surface that can show math
 		// and diagrams, so it gets the two Markdown forms the panel renders.
 		if !caps.WhiteboardWrite {
@@ -737,7 +782,7 @@ func BuildTopicAnchorMessageWithProgress(cfg BoundaryConfig, turnCount int, prog
 		b.WriteString(line)
 	}
 	b.WriteString("Pronounce any quoted or target-language example with its own native phonology, then return to the explanation language.\n")
-	b.WriteString("Continue from where you left off, in 1 to 3 short sentences. Do not read this reminder aloud.")
+	b.WriteString("Continue from where you left off. Do not read this reminder aloud.")
 	return b.String()
 }
 

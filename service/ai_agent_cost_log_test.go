@@ -603,6 +603,7 @@ func resumedUsage() *insightsstore.AIAgentSessionTelemetry {
 		DelegationInputTokens:  50,
 		DelegationOutputTokens: 10,
 		AudioMillis:            45000,
+		TextItems:              9,
 		AvatarMillis:           20000,
 		SummaryInputTokens:     60,
 		SummaryOutputTokens:    15,
@@ -635,6 +636,8 @@ func TestAIAgentSessionDeltaReportsOnlyThisSession(t *testing.T) {
 		AudioInputTokens:     50,
 		CachedInputTokens:    80,
 		ThinkingOutputTokens: 7,
+		AudioMillis:          5000,
+		TextItems:            4,
 	})
 
 	env.agent.Stop("test_done")
@@ -644,7 +647,7 @@ func TestAIAgentSessionDeltaReportsOnlyThisSession(t *testing.T) {
 	// The cumulative line and the snapshot still repeat the earlier session's
 	// usage, so the room totals and the summary artifact stay unchanged.
 	cumulative := env.agent.TelemetrySnapshot("")
-	if cumulative.InputTokens != 1400 || cumulative.OutputTokens != 450 || cumulative.AudioMillis != 45000 {
+	if cumulative.InputTokens != 1400 || cumulative.OutputTokens != 450 || cumulative.AudioMillis != 50000 || cumulative.TextItems != 13 {
 		t.Errorf("cumulative usage = %+v, want the inherited totals plus this session", cumulative)
 	}
 
@@ -669,9 +672,12 @@ func TestAIAgentSessionDeltaReportsOnlyThisSession(t *testing.T) {
 		fields["textInputTokens"] != uint64(150) || fields["audioInputTokens"] != uint64(50) {
 		t.Errorf("session delta tokens = %v", fields)
 	}
+	if fields["audioMillis"] != uint64(5000) || fields["textItems"] != uint64(4) {
+		t.Errorf("session delta durations/items = %v, want this session's 5000 ms and 4 items", fields)
+	}
 	// Nothing else happened this session, so the inherited durations and
 	// side-role tokens must not be reported again.
-	if fields["audioMillis"] != uint64(0) || fields["summaryInputTokens"] != uint64(0) ||
+	if fields["summaryInputTokens"] != uint64(0) ||
 		fields["visionInputTokens"] != uint64(0) || fields["delegationInputTokens"] != uint64(0) {
 		t.Errorf("session delta repeated earlier usage = %v", fields)
 	}
@@ -680,7 +686,8 @@ func TestAIAgentSessionDeltaReportsOnlyThisSession(t *testing.T) {
 		t.Errorf("session delta cost = %v", fields)
 	}
 	// The cost came from the existing estimate, over the delta only.
-	if pricedAtStop.InputTokens != 200 || pricedAtStop.OutputTokens != 50 || pricedAtStop.AudioMillis != 0 {
+	if pricedAtStop.InputTokens != 200 || pricedAtStop.OutputTokens != 50 ||
+		pricedAtStop.AudioMillis != 5000 || pricedAtStop.TextItems != 4 {
 		t.Errorf("priced telemetry = %+v, want the delta counters", pricedAtStop)
 	}
 }
@@ -706,7 +713,7 @@ func TestAIAgentSessionDeltaOfZeroActivityResume(t *testing.T) {
 		"inputTokens", "outputTokens", "cachedInputTokens", "textInputTokens", "audioInputTokens",
 		"imageInputTokens", "textOutputTokens", "audioOutputTokens", "thinkingOutputTokens",
 		"delegationInputTokens", "delegationOutputTokens", "summaryInputTokens", "speechEvalInputTokens",
-		"visionInputTokens", "audioMillis", "avatarMillis",
+		"visionInputTokens", "audioMillis", "textItems", "avatarMillis",
 	} {
 		if fields[key] != uint64(0) {
 			t.Errorf("zero-activity resume delta %s = %v, want 0", key, fields[key])
@@ -731,6 +738,7 @@ func TestAIAgentSessionDeltaOfFreshSession(t *testing.T) {
 		OutputTokens:         400,
 		ThinkingOutputTokens: 30,
 		AudioMillis:          15000,
+		TextItems:            6,
 	})
 	env.agent.Stop("test_done")
 
@@ -743,7 +751,8 @@ func TestAIAgentSessionDeltaOfFreshSession(t *testing.T) {
 		t.Errorf("resumed = %v, want false", fields["resumed"])
 	}
 	if fields["inputTokens"] != uint64(1200) || fields["outputTokens"] != uint64(400) ||
-		fields["thinkingOutputTokens"] != uint64(30) || fields["audioMillis"] != uint64(15000) {
+		fields["thinkingOutputTokens"] != uint64(30) || fields["audioMillis"] != uint64(15000) ||
+		fields["textItems"] != uint64(6) {
 		t.Errorf("fresh session delta = %v, want the whole session", fields)
 	}
 }

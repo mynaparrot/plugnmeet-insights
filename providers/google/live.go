@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,10 @@ const (
 	// liveAudioMIMEType is Gemini's native realtime input format: 16 kHz PCM16 mono.
 	liveAudioMIMEType = "audio/pcm;rate=16000"
 	liveEventBuffer   = 256
+	// defaultLiveSilenceDurationMs is the automatic activity detection silence
+	// window when silence_duration_ms is unset or invalid.
+	defaultLiveSilenceDurationMs = 1000
+
 	// reportOffTopicTool is the silent sentinel the agent calls before refusing
 	// an off-topic request.
 	reportOffTopicTool = "report_off_topic_attempt"
@@ -87,7 +92,7 @@ func (p *GoogleProvider) CreateRealtimeSession(ctx context.Context, model string
 	}
 	model = insights.ResolveOptionDefault(model, DefaultLiveModel)
 
-	conn, err := p.client.Live.Connect(ctx, model, buildLiveConnectConfig(opts))
+	conn, err := p.client.Live.Connect(ctx, model, buildLiveConnectConfig(opts, p.service))
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to gemini live session: %w", err)
 	}
@@ -110,12 +115,22 @@ func ResolveLiveModel(service *insights.ServiceConfig) string {
 	return insights.ResolveOptionDefault(configured, DefaultLiveModel)
 }
 
+// resolveLiveSilenceDurationMs reads the silence_duration_ms option. Blank,
+// non-numeric, nonpositive and out-of-range values keep the 1000ms default.
+func resolveLiveSilenceDurationMs(service *insights.ServiceConfig) int32 {
+	ms := serviceOptionInt(service, "silence_duration_ms", defaultLiveSilenceDurationMs)
+	if ms > math.MaxInt32 {
+		return defaultLiveSilenceDurationMs
+	}
+	return int32(ms)
+}
+
 // buildLiveConnectConfig maps provider-agnostic options onto the Live setup.
 // SpeakingRate and the agent language have no Live API counterpart: the caller
 // folds them into SystemInstruction instead. The agent language must never
 // reach SpeechConfig, because it describes the explanation flow, not the
 // pronunciation of the words being taught.
-func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveConnectConfig {
+func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions, service *insights.ServiceConfig) *genai.LiveConnectConfig {
 	if opts == nil {
 		opts = &insights.RealtimeSessionOptions{}
 	}
@@ -127,15 +142,15 @@ func buildLiveConnectConfig(opts *insights.RealtimeSessionOptions) *genai.LiveCo
 		// Start-of-speech stays at Gemini's default: a low sensitivity misses
 		// short one-word answers ("yes", "B", a repeated vocabulary word). The low
 		// end sensitivity and the padding keep a keyboard click, a cough, or a brief
-		// pause from chopping the model's own audio. The 1200ms silence window is a
-		// general-purpose balance across agent use cases: it allows brief
+		// pause from chopping the model's own audio. The silence window follows the
+		// silence_duration_ms option and defaults to 1000ms: it allows brief
 		// conversational pauses, with model generation latency and participant
 		// barge-in as the safety net.
 		RealtimeInputConfig: &genai.RealtimeInputConfig{
 			AutomaticActivityDetection: &genai.AutomaticActivityDetection{
 				EndOfSpeechSensitivity: genai.EndSensitivityLow,
 				PrefixPaddingMs:        genai.Ptr(int32(300)),
-				SilenceDurationMs:      genai.Ptr(int32(1200)),
+				SilenceDurationMs:      genai.Ptr(resolveLiveSilenceDurationMs(service)),
 			},
 			// Keep non-activity frames (room hum, background media) out of the user's turn input.
 			TurnCoverage: genai.TurnCoverageTurnIncludesOnlyActivity,

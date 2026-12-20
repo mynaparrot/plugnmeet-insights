@@ -578,6 +578,7 @@ func (a *AIAgent) TelemetrySnapshot(endReason string) insightsstore.AIAgentSessi
 		DelegationThinkingOutputTokens:       state.delegationThinkingOutputTokens,
 
 		AudioMillis:          state.audioMillis,
+		TextItems:            state.textItems,
 		AvatarMillis:         a.avatarMillis(),
 		AvatarProvider:       a.avatarProvider,
 		CustomAvatarProvider: a.customAvatarProvider,
@@ -694,6 +695,7 @@ func (a *AIAgent) seedStateFromTelemetry(t *insightsstore.AIAgentSessionTelemetr
 	state.delegationAudioOutputTokens = t.DelegationAudioOutputTokens
 	state.delegationThinkingOutputTokens = t.DelegationThinkingOutputTokens
 	state.audioMillis = t.AudioMillis
+	state.textItems = t.TextItems
 	state.summaryInputTokens = t.SummaryInputTokens
 	state.summaryOutputTokens = t.SummaryOutputTokens
 	state.speechEvalInputTokens = t.SpeechEvalInputTokens
@@ -755,16 +757,38 @@ func (a *AIAgent) buildReconnectHandoff() string {
 	}
 }
 
+// finalize closes the session's accounting: from here on a late usage report
+// may neither change the counters nor overwrite the final record.
+func (a *AIAgent) finalize() {
+	a.stateMu.Lock()
+	a.finalized = true
+	a.stateMu.Unlock()
+}
+
+// isFinalized reports whether Stop already flushed the final snapshot.
+func (a *AIAgent) isFinalized() bool {
+	a.stateMu.Lock()
+	defer a.stateMu.Unlock()
+	return a.finalized
+}
+
 // persistTelemetry writes the snapshot with a context of its own: Stop cancels
 // a.ctx first, and the flush must still land.
 func (a *AIAgent) persistTelemetry(endReason string) {
 	if a.store == nil {
 		return
 	}
+	a.persistMu.Lock()
+	defer a.persistMu.Unlock()
+	// A running snapshot must not overwrite the record Stop already finalized.
+	if endReason == "" && a.isFinalized() {
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), aiAgentTelemetryTimeout)
 	defer cancel()
 
-	if err := a.store.SaveAIAgentSessionTelemetry(ctx, a.roomId, a.TelemetrySnapshot(endReason)); err != nil {
+	snapshot := a.TelemetrySnapshot(endReason)
+	if err := a.store.SaveAIAgentSessionTelemetry(ctx, a.roomId, snapshot); err != nil {
 		a.logger.WithError(err).Debug("ai agent: failed to save the session telemetry")
 	}
 }
@@ -783,6 +807,7 @@ func (a *AIAgent) logUsage() {
 		"delegationInputTokens":  state.delegationInputTokens,
 		"delegationOutputTokens": state.delegationOutputTokens,
 		"audioMillis":            state.audioMillis,
+		"textItems":              state.textItems,
 		"avatarMillis":           a.avatarMillis(),
 		"avatarProvider":         a.avatarProvider,
 		"durationMs":             time.Since(a.startedAt).Milliseconds(),
@@ -791,6 +816,11 @@ func (a *AIAgent) logUsage() {
 
 func (a *AIAgent) recordUsage(ev insights.RealtimeEvent) {
 	a.stateMu.Lock()
+	if a.finalized {
+		// A usage report that outlived the final snapshot of the stop is dropped.
+		a.stateMu.Unlock()
+		return
+	}
 	a.state.inputTokens += ev.InputTokens
 	a.state.outputTokens += ev.OutputTokens
 	a.state.cachedInputTokens += uint64(ev.CachedInputTokens)
@@ -824,6 +854,7 @@ func (a *AIAgent) recordUsage(ev insights.RealtimeEvent) {
 	a.state.delegationAudioOutputTokens += uint64(ev.DelegationAudioOutputTokens)
 	a.state.delegationThinkingOutputTokens += uint64(ev.DelegationThinkingOutputTokens)
 	a.state.audioMillis += ev.AudioMillis
+	a.state.textItems += ev.TextItems
 	audioMillis := a.state.audioMillis
 	cumulativePrompt := a.state.inputTokens + a.state.delegationInputTokens
 	a.stateMu.Unlock()

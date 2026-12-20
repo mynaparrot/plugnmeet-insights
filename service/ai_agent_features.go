@@ -62,6 +62,7 @@ const (
 	// Shape limits of the host-supplied custom provider (BYOK/BYOP).
 	AIAgentCustomProviderGoogle      = "google"
 	aiAgentCustomProviderOpenAI      = "openai"
+	aiAgentCustomProviderXAI         = "xai"
 	aiAgentCustomProviderMaxProvider = 32
 	aiAgentCustomProviderMaxAPIKey   = 512
 	AIAgentCustomProviderMaxEndpoint = 512
@@ -406,7 +407,7 @@ func optionalTrimmedString(value string, max int) *string {
 func ValidateAIAgentCustomProvider(cp *plugnmeet.InsightsAIAgentCustomProvider, log *logrus.Entry) error {
 	provider := strings.ToLower(strings.TrimSpace(cp.GetProvider()))
 	switch provider {
-	case AIAgentCustomProviderGoogle, aiAgentCustomProviderOpenAI:
+	case AIAgentCustomProviderGoogle, aiAgentCustomProviderOpenAI, aiAgentCustomProviderXAI:
 	default:
 		log.WithError(insights.ErrAIAgentInvalidRequest).Warnf("custom ai provider refused: unsupported provider (%s)", provider)
 		return insights.ErrAIAgentInvalidRequest

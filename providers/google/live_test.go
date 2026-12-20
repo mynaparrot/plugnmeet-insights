@@ -315,7 +315,7 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 		},
 	}
 
-	cfg := buildLiveConnectConfig(opts)
+	cfg := buildLiveConnectConfig(opts, nil)
 
 	if len(cfg.ResponseModalities) != 1 || cfg.ResponseModalities[0] != genai.ModalityAudio {
 		t.Fatalf("unexpected response modalities: %v", cfg.ResponseModalities)
@@ -340,7 +340,7 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 	if activity.PrefixPaddingMs == nil || *activity.PrefixPaddingMs != 300 {
 		t.Fatalf("unexpected prefix padding: %v", activity.PrefixPaddingMs)
 	}
-	if activity.SilenceDurationMs == nil || *activity.SilenceDurationMs != 1200 {
+	if activity.SilenceDurationMs == nil || *activity.SilenceDurationMs != 1000 {
 		t.Fatalf("unexpected silence duration: %v", activity.SilenceDurationMs)
 	}
 	if cfg.RealtimeInputConfig.TurnCoverage != genai.TurnCoverageTurnIncludesOnlyActivity {
@@ -374,7 +374,7 @@ func TestBuildLiveConnectConfig(t *testing.T) {
 }
 
 func TestBuildLiveConnectConfigMinimal(t *testing.T) {
-	cfg := buildLiveConnectConfig(&insights.RealtimeSessionOptions{})
+	cfg := buildLiveConnectConfig(&insights.RealtimeSessionOptions{}, nil)
 
 	if cfg.SystemInstruction != nil {
 		t.Fatal("empty options must not set a system instruction")
@@ -389,9 +389,49 @@ func TestBuildLiveConnectConfigMinimal(t *testing.T) {
 	assertLiveCompression(t, cfg, 36000, 28000)
 
 	// An agent language without a voice still has no Live API counterpart.
-	agent := buildLiveConnectConfig(&insights.RealtimeSessionOptions{AgentLang: "es-MX"})
+	agent := buildLiveConnectConfig(&insights.RealtimeSessionOptions{AgentLang: "es-MX"}, nil)
 	if agent.SpeechConfig != nil {
 		t.Fatalf("an agent language alone must not set a speech config: %+v", agent.SpeechConfig)
+	}
+}
+
+func TestBuildLiveConnectConfigSilenceDuration(t *testing.T) {
+	tests := []struct {
+		name    string
+		service *insights.ServiceConfig
+		want    int32
+	}{
+		{name: "omitted uses the default", service: nil, want: 1000},
+		{name: "empty options use the default", service: &insights.ServiceConfig{}, want: 1000},
+		{name: "blank uses the default", service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "  "}}, want: 1000},
+		{name: "default keyword uses the default", service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "default"}}, want: 1000},
+		{name: "configured value is honored", service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "900"}}, want: 900},
+		{name: "zero uses the default", service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "0"}}, want: 1000},
+		{name: "negative uses the default", service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "-100"}}, want: 1000},
+		{name: "invalid uses the default", service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "fast"}}, want: 1000},
+		{name: "above int32 uses the default", service: &insights.ServiceConfig{Options: map[string]interface{}{"silence_duration_ms": "2147483648"}}, want: 1000},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := buildLiveConnectConfig(&insights.RealtimeSessionOptions{SystemInstruction: "You are a tutor.", Voice: "Aoede"}, tt.service)
+			activity := cfg.RealtimeInputConfig.AutomaticActivityDetection
+			if activity == nil {
+				t.Fatal("automatic activity detection not configured")
+			}
+			if activity.SilenceDurationMs == nil || *activity.SilenceDurationMs != tt.want {
+				t.Fatalf("silence duration = %v, want %d", activity.SilenceDurationMs, tt.want)
+			}
+			if activity.EndOfSpeechSensitivity != genai.EndSensitivityLow {
+				t.Fatalf("unexpected end sensitivity: %s", activity.EndOfSpeechSensitivity)
+			}
+			if activity.PrefixPaddingMs == nil || *activity.PrefixPaddingMs != 300 {
+				t.Fatalf("unexpected prefix padding: %v", activity.PrefixPaddingMs)
+			}
+			if cfg.RealtimeInputConfig.TurnCoverage != genai.TurnCoverageTurnIncludesOnlyActivity {
+				t.Fatalf("unexpected turn coverage: %s", cfg.RealtimeInputConfig.TurnCoverage)
+			}
+		})
 	}
 }
 

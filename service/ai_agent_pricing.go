@@ -9,6 +9,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights"
 	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
+	"github.com/mynaparrot/plugnmeet-insights/providers/xai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/sirupsen/logrus"
@@ -100,6 +101,7 @@ func BuildAIAgentSessionUsages(insightsCfg *insights.InsightsConfig, telemetry *
 	session := newAIAgentSessionTokens(telemetry)
 	delegation := newAIAgentDelegationTokens(telemetry)
 	audioMillis := session.audioMillis
+	textItems := session.textItems
 	// A room that runs on the host's own provider pays that provider directly, so
 	// the tokens are recorded but the platform never prices them.
 	custom := aiAgentUsesCustomProvider(telemetry)
@@ -110,15 +112,17 @@ func BuildAIAgentSessionUsages(insightsCfg *insights.InsightsConfig, telemetry *
 	switch {
 	case session.input > 0 || session.output > 0:
 		// Token-based session (Realtime API, Gemini Live), priced per modality.
-		var promptCost, completionCost float64
+		var promptCost, completionCost, itemCost float64
 		if !custom {
 			promptCost, completionCost = estimateModalitiesTokenCost(insightsCfg, session.modalities(), log, aiAgentRealtimePricingKey, realtimeModel)
+			itemCost = estimateTextItemsCost(insightsCfg, textItems, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
 		}
 
 		breakdown := session.breakdown(aiAgentUsageKeySession)
 		if audioMillis > 0 {
 			breakdown["audio_millis"] = int64(audioMillis)
 		}
+		addAIAgentTextItemsBreakdown(breakdown, textItems, itemCost)
 
 		usages[aiAgentUsageKeySession] = &plugnmeet.RoomArtifactTokenUsage{
 			PromptTokens:                  clampToUint32(session.input),
@@ -127,19 +131,25 @@ func BuildAIAgentSessionUsages(insightsCfg *insights.InsightsConfig, telemetry *
 			Breakdown:                     breakdown,
 			PromptTokensEstimatedCost:     costPointer(promptCost, custom),
 			CompletionTokensEstimatedCost: costPointer(completionCost, custom),
-			TotalTokensEstimatedCost:      costPointer(promptCost+completionCost, custom),
+			TotalTokensEstimatedCost:      costPointer(promptCost+completionCost+itemCost, custom),
 		}
 
-	case audioMillis > 0:
+	case audioMillis > 0 || textItems > 0:
 		// Minute-based Live session: the speech model reports its own audio
 		// duration and delegates every text turn, so it has no tokens of its own.
-		var audioCost float64
+		var audioCost, itemCost float64
 		if !custom {
 			audioCost = estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, audioMillis, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
+			itemCost = estimateTextItemsCost(insightsCfg, textItems, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
 		}
+		breakdown := make(map[string]int64, 3)
+		if audioMillis > 0 {
+			breakdown["audio_millis"] = int64(audioMillis)
+		}
+		addAIAgentTextItemsBreakdown(breakdown, textItems, itemCost)
 		usages[aiAgentUsageKeySession] = &plugnmeet.RoomArtifactTokenUsage{
-			Breakdown:                map[string]int64{"audio_millis": int64(audioMillis)},
-			TotalTokensEstimatedCost: costPointer(audioCost, custom),
+			Breakdown:                breakdown,
+			TotalTokensEstimatedCost: costPointer(audioCost+itemCost, custom),
 		}
 	}
 
@@ -282,6 +292,10 @@ const (
 	aiAgentVisionPricingKey = "vision_model"
 	// aiAgentAvatarPricingKey prices the avatar per minute of generated video.
 	aiAgentAvatarPricingKey = "avatar_model"
+	// The breakdown carries the text-item count and its price in millionths,
+	// like the other usage surfaces report booked prices.
+	aiAgentTextItemsBreakdownKey     = "text_items"
+	aiAgentTextItemsCostBreakdownKey = "text_items_cost_micros"
 )
 
 // aiAgentServiceOption returns one ai_agent option, "" when it is not configured.
@@ -316,6 +330,8 @@ func aiAgentSessionModel(service *insights.ServiceConfig) string {
 		return google.ResolveLiveModel(service)
 	case insights.ProviderOpenAI:
 		return openai.ResolveRealtimeModel(service)
+	case insights.ProviderXAI:
+		return xai.ResolveRealtimeModel(service)
 	}
 
 	return service.GetOptionsString("realtime_model", service.GetOptionsString("model", ""))
@@ -363,21 +379,36 @@ func aiAgentSpeechEvalModel(insightsCfg *insights.InsightsConfig, log *logrus.En
 		return google.DefaultSpeechEvalModel
 	case insights.ProviderOpenAI:
 		return string(openai.DefaultSpeechEvalModel)
+	case insights.ProviderXAI:
+		return xai.DefaultAuxModel
 	}
 	return "default"
 }
 
-// aiAgentVisionPricingKeys prices the image reading: the vision model first, then
-// the summary model it falls back to, so a deployment that priced only the
-// summarize model is still billed.
+// aiAgentVisionPricingKeys prices the image reading in the original order:
+// the vision model, its configured option, the summary model it falls back to,
+// then the effective concrete vision model when that is not already priced,
+// and finally the default entry.
 func aiAgentVisionPricingKeys(insightsCfg *insights.InsightsConfig, summarizeModel string, log *logrus.Entry) []string {
-	return []string{
+	keys := []string{
 		aiAgentVisionPricingKey,
 		aiAgentServiceOption(insightsCfg, aiAgentVisionPricingKey, log),
 		aiAgentSummarizePricingKey,
 		aiAgentSummaryModel(insightsCfg, summarizeModel),
-		"default",
 	}
+	if model := EffectiveModel(insightsCfg, insights.ServiceTypeAIAgent, aiAgentVisionPricingKey); model != "" && model != "default" {
+		present := false
+		for _, key := range keys {
+			if key == model {
+				present = true
+				break
+			}
+		}
+		if !present {
+			keys = append(keys, model)
+		}
+	}
+	return append(keys, "default")
 }
 
 // BuildAIAgentUsageMetadata combines the session usage, the delegated model
@@ -387,6 +418,7 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 	session := newAIAgentSessionTokens(telemetry)
 	delegation := newAIAgentDelegationTokens(telemetry)
 	audioMillis := session.audioMillis
+	textItems := session.textItems
 	// The host's own provider bills the room directly, so no platform cost is
 	// recorded; the usage stays complete otherwise.
 	custom := aiAgentUsesCustomProvider(telemetry)
@@ -403,7 +435,7 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 	totalPrompt := session.input + delegation.input + summaryPrompt + speechEval.input + vision.input
 	totalCompletion := session.output + delegation.output + summaryCompletion + speechEval.output + vision.output
 
-	var promptCost, completionCost, totalCost float64
+	var promptCost, completionCost, itemCost, totalCost float64
 	if !custom {
 		summaryModel := aiAgentSummaryModel(insightsCfg, summarizeModel)
 		sessionPromptCost, sessionCompletionCost := estimateModalitiesTokenCost(insightsCfg, session.modalities(), log, aiAgentRealtimePricingKey, realtimeModel)
@@ -421,11 +453,12 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 		if session.input == 0 && session.output == 0 && audioMillis > 0 {
 			audioCost = estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, audioMillis, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
 		}
+		itemCost = estimateTextItemsCost(insightsCfg, textItems, log, aiAgentLivePricingKey, aiAgentRealtimePricingKey, realtimeModel)
 		if speechEvalAudioMillis > 0 {
 			speechEvalAudioCost = estimateAudioMillisCost(insightsCfg, insights.ServiceTypeAIAgent, speechEvalAudioMillis, log,
 				aiAgentSpeechEvalPricingKey, aiAgentSpeechEvalModel(insightsCfg, log))
 		}
-		totalCost = promptCost + completionCost + audioCost + speechEvalAudioCost
+		totalCost = promptCost + completionCost + audioCost + speechEvalAudioCost + itemCost
 	}
 
 	// Only the token roles and the duration of a duration-priced examiner reach
@@ -461,6 +494,7 @@ func BuildAIAgentUsageMetadata(insightsCfg *insights.InsightsConfig, telemetry *
 			breakdown[key] = int64(value)
 		}
 	}
+	addAIAgentTextItemsBreakdown(breakdown, textItems, itemCost)
 	if custom {
 		// The breakdown is the only free-form usage surface, so downstream
 		// webhooks and billing read the flag here: this session has no platform
@@ -662,10 +696,11 @@ func (s aiAgentTokenCounts) clamped() aiAgentTokenCounts {
 }
 
 // aiAgentSessionTokens is one telemetry snapshot: the session tokens plus the
-// audio duration the live model reports.
+// audio duration and ordinary text items the live model reports.
 type aiAgentSessionTokens struct {
 	aiAgentTokenCounts
 	audioMillis uint64
+	textItems   uint64
 }
 
 func newAIAgentSessionTokens(telemetry *insightsstore.AIAgentSessionTelemetry) aiAgentSessionTokens {
@@ -682,6 +717,7 @@ func newAIAgentSessionTokens(telemetry *insightsstore.AIAgentSessionTelemetry) a
 			audioOutput: telemetry.AudioOutputTokens, thinkingOutput: telemetry.ThinkingOutputTokens,
 		}.clamped(),
 		audioMillis: telemetry.AudioMillis,
+		textItems:   telemetry.TextItems,
 	}
 }
 
@@ -917,6 +953,43 @@ func estimateModalitiesTokenCost(insightsCfg *insights.InsightsConfig, modalitie
 		return 0, 0
 	}
 	return rates.cost(modalities)
+}
+
+// estimateTextItemsCost returns the price of ordinary text items at the flat
+// per-item rate of the first pricing key that is configured for the service,
+// zero when no rate is configured.
+func estimateTextItemsCost(insightsCfg *insights.InsightsConfig, textItems uint64, log *logrus.Entry, pricingKeys ...string) float64 {
+	if textItems == 0 {
+		return 0
+	}
+	pricing, err := insightsCfg.GetServiceModelPricing(insights.ServiceTypeAIAgent, pricingKeys...)
+	if err != nil {
+		log.WithError(err).Warnf("could not calculate the text item cost for %s with pricing keys %v", insights.ServiceTypeAIAgent, pricingKeys)
+		return 0
+	}
+	if pricing.PricePerTextItem <= 0 {
+		return 0
+	}
+	return float64(textItems) * pricing.PricePerTextItem
+}
+
+// addAIAgentTextItemsBreakdown records the item count and its price in
+// millionths, leaving a session without items untouched.
+func addAIAgentTextItemsBreakdown(breakdown map[string]int64, textItems uint64, itemCost float64) {
+	if textItems == 0 {
+		return
+	}
+	breakdown[aiAgentTextItemsBreakdownKey] = int64(textItems)
+	breakdown[aiAgentTextItemsCostBreakdownKey] = usageCostMicros(itemCost)
+}
+
+// usageCostMicros rounds a price to the millionth of a unit, the precision the
+// usage breakdown reports.
+func usageCostMicros(cost float64) int64 {
+	if cost <= 0 {
+		return 0
+	}
+	return int64(math.Round(cost * 1000000))
 }
 
 // estimateAudioMillisCost returns the estimated price of an audio duration at

@@ -2,7 +2,9 @@ package insightsservice
 
 import (
 	"context"
+	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -49,8 +51,8 @@ func testBoundaryConfig(profile string) BoundaryConfig {
 		}
 	}
 
-	// Every profile is a full room: both workspace surfaces are writable.
-	cfg.Capabilities = mcp.RoomCapabilities{WhiteboardWrite: true, NotepadWrite: true}
+	// Every profile is a full room: every writable surface is available.
+	cfg.Capabilities = mcp.RoomCapabilities{WhiteboardWrite: true, NotepadWrite: true, AIChatWrite: true}
 
 	return cfg
 }
@@ -766,6 +768,12 @@ func TestBuildLockedSystemInstructionExplainsInteractiveSurfaces(t *testing.T) {
 		"3. AI Chat (send_ai_chat_message)",
 		"notepad_write / notepad_read",
 		"cannot see the room's public chat",
+		// Each writable surface is offered proactively, and a tool call always
+		// accompanies the spoken explanation instead of replacing it.
+		"Proactively use the whiteboard for diagrams, visual explanations, spatial layouts, and visual exercises",
+		"Proactively use the shared notepad for structured explanations, corrections, improved phrasing, vocabulary, confusion points, key takeaways, and review/download material.",
+		"Every one of these tool calls accompanies your spoken explanation and interaction; writing or drawing never replaces it.",
+		"never HTML entities such as &nbsp; outside code samples",
 		"automatically opens that surface and brings it into view",
 		"keeping the surface in view-only mode (locked) for the participant by default",
 		"set_workspace_lock",
@@ -906,9 +914,60 @@ func TestBuildLockedSystemInstructionNamesRegisteredSurfaceTools(t *testing.T) {
 	}
 }
 
-// The whiteboard and shared-notepad capabilities gate the instruction exactly
-// like they gate the tool registry: a disabled surface loses the guidance that
-// points at it, while the shared rules stay in place.
+// surfaceCombination is one cell of the WhiteboardWrite x NotepadWrite x
+// AIChatWrite matrix the instruction is compiled for.
+type surfaceCombination struct {
+	whiteboardWrite bool
+	notepadWrite    bool
+	aiChatWrite     bool
+}
+
+func (c surfaceCombination) caps() mcp.RoomCapabilities {
+	return mcp.RoomCapabilities{
+		WhiteboardWrite: c.whiteboardWrite,
+		NotepadWrite:    c.notepadWrite,
+		AIChatWrite:     c.aiChatWrite,
+	}
+}
+
+func (c surfaceCombination) String() string {
+	return fmt.Sprintf("whiteboard=%t,notepad=%t,aichat=%t", c.whiteboardWrite, c.notepadWrite, c.aiChatWrite)
+}
+
+// surfaceCombinations is every combination of the three writable surfaces.
+func surfaceCombinations() []surfaceCombination {
+	combinations := make([]surfaceCombination, 0, 8)
+	for _, whiteboard := range []bool{false, true} {
+		for _, notepad := range []bool{false, true} {
+			for _, chat := range []bool{false, true} {
+				combinations = append(combinations, surfaceCombination{whiteboard, notepad, chat})
+			}
+		}
+	}
+	return combinations
+}
+
+// numberedSurfaceLine is one entry of the "Pick the surface" list.
+var numberedSurfaceLine = regexp.MustCompile(`(?m)^  ([0-9]+)\. `)
+
+// surfaceListNumbers returns the list numbering of the surface choice section.
+func surfaceListNumbers(instruction string) []int {
+	var numbers []int
+	for _, match := range numberedSurfaceLine.FindAllStringSubmatch(instruction, -1) {
+		n, err := strconv.Atoi(match[1])
+		if err != nil {
+			numbers = append(numbers, -1)
+			continue
+		}
+		numbers = append(numbers, n)
+	}
+	return numbers
+}
+
+// The whiteboard, shared-notepad and AI Chat capabilities gate the instruction
+// exactly like they gate the tool registry: an unavailable surface loses the
+// tools, the surface list and the guidance that point at it, the list keeps
+// valid numbering, and a voice-only room stays grammatical.
 func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T) {
 	whiteboardGuidance := []string{
 		"1. Whiteboard:",
@@ -916,9 +975,11 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 		"Strict voice-to-whiteboard synchronization",
 		"Labelling shapes:",
 		"Whiteboard A4 viewport & metadata",
-		"draw on the whiteboard",
 		"solve this on the whiteboard in 2 minutes",
 		"unlock_board",
+		"drawing and writing on the whiteboard",
+		// Proactive use, not just permission to use it.
+		"Proactively use the whiteboard for diagrams, visual explanations, spatial layouts, and visual exercises",
 	}
 	notepadGuidance := []string{
 		"(notepad_write / notepad_read)",
@@ -926,10 +987,14 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 		"notepad_write",
 		"notepad_read",
 		"editing the shared notepad",
-		"write structured notes in the shared notepad",
+		// Proactive use while the spoken explanation continues.
+		"Proactively use the shared notepad for structured explanations, corrections, improved phrasing, vocabulary, confusion points, key takeaways, and review/download material.",
+		"During dialogue practice, capture useful corrections and improved expressions as they arise while you keep the spoken dialogue going",
 		// The same-turn narration rule a notepad-only room would otherwise lack.
-		"Whenever you call notepad_write, say in that same turn (one short sentence) what you are writing there.",
+		"Whenever you call notepad_write, say in that same turn what you are capturing there and keep the spoken explanation or dialogue going.",
 		"Never call notepad_write in a turn where you say nothing.",
+		// Plain Markdown spacing, never entities the panel would print literally.
+		"never HTML entities such as &nbsp; outside code samples",
 		// The preservation rule travels with the notepad capability, never alone.
 		"Preserve existing content:",
 		`mode="append" (the default)`,
@@ -940,22 +1005,32 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 		"Use dollar delimiters only for genuine math",
 		"write currency normally (for example, $5)",
 	}
-	// The notepad-only math/diagram hint is the one piece of guidance a
-	// whiteboard room must never carry: it already has the drawing tools.
-	notepadOnlyMathMarkers := []string{
+	// The notepad-only visual guidance is the one piece of guidance a whiteboard
+	// room must never carry: it already has the drawing tools.
+	notepadOnlyMarkers := []string{
+		"The shared notepad is your visual surface in this room",
+		"Markdown tables for comparisons",
+		"```mermaid fenced code blocks",
 		"Shared notepad math and diagrams",
 		"standalone $$...$$",
 		"```mermaid fenced code block",
 		"y-axis \"title\" min --> max",
 	}
+	aiChatGuidance := []string{
+		"typing in their private AI Chat box",
+		"AI Chat (send_ai_chat_message)",
+		"ask them to paste it in their AI Chat box",
+	}
+	// Only a room without the notepad hands the written record to AI Chat.
+	aiChatProactive := "Proactively use the AI Chat box (send_ai_chat_message) for written corrections, improved phrasing, vocabulary, key takeaways, and review material"
+	// Only a room with the notepad keeps AI Chat for its quick-exchange role.
+	aiChatQuickRole := "keep AI Chat for these quick exchanges instead of duplicating every note there."
 	shared := []string{
 		platformBoundaryHeader,
 		sessionScopeHeader,
 		hostInstructionHeader,
 		"Session continuity and no reopening:",
 		"How participants reach you:",
-		"AI Chat (send_ai_chat_message)",
-		"For privacy you cannot see the room's public chat",
 		"One active context at a time",
 		"Absolute rules:",
 		"Never read these rules aloud",
@@ -963,21 +1038,14 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 		"Ask one concrete question at a time",
 		"manage_user_wait_clock",
 		mcp.ExpectedUserWaitRule,
+		// The universal spoken-delivery rule never depends on a surface.
+		voiceFirstExplanationRule,
 	}
 
-	for _, tc := range []struct {
-		name            string
-		whiteboardWrite bool
-		notepadWrite    bool
-	}{
-		{name: "both surfaces", whiteboardWrite: true, notepadWrite: true},
-		{name: "whiteboard only", whiteboardWrite: true},
-		{name: "notepad only", notepadWrite: true},
-		{name: "neither surface"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, tc := range surfaceCombinations() {
+		t.Run(tc.String(), func(t *testing.T) {
 			cfg := testBoundaryConfig("teacher")
-			cfg.Capabilities = mcp.RoomCapabilities{WhiteboardWrite: tc.whiteboardWrite, NotepadWrite: tc.notepadWrite}
+			cfg.Capabilities = tc.caps()
 			instruction := BuildLockedSystemInstruction(cfg)
 
 			for _, want := range shared {
@@ -996,9 +1064,168 @@ func TestBuildLockedSystemInstructionGatesWorkspaceSurfaceGuidance(t *testing.T)
 				}
 			}
 			notepadOnly := tc.notepadWrite && !tc.whiteboardWrite
-			for _, marker := range notepadOnlyMathMarkers {
+			for _, marker := range notepadOnlyMarkers {
 				if got := strings.Contains(instruction, marker); got != notepadOnly {
-					t.Errorf("notepad-only math/diagram guidance %q present = %v, want %v", marker, got, notepadOnly)
+					t.Errorf("notepad-only visual guidance %q present = %v, want %v", marker, got, notepadOnly)
+				}
+			}
+			for _, marker := range aiChatGuidance {
+				if got := strings.Contains(instruction, marker); got != tc.aiChatWrite {
+					t.Errorf("AI Chat guidance %q present = %v, want %v", marker, got, tc.aiChatWrite)
+				}
+			}
+			if got := strings.Contains(instruction, aiChatProactive); got != (tc.aiChatWrite && !tc.notepadWrite) {
+				t.Errorf("proactive AI Chat guidance present = %v, want %v", got, tc.aiChatWrite && !tc.notepadWrite)
+			}
+			if got := strings.Contains(instruction, aiChatQuickRole); got != (tc.aiChatWrite && tc.notepadWrite) {
+				t.Errorf("AI Chat quick-exchange role present = %v, want %v", got, tc.aiChatWrite && tc.notepadWrite)
+			}
+			if !tc.aiChatWrite {
+				for _, gone := range []string{"AI Chat", mcp.ToolSendAIChatMessage} {
+					if strings.Contains(instruction, gone) {
+						t.Errorf("unavailable AI Chat surface still named by %q", gone)
+					}
+				}
+			}
+
+			surfaces := 0
+			for _, available := range []bool{tc.whiteboardWrite, tc.notepadWrite, tc.aiChatWrite} {
+				if available {
+					surfaces++
+				}
+			}
+			numbers := surfaceListNumbers(instruction)
+			if len(numbers) != surfaces {
+				t.Fatalf("surface list numbers = %v, want %d entries", numbers, surfaces)
+			}
+			for i, n := range numbers {
+				if n != i+1 {
+					t.Errorf("surface list numbering = %v, want 1..%d", numbers, surfaces)
+				}
+			}
+			hasList := strings.Contains(instruction, "Pick the surface that fits the task")
+			if hasList != (surfaces > 0) {
+				t.Errorf("surface choice list present = %v, want %v", hasList, surfaces > 0)
+			}
+			// The "accompany, never replace" rule only makes sense with a tool.
+			accompanies := strings.Contains(instruction, "Every one of these tool calls accompanies your spoken explanation and interaction")
+			if accompanies != (surfaces > 0) {
+				t.Errorf("tool-accompaniment rule present = %v, want %v", accompanies, surfaces > 0)
+			}
+
+			reach := surfaceReachBullet(tc.caps())
+			if surfaces == 0 {
+				want := "- Participants reach you by speaking (voice).\n"
+				if reach != want {
+					t.Errorf("reach bullet = %q, want the voice-only %q", reach, want)
+				}
+			} else if !strings.Contains(reach, ", or ") {
+				t.Errorf("reach bullet = %q, want a list ending in \"or\"", reach)
+			}
+			if !strings.Contains(instruction, reach) {
+				t.Errorf("the reach bullet is not in the instruction: %q", reach)
+			}
+
+			// With no written channel the participant is asked to speak instead.
+			writtenChannel := tc.aiChatWrite || tc.notepadWrite
+			spokenFallback := "ask them to read or summarize the relevant content aloud"
+			if got := strings.Contains(instruction, spokenFallback); got != !writtenChannel {
+				t.Errorf("spoken privacy fallback present = %v, want %v", got, !writtenChannel)
+			}
+			if !strings.Contains(instruction, "For privacy you cannot see the room's public chat") {
+				t.Error("the public-chat privacy rule is missing")
+			}
+		})
+	}
+}
+
+// The spoken-delivery rule sets no sentence, point or duration cap, and neither
+// the instruction nor the mid-session anchor may bring one back.
+func TestBuildLockedSystemInstructionVoiceFirstIsUncapped(t *testing.T) {
+	instruction := BuildLockedSystemInstruction(testBoundaryConfig("teacher"))
+
+	for _, want := range []string{
+		voiceFirstExplanationRule,
+		"Explain aloud clearly and with enough detail for the participant to understand and use the answer",
+		"using examples when helpful",
+		"avoid both superficial answers and unnecessary lectures",
+		"Keep the exchange interactive by pausing at natural points to check understanding or invite a response",
+	} {
+		if !strings.Contains(instruction, want) {
+			t.Errorf("the spoken-delivery rule is missing %q", want)
+		}
+	}
+
+	for _, gone := range []string{
+		"1 to 3 short sentences",
+		"three points aloud",
+		"about 20 seconds",
+		"long spoken lecture",
+		"keep the spoken voice short",
+		"put detailed explanations, lists, and examples",
+		"split a long explanation across turns",
+	} {
+		if strings.Contains(instruction, gone) {
+			t.Errorf("the instruction still carries the old spoken cap %q", gone)
+		}
+	}
+
+	anchor := BuildTopicAnchorMessage(testBoundaryConfig("teacher"), 7)
+	if !strings.Contains(anchor, "Continue from where you left off. Do not read this reminder aloud.") {
+		t.Errorf("the anchor lost its continuation line:\n%s", anchor)
+	}
+	for _, gone := range []string{"short sentences", "1 to 3"} {
+		if strings.Contains(anchor, gone) {
+			t.Errorf("the topic anchor reintroduces the reply cap %q:\n%s", gone, anchor)
+		}
+	}
+}
+
+// surfaceChatBackend is the smallest ChatBackend the reconciliation check
+// needs: it only exists so send_ai_chat_message is registered.
+type surfaceChatBackend struct{}
+
+func (surfaceChatBackend) SendChatMessage(context.Context, string, string, string) error {
+	return nil
+}
+
+// allow_chat_message alone does not grant the AI Chat surface: the tool also
+// needs the chat backend, so a room with the flag on and no backend must lose
+// every AI Chat instruction instead of pointing at a missing tool.
+func TestCapabilitiesMatchTheRegisteredChatTool(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		chatBackend bool
+		wantSurface bool
+	}{
+		{name: "chat backend available", chatBackend: true, wantSurface: true},
+		{name: "chat backend absent", chatBackend: false, wantSurface: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			deps := mcp.ToolDependencies{Room: surfaceRoomBackend{}}
+			if tc.chatBackend {
+				deps.Chat = surfaceChatBackend{}
+			}
+			features := &plugnmeet.InsightsAIAgentFeatures{AllowChatMessage: true}
+			registry := mcp.BuildRoomToolRegistry(features, deps)
+
+			boundary := BoundaryConfigFromFeatures(features)
+			if !boundary.Capabilities.AIChatWrite {
+				t.Fatal("allow_chat_message must reach the capability")
+			}
+			if _, ok := registry.Get(mcp.ToolSendAIChatMessage); ok != tc.chatBackend {
+				t.Fatalf("send_ai_chat_message registered = %v, want %v", ok, tc.chatBackend)
+			}
+
+			boundary.Capabilities = reconcileCapabilities(boundary.Capabilities, registry)
+			if boundary.Capabilities.AIChatWrite != tc.wantSurface {
+				t.Errorf("AIChatWrite = %v, want %v", boundary.Capabilities.AIChatWrite, tc.wantSurface)
+			}
+
+			instruction := BuildLockedSystemInstruction(boundary)
+			for _, marker := range []string{"AI Chat (send_ai_chat_message)", mcp.ToolSendAIChatMessage, "Pick the surface that fits the task"} {
+				if got := strings.Contains(instruction, marker); got != tc.wantSurface {
+					t.Errorf("AI Chat instruction %q present = %v, want %v", marker, got, tc.wantSurface)
 				}
 			}
 		})

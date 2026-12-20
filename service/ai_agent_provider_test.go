@@ -11,6 +11,7 @@ import (
 	"github.com/sirupsen/logrus"
 
 	"github.com/mynaparrot/plugnmeet-insights"
+	"github.com/mynaparrot/plugnmeet-insights/providers/xai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 )
 
@@ -68,6 +69,53 @@ func TestValidateAIAgentCustomProviderRules(t *testing.T) {
 		{name: "minimal", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {}, ok: true},
 		{name: "google", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.Provider = "google" }, ok: true},
 		{name: "unknown provider", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.Provider = "azure" }},
+		{name: "xai", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.Provider = "xai" }, ok: true},
+		{
+			name: "xai custom gateway endpoint",
+			mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+				cp.Provider = "xai"
+				cp.Endpoint = ptrTo("https://gw.example.com/v1")
+			},
+			ok: true,
+		},
+		{
+			name: "xai custom auth header",
+			mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+				cp.Provider = "xai"
+				cp.AuthHeader = ptrTo("x-api-key")
+			},
+			ok: true,
+		},
+		{
+			name: "xai delegation model",
+			mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+				cp.Provider = "xai"
+				cp.DelegationModel = ptrTo("grok-4.7")
+			},
+			ok: true,
+		},
+		{
+			name: "xai realtime model",
+			mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+				cp.Provider = "xai"
+				cp.RealtimeModel = ptrTo("grok-voice-2.0")
+			},
+			ok: true,
+		},
+		{
+			name: "xai http endpoint",
+			mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+				cp.Provider = "xai"
+				cp.Endpoint = ptrTo("http://gw.example.com/v1")
+			},
+		},
+		{
+			name: "xai forbidden auth header",
+			mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) {
+				cp.Provider = "xai"
+				cp.AuthHeader = ptrTo("Cookie")
+			},
+		},
 		{name: "empty key", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.ApiKey = "   " }},
 		{name: "key with a trailing newline", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.ApiKey = "sk-secret\n" }, ok: true},
 		{name: "key with an injected header", mut: func(cp *plugnmeet.InsightsAIAgentCustomProvider) { cp.ApiKey = "sk-secret\r\nX-Evil: 1" }},
@@ -124,6 +172,66 @@ func TestValidateAIAgentCustomProviderRules(t *testing.T) {
 				t.Fatal("the provider must be refused")
 			}
 		})
+	}
+}
+
+func TestCustomProviderServiceOptionsXAIDefaults(t *testing.T) {
+	cfg := &insights.InsightsConfig{}
+	account, service := buildCustomProviderConfig(cfg, &insightsstore.AIAgentCustomProviderConfig{
+		Provider: "xai",
+		APIKey:   "room-key",
+	})
+	if service.Provider != insights.ProviderXAI || account.Credentials.APIKey != "room-key" {
+		t.Fatalf("account/service = (%+v, %+v), want the room's xai account", account, service)
+	}
+	for key, want := range map[string]string{
+		"realtime_model":    xai.DefaultRealtimeModel,
+		"summarize_model":   xai.DefaultAuxModel,
+		"speech_eval_model": xai.DefaultAuxModel,
+		"vision_model":      xai.DefaultAuxModel,
+	} {
+		if got := service.GetOptionsString(key, ""); got != want {
+			t.Errorf("%s = %q, want %q", key, got, want)
+		}
+	}
+
+	_, overridden := buildCustomProviderConfig(cfg, &insightsstore.AIAgentCustomProviderConfig{
+		Provider:       "xai",
+		APIKey:         "room-key",
+		SummarizeModel: "grok-summarize",
+	})
+	if got := overridden.GetOptionsString("summarize_model", ""); got != "grok-summarize" {
+		t.Errorf("summarize_model = %q, want the room's explicit override", got)
+	}
+	if got := overridden.GetOptionsString("speech_eval_model", ""); got != xai.DefaultAuxModel {
+		t.Errorf("speech_eval_model = %q, want the shared default %q", got, xai.DefaultAuxModel)
+	}
+}
+
+func TestNewProviderRegistersTheXAIProvider(t *testing.T) {
+	args := &ProviderArgs{
+		Ctx:          context.Background(),
+		ProviderType: insights.ProviderXAI,
+		ProviderAccount: &insights.ProviderAccount{
+			ID:          "xai-account",
+			Credentials: insights.CredentialsConfig{APIKey: "test-key"},
+		},
+		ServiceConfig: &insights.ServiceConfig{Provider: insights.ProviderXAI},
+		Logger:        testLogger(),
+	}
+
+	provider, err := NewProvider(args)
+	if err != nil {
+		t.Fatalf("NewProvider() error = %v", err)
+	}
+	if _, ok := provider.(*xai.XAIProvider); !ok {
+		t.Fatalf("NewProvider() = %T, want *xai.XAIProvider", provider)
+	}
+
+	// The constructor requires the account's api key like the other providers.
+	args.ProviderAccount = &insights.ProviderAccount{ID: "xai-account"}
+	if _, err := NewProvider(args); err == nil {
+		t.Fatal("NewProvider() without an api key must fail")
 	}
 }
 
