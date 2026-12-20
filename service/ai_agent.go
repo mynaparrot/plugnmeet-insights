@@ -187,6 +187,7 @@ type aiAgentRuntimeState struct {
 	cacheWriteAudioInputTokens uint64
 	cacheWriteImageInputTokens uint64
 	audioMillis                uint64
+	textItems                  uint64
 	// delegationInputTokens and delegationOutputTokens belong to the delegated
 	// text model of a live session, so they never mix with the session tokens.
 	delegationInputTokens  uint32
@@ -247,6 +248,7 @@ type aiAgentLoop struct {
 	session insights.RealtimeSession
 	events  <-chan insights.RealtimeEvent
 	stop    chan struct{}
+	done    chan struct{}
 }
 
 // AIAgent is the visible in-room voice assistant: it joins the LiveKit room as a
@@ -306,6 +308,9 @@ type AIAgent struct {
 	// customProvider names the host's own provider the session runs on, whose
 	// usage has no platform cost; empty for the platform provider.
 	customProvider string
+	// providerType is the realtime provider of the session, so provider-specific
+	// context behavior stays off everywhere else.
+	providerType insights.ProviderType
 
 	// The realtime avatar publishing the lip-synced video of the agent. The
 	// provider bot joins the room as the agent's native twin, so the agent audio
@@ -621,6 +626,19 @@ func newAIAgentSpeechEvalProvider(args *AIAgentArgs, realtime insights.Provider,
 	})
 }
 
+// reconcileCapabilities drops a capability the registry never registered, so
+// the instruction can never point at a tool the model does not have. Only the
+// AI Chat surface can diverge: the room flag enables it while the tool also
+// needs the chat backend behind it.
+func reconcileCapabilities(caps mcp.RoomCapabilities, registry *mcp.Registry) mcp.RoomCapabilities {
+	if caps.AIChatWrite {
+		if _, ok := registry.Get(mcp.ToolSendAIChatMessage); !ok {
+			caps.AIChatWrite = false
+		}
+	}
+	return caps
+}
+
 // NewAIAgent connects a realtime provider session plus a visible LiveKit
 // participant and starts the agent's loops.
 //
@@ -727,6 +745,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		boundary.DisableSpeechEvaluation = true
 	}
 	registry := mcp.BuildRoomToolRegistry(args.Features, deps)
+	boundary.Capabilities = reconcileCapabilities(boundary.Capabilities, registry)
 
 	// Only the small cached guides are read here: no source is fetched. The
 	// instruction is built once the registry exists, so it carries both the
@@ -1099,6 +1118,7 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		store:              args.Store,
 		estimateCost:       args.EstimateCost,
 		customProvider:     args.CustomProvider,
+		providerType:       args.ProviderType,
 		summarize:          args.Summarize,
 		summarizeWindow:    args.SummarizeWindow,
 		inAudio:            make(chan mediasdk.PCM16Sample, aiAgentInAudioBuffer),
@@ -1339,7 +1359,9 @@ func (a *AIAgent) Stop(reason string) {
 	a.session = nil
 	a.sessionMu.Unlock()
 
-	a.teardown(session)
+	if a.teardown(session) {
+		a.drainRetiredSessionUsage(session)
+	}
 	// Flush before logUsage so the stored snapshot matches what is logged.
 	a.persistTelemetry(reason)
 	a.logUsage()
@@ -1355,7 +1377,7 @@ func (a *AIAgent) Stop(reason string) {
 // teardown releases the resources of the session, bounded by
 // aiAgentTeardownTimeout: a wedged SDK, socket or wait group is abandoned instead
 // of blocking the stop of the room.
-func (a *AIAgent) teardown(session insights.RealtimeSession) {
+func (a *AIAgent) teardown(session insights.RealtimeSession) bool {
 	released := make(chan struct{})
 	go func() {
 		defer close(released)
@@ -1390,8 +1412,10 @@ func (a *AIAgent) teardown(session insights.RealtimeSession) {
 
 	select {
 	case <-released:
+		return true
 	case <-time.After(aiAgentTeardownTimeout):
 		a.logger.WithField("timeout", aiAgentTeardownTimeout).Warn("ai agent: teardown timed out, continuing the stop")
+		return false
 	}
 }
 

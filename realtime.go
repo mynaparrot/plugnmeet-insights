@@ -159,6 +159,8 @@ type RealtimeEvent struct {
 	DelegationThinkingOutputTokens       uint32
 	// AudioMillis is the agent audio duration covered by a usage event, when known.
 	AudioMillis uint64
+	// TextItems is the count of ordinary client text items covered by a usage event, when known.
+	TextItems uint64
 	// TraceID correlates the event with server-side logs.
 	TraceID string
 }

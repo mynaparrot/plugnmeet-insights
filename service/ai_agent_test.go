@@ -24,6 +24,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights/mcp"
 	avatarservice "github.com/mynaparrot/plugnmeet-insights/providers/avatar"
 	"github.com/mynaparrot/plugnmeet-insights/providers/fake"
+	"github.com/mynaparrot/plugnmeet-insights/providers/xai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
 	"github.com/redis/go-redis/v9"
@@ -583,6 +584,90 @@ func TestAIAgentWhiteboardSceneIgnoresEmptySnapshot(t *testing.T) {
 
 	if contexts, images := env.session.Contexts(), env.session.Images(); len(contexts) != 0 || len(images) != 0 {
 		t.Fatalf("empty snapshot must be ignored, got %d contexts and %d images", len(contexts), len(images))
+	}
+}
+
+// imageErrorSession fails every image like an xAI session that cannot see
+// pixels, so the whiteboard fallback contract is observable without a socket.
+type imageErrorSession struct {
+	*fake.Session
+	err error
+}
+
+func (s *imageErrorSession) SendImage(string, []byte, string) error {
+	return s.err
+}
+
+func whiteboardImageErrorEnv(t *testing.T, sendErr error) *agentTestEnv {
+	t.Helper()
+	session := &imageErrorSession{err: sendErr}
+	return newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		session.Session = args.Session.(*fake.Session)
+		args.Session = session
+	})
+}
+
+func TestAIAgentWhiteboardSceneFallsBackToContextWhenImageUnsupported(t *testing.T) {
+	env := whiteboardImageErrorEnv(t, xai.ErrImageNotSupported)
+
+	reason := "page_change"
+	sceneGraph := `{"elements":[{"id":"el_1","type":"text","author":"participant","text":"I goed to school","x":0,"y":40}]}`
+	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:         "room",
+		Reason:         reason,
+		WebpImage:      []byte{0x52, 0x49, 0x46, 0x46},
+		SceneGraphJson: sceneGraph,
+	})
+	if err != nil {
+		t.Fatalf("handle whiteboard scene: %v", err)
+	}
+
+	if images := env.session.Images(); len(images) != 0 {
+		t.Fatalf("rejected image must not be recorded as sent, got %d", len(images))
+	}
+	contexts := env.session.Contexts()
+	if len(contexts) != 1 {
+		t.Fatalf("expected 1 fallback context, got %d", len(contexts))
+	}
+	if contexts[0].Role != "user" || contexts[0].TriggerResponse {
+		t.Fatalf("unexpected context role/trigger: %+v", contexts[0])
+	}
+	if want := WrapUntrustedCanvasContext(reason, sceneGraph, nil); contexts[0].Text != want {
+		t.Fatalf("fallback context = %q, want the untrusted scene caption %q", contexts[0].Text, want)
+	}
+}
+
+func TestAIAgentWhiteboardImageUnsupportedWithoutMetadataKeepsImageError(t *testing.T) {
+	env := whiteboardImageErrorEnv(t, xai.ErrImageNotSupported)
+
+	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:    "room",
+		Reason:    "page_change",
+		WebpImage: []byte{0x52, 0x49, 0x46, 0x46},
+	})
+	if !errors.Is(err, xai.ErrImageNotSupported) {
+		t.Fatalf("handle whiteboard scene error = %v, want %v", err, xai.ErrImageNotSupported)
+	}
+	if contexts, images := env.session.Contexts(), env.session.Images(); len(contexts) != 0 || len(images) != 0 {
+		t.Fatalf("a metadata-less image must not fall back, got %d contexts and %d images", len(contexts), len(images))
+	}
+}
+
+func TestAIAgentWhiteboardImageErrorOtherThanUnsupportedDoesNotFallBack(t *testing.T) {
+	sendErr := errors.New("realtime socket closed")
+	env := whiteboardImageErrorEnv(t, sendErr)
+
+	err := env.agent.HandleWhiteboardScene(&plugnmeet.AIAgentWhiteboardSceneMsg{
+		RoomId:         "room",
+		Reason:         "page_change",
+		WebpImage:      []byte{0x52, 0x49, 0x46, 0x46},
+		SceneGraphJson: `{"elements":[]}`,
+	})
+	if !errors.Is(err, sendErr) {
+		t.Fatalf("handle whiteboard scene error = %v, want %v", err, sendErr)
+	}
+	if contexts, images := env.session.Contexts(), env.session.Images(); len(contexts) != 0 || len(images) != 0 {
+		t.Fatalf("a non-image-unsupported error must not fall back, got %d contexts and %d images", len(contexts), len(images))
 	}
 }
 
@@ -1498,6 +1583,59 @@ func TestAIAgentRollingSummaryRunsInBackground(t *testing.T) {
 		t.Errorf("summary tokens = (%d, %d), want the cumulative (60, 20)",
 			snapshot.SummaryInputTokens, snapshot.SummaryOutputTokens)
 	}
+}
+
+// TestAIAgentConfiguredRollingSummaryReachesReconnectHandoff locks in that an
+// xAI room with a configured summarize_model summarizes, and that the rolling
+// summary reaches the reconnect handoff.
+func TestAIAgentConfiguredRollingSummaryReachesReconnectHandoff(t *testing.T) {
+	const summaryText = "the learner practised halves"
+
+	service := &insights.ServiceConfig{
+		Provider: insights.ProviderXAI,
+		Options:  map[string]interface{}{"summarize_model": xai.DefaultAuxModel},
+	}
+	model := firstNonEmpty("", service.GetOptionsString("summarize_model", ""))
+	if model != xai.DefaultAuxModel {
+		t.Fatalf("summarize model = %q, want the configured %q", model, xai.DefaultAuxModel)
+	}
+	provider := &fakeSummaryProvider{text: summaryText}
+	summarize := func(ctx context.Context, history []*plugnmeet.InsightsAITextChatContent) (string, uint32, uint32, error) {
+		return provider.AIChatTextSummarize(ctx, model, history)
+	}
+
+	next := fake.NewSession()
+	env := newAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.ProviderType = insights.ProviderXAI
+		args.Summarize = summarize
+		args.SummarizeWindow = 2
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+	})
+
+	env.session.Push(
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptUser, Text: "what is a half", Final: true},
+		insights.RealtimeEvent{Type: insights.RealtimeEventTranscriptAgent, Text: "one of two equal parts", Final: true},
+	)
+	waitFor(t, func() bool {
+		return env.agent.TelemetrySnapshot("").RollingSummary == summaryText
+	}, "the xAI rolling summary stored")
+	if provider.model != xai.DefaultAuxModel {
+		t.Errorf("summarize model = %q, want the configured %q", provider.model, xai.DefaultAuxModel)
+	}
+
+	env.session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})
+	waitFor(t, func() bool {
+		return env.agent.currentSession() == next
+	}, "session replaced")
+
+	waitFor(t, func() bool {
+		for _, injected := range next.Contexts() {
+			if strings.Contains(injected.Text, reconnectHandoffHeader) && strings.Contains(injected.Text, summaryText) {
+				return true
+			}
+		}
+		return false
+	}, "the rolling summary reaches the reconnect handoff")
 }
 
 // TestAIAgentRedialInjectsReconnectHandoff locks in that a provider reconnect
@@ -3566,6 +3704,159 @@ func (s *closeCountingSession) closeCount() int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.closes
+}
+
+// closeUsageSession emits events only while Close runs, like an xAI session
+// that reports its final usage after the event loop has already stopped.
+type closeUsageSession struct {
+	*fake.Session
+	closeEvents []insights.RealtimeEvent
+	once        sync.Once
+}
+
+func (s *closeUsageSession) Close() error {
+	s.once.Do(func() {
+		for _, ev := range s.closeEvents {
+			s.Session.Push(ev)
+		}
+		_ = s.Session.Close()
+	})
+	return nil
+}
+
+// The final usage an xAI session emits while Close runs must still reach the
+// telemetry and live cost exactly once, and no stale transcript may ride along.
+func TestAIAgentStopCapturesFinalUsageFromClose(t *testing.T) {
+	store := newLiveCostStore(t)
+	cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+		"realtime_model": {PricePerMinute: 0.08, PricePerTextItem: 0.004},
+	})
+	log := testLogger()
+	session := &closeUsageSession{
+		Session: fake.NewSession(),
+		closeEvents: []insights.RealtimeEvent{
+			{Type: insights.RealtimeEventUsage, AudioMillis: 9000, TextItems: 2},
+			{Type: insights.RealtimeEventTranscriptUser, Text: "stale retired turn", Final: true},
+		},
+	}
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.Session = session
+		args.ProviderType = insights.ProviderXAI
+		args.Store = store
+		args.EstimateCost = func(telemetry *insightsstore.AIAgentSessionTelemetry) (float64, float64) {
+			return EstimateAIAgentLiveCost(cfg, telemetry, log)
+		}
+	})
+
+	session.Session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventUsage, AudioMillis: 3000, TextItems: 1})
+	env.agent.Start()
+	waitFor(t, func() bool {
+		snapshot := env.agent.TelemetrySnapshot("")
+		return snapshot.AudioMillis == 3000 && snapshot.TextItems == 1
+	}, "the periodic usage processed")
+
+	env.agent.Stop("test_done")
+
+	snapshot := env.agent.TelemetrySnapshot("")
+	if snapshot.AudioMillis != 12000 || snapshot.TextItems != 3 {
+		t.Fatalf("usage = %d ms/%d items, want 12000 ms and 3 items exactly once", snapshot.AudioMillis, snapshot.TextItems)
+	}
+	for _, turn := range snapshot.Transcript {
+		if strings.Contains(turn.Text, "stale retired turn") {
+			t.Fatalf("a retired session transcript leaked into the record: %+v", snapshot.Transcript)
+		}
+	}
+	// 12000 ms at 0.08/min = 0.016; 3 items at 0.004 = 0.012.
+	if !floatEquals(snapshot.EstimatedTokenCost, 0.028) || !floatEquals(snapshot.EstimatedTotalCost, 0.028) {
+		t.Errorf("estimated cost = (%v, %v), want 0.028", snapshot.EstimatedTokenCost, snapshot.EstimatedTotalCost)
+	}
+
+	ctx := context.Background()
+	saved, err := store.GetAIAgentSessionTelemetry(ctx, env.agent.RoomID())
+	if err != nil || saved == nil {
+		t.Fatalf("saved telemetry = %+v (err %v)", saved, err)
+	}
+	if saved.AudioMillis != 12000 || saved.TextItems != 3 || !floatEquals(saved.EstimatedTokenCost, 0.028) {
+		t.Errorf("saved telemetry = %+v, want the final audio/items and cost", saved)
+	}
+	costs, err := store.GetInsightsLiveCost(ctx, env.agent.RoomID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !floatEquals(costs[insightsstore.LiveCostFieldAIAgent], 0.028) {
+		t.Errorf("live ai_agent cost = %v, want 0.028", costs[insightsstore.LiveCostFieldAIAgent])
+	}
+
+	// A second stop must not count the final usage again.
+	env.agent.Stop("again")
+	if snapshot = env.agent.TelemetrySnapshot(""); snapshot.AudioMillis != 12000 || snapshot.TextItems != 3 {
+		t.Errorf("repeated stop changed usage to %d ms/%d items", snapshot.AudioMillis, snapshot.TextItems)
+	}
+}
+
+// A redial closes the retired session before opening the new one, so its final
+// usage must be drained once and never lost or counted twice.
+func TestAIAgentRedialCapturesRetiredSessionFinalUsageOnce(t *testing.T) {
+	store := newLiveCostStore(t)
+	cfg := newProviderServicePricingConfig(insights.ProviderXAI, insights.ServiceTypeAIAgent, nil, map[string]insights.ModelPricing{
+		"realtime_model": {PricePerMinute: 0.08, PricePerTextItem: 0.004},
+	})
+	log := testLogger()
+	old := &closeUsageSession{
+		Session: fake.NewSession(),
+		closeEvents: []insights.RealtimeEvent{
+			{Type: insights.RealtimeEventUsage, AudioMillis: 7000, TextItems: 2},
+			{Type: insights.RealtimeEventTranscriptUser, Text: "stale retired turn", Final: true},
+		},
+	}
+	next := &closeUsageSession{
+		Session: fake.NewSession(),
+		closeEvents: []insights.RealtimeEvent{
+			{Type: insights.RealtimeEventUsage, AudioMillis: 5000, TextItems: 1},
+		},
+	}
+	env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+		args.Session = old
+		args.ProviderType = insights.ProviderXAI
+		args.Store = store
+		args.NewSession = func(context.Context) (insights.RealtimeSession, error) { return next, nil }
+		args.EstimateCost = func(telemetry *insightsstore.AIAgentSessionTelemetry) (float64, float64) {
+			return EstimateAIAgentLiveCost(cfg, telemetry, log)
+		}
+	})
+	env.agent.Start()
+
+	old.Session.Push(insights.RealtimeEvent{Type: insights.RealtimeEventGoAway})
+	waitFor(t, func() bool {
+		return env.agent.currentSession() == next
+	}, "session replaced on go away")
+	waitFor(t, func() bool {
+		snapshot := env.agent.TelemetrySnapshot("")
+		return snapshot.AudioMillis == 7000 && snapshot.TextItems == 2
+	}, "retired session final usage drained")
+
+	env.agent.Stop("test_done")
+
+	snapshot := env.agent.TelemetrySnapshot("")
+	if snapshot.AudioMillis != 12000 || snapshot.TextItems != 3 {
+		t.Fatalf("usage = %d ms/%d items, want both sessions' 12000 ms and 3 items once", snapshot.AudioMillis, snapshot.TextItems)
+	}
+	for _, turn := range snapshot.Transcript {
+		if strings.Contains(turn.Text, "stale retired turn") {
+			t.Fatalf("a retired session transcript leaked into the record: %+v", snapshot.Transcript)
+		}
+	}
+	// 12000 ms at 0.08/min = 0.016; 3 items at 0.004 = 0.012.
+	if !floatEquals(snapshot.EstimatedTokenCost, 0.028) {
+		t.Errorf("estimated token cost = %v, want 0.028", snapshot.EstimatedTokenCost)
+	}
+	saved, err := store.GetAIAgentSessionTelemetry(context.Background(), env.agent.RoomID())
+	if err != nil || saved == nil {
+		t.Fatalf("saved telemetry = %+v (err %v)", saved, err)
+	}
+	if saved.AudioMillis != 12000 || saved.TextItems != 3 {
+		t.Errorf("saved telemetry = %+v, want both sessions' usage once", saved)
+	}
 }
 
 // A session whose Close never returns must not hold the stop of the room: Stop

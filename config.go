@@ -12,6 +12,9 @@ const (
 	ProviderAzure  ProviderType = "azure"
 	ProviderGoogle ProviderType = "google"
 	ProviderOpenAI ProviderType = "openai"
+	// ProviderXAI is the xAI provider of the AI agent: realtime speech to speech
+	// plus summarization, speech evaluation and image transcription.
+	ProviderXAI ProviderType = "xai"
 
 	// avatar providers, consumed by the realtime avatar of the AI agent
 	ProviderAnam           ProviderType = "anam"
@@ -54,15 +57,18 @@ type ModelPricing struct {
 	AudioCacheWriteInputPricePerMillionTokens float64 `yaml:"audio_cache_write_input_price_per_million_tokens"`
 	ImageCacheWriteInputPricePerMillionTokens float64 `yaml:"image_cache_write_input_price_per_million_tokens"`
 	PricePerMinute                            float64 `yaml:"price_per_minute"`
-	PricePerMillionCharacters                 float64 `yaml:"price_per_million_characters"`
-	PricePerHour                              float64 `yaml:"price_per_hour"`
+	// PricePerTextItem is the flat per-item price of an ordinary client text
+	// item, resolved through the same keys as PricePerMinute.
+	PricePerTextItem          float64 `yaml:"price_per_text_item"`
+	PricePerMillionCharacters float64 `yaml:"price_per_million_characters"`
+	PricePerHour              float64 `yaml:"price_per_hour"`
 }
 
 // InsightsConfig is the main config block for the insights feature.
 type InsightsConfig struct {
 	Enabled bool `yaml:"enabled"`
-	// The key is the provider type ("azure", "google", "openai", "beyond_presence",
-	// "anam", "simli", "tavus"), the value is a list of accounts.
+	// The key is the provider type ("azure", "google", "openai", "xai",
+	// "beyond_presence", "anam", "simli", "tavus"), the value is a list of accounts.
 	Providers map[ProviderType][]ProviderAccount `yaml:"providers"`
 	Services  map[ServiceType]*ServiceConfig     `yaml:"services"`
 }

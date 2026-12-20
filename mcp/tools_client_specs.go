@@ -66,6 +66,10 @@ func expectedUserWaitProp() map[string]any {
 type RoomCapabilities struct {
 	WhiteboardWrite bool
 	NotepadWrite    bool
+	// AIChatWrite is the AI Chat box surface. The room flag enables it, but the
+	// tool only exists while the chat backend does, so the service clears this
+	// again when send_ai_chat_message was not registered.
+	AIChatWrite bool
 }
 
 // CapabilitiesFromFeatures reads the room's write capabilities. Nil features
@@ -74,6 +78,7 @@ func CapabilitiesFromFeatures(f *plugnmeet.InsightsAIAgentFeatures) RoomCapabili
 	return RoomCapabilities{
 		WhiteboardWrite: f.GetAllowWhiteboardWrite(),
 		NotepadWrite:    f.GetAllowNotepadWrite(),
+		AIChatWrite:     f.GetAllowChatMessage(),
 	}
 }
 

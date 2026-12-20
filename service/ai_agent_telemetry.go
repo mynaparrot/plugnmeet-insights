@@ -578,6 +578,7 @@ func (a *AIAgent) TelemetrySnapshot(endReason string) insightsstore.AIAgentSessi
 		DelegationThinkingOutputTokens:       state.delegationThinkingOutputTokens,
 
 		AudioMillis:          state.audioMillis,
+		TextItems:            state.textItems,
 		AvatarMillis:         a.avatarMillis(),
 		AvatarProvider:       a.avatarProvider,
 		CustomAvatarProvider: a.customAvatarProvider,
@@ -694,6 +695,7 @@ func (a *AIAgent) seedStateFromTelemetry(t *insightsstore.AIAgentSessionTelemetr
 	state.delegationAudioOutputTokens = t.DelegationAudioOutputTokens
 	state.delegationThinkingOutputTokens = t.DelegationThinkingOutputTokens
 	state.audioMillis = t.AudioMillis
+	state.textItems = t.TextItems
 	state.summaryInputTokens = t.SummaryInputTokens
 	state.summaryOutputTokens = t.SummaryOutputTokens
 	state.speechEvalInputTokens = t.SpeechEvalInputTokens
@@ -783,6 +785,7 @@ func (a *AIAgent) logUsage() {
 		"delegationInputTokens":  state.delegationInputTokens,
 		"delegationOutputTokens": state.delegationOutputTokens,
 		"audioMillis":            state.audioMillis,
+		"textItems":              state.textItems,
 		"avatarMillis":           a.avatarMillis(),
 		"avatarProvider":         a.avatarProvider,
 		"durationMs":             time.Since(a.startedAt).Milliseconds(),
@@ -824,6 +827,7 @@ func (a *AIAgent) recordUsage(ev insights.RealtimeEvent) {
 	a.state.delegationAudioOutputTokens += uint64(ev.DelegationAudioOutputTokens)
 	a.state.delegationThinkingOutputTokens += uint64(ev.DelegationThinkingOutputTokens)
 	a.state.audioMillis += ev.AudioMillis
+	a.state.textItems += ev.TextItems
 	audioMillis := a.state.audioMillis
 	cumulativePrompt := a.state.inputTokens + a.state.delegationInputTokens
 	a.stateMu.Unlock()

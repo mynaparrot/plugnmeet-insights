@@ -8,6 +8,7 @@ import (
 	"github.com/mynaparrot/plugnmeet-insights/providers/azure"
 	"github.com/mynaparrot/plugnmeet-insights/providers/google"
 	"github.com/mynaparrot/plugnmeet-insights/providers/openai"
+	"github.com/mynaparrot/plugnmeet-insights/providers/xai"
 	insightsstore "github.com/mynaparrot/plugnmeet-insights/store"
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
@@ -74,6 +75,8 @@ func NewProvider(args *ProviderArgs) (insights.Provider, error) {
 		return google.NewProvider(args.Ctx, args.ProviderAccount, args.ServiceConfig, log, args.RDS)
 	case insights.ProviderOpenAI:
 		return openai.NewProvider(args.Ctx, args.ProviderAccount, args.ServiceConfig, log, args.RDS)
+	case insights.ProviderXAI:
+		return xai.NewProvider(args.ProviderAccount, args.ServiceConfig, log)
 	default:
 		return nil, fmt.Errorf("unknown AI provider type: %s", args.ProviderType)
 	}

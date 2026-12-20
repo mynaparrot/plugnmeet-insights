@@ -61,6 +61,7 @@ func (a *AIAgent) writeAudioLoop() {
 }
 
 func (a *AIAgent) readEventLoop(loop *aiAgentLoop) {
+	defer close(loop.done)
 	for {
 		select {
 		case <-a.ctx.Done():
@@ -71,8 +72,29 @@ func (a *AIAgent) readEventLoop(loop *aiAgentLoop) {
 			if !ok {
 				return
 			}
+			if !a.acceptsRetiredEvent(loop, ev) {
+				continue
+			}
 			a.handleEvent(loop.session, ev)
 		}
+	}
+}
+
+// acceptsRetiredEvent reports whether an event may still be handled once the
+// agent is stopping or the loop was retired: only usage is recorded, so a
+// closing session cannot resurrect stale tool calls or transcripts.
+func (a *AIAgent) acceptsRetiredEvent(loop *aiAgentLoop, ev insights.RealtimeEvent) bool {
+	if ev.Type == insights.RealtimeEventUsage {
+		return true
+	}
+	if a.stopping.Load() {
+		return false
+	}
+	select {
+	case <-loop.stop:
+		return false
+	default:
+		return true
 	}
 }
 
@@ -307,6 +329,7 @@ func (a *AIAgent) redial() {
 	// The abort above returns before this point: a redial that lost the race with
 	// Stop must not retire the running loop or install the abandoned session.
 	a.loopMu.Lock()
+	oldLoop := a.loop
 	loop := a.trackLoop(session)
 	a.loopMu.Unlock()
 
@@ -319,6 +342,12 @@ func (a *AIAgent) redial() {
 			a.logger.WithError(err).Debug("ai agent: failed to close the replaced session")
 		}
 	}
+	if old != nil && oldLoop != nil {
+		// The retired loop must finish before its final usage is drained, so
+		// the two never persist the telemetry at the same time.
+		<-oldLoop.done
+	}
+	a.drainRetiredSessionUsage(old)
 
 	go func() {
 		defer a.wg.Done()
@@ -351,12 +380,35 @@ func (a *AIAgent) redial() {
 // trackLoop installs loop as the current event loop and retires the previous one.
 // The caller must hold loopMu.
 func (a *AIAgent) trackLoop(session insights.RealtimeSession) *aiAgentLoop {
-	loop := &aiAgentLoop{session: session, events: session.Events(), stop: make(chan struct{})}
+	loop := &aiAgentLoop{session: session, events: session.Events(), stop: make(chan struct{}), done: make(chan struct{})}
 	if a.loop != nil {
 		close(a.loop.stop)
 	}
 	a.loop = loop
 	return loop
+}
+
+// drainRetiredSessionUsage records the usage events an xAI session emitted
+// after its event loop stopped, e.g. the final report of Close. Only usage is
+// read: a retired session's tool calls and transcripts are never processed.
+func (a *AIAgent) drainRetiredSessionUsage(session insights.RealtimeSession) {
+	if session == nil || a.providerType != insights.ProviderXAI {
+		return
+	}
+	events := session.Events()
+	for {
+		select {
+		case ev, ok := <-events:
+			if !ok {
+				return
+			}
+			if ev.Type == insights.RealtimeEventUsage {
+				a.recordUsage(ev)
+			}
+		default:
+			return
+		}
+	}
 }
 
 func (a *AIAgent) currentSession() insights.RealtimeSession {

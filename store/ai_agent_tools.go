@@ -171,9 +171,11 @@ type AIAgentSessionTelemetry struct {
 	DelegationAudioOutputTokens          uint64 `json:"delegation_audio_output_tokens,omitempty"`
 	DelegationThinkingOutputTokens       uint64 `json:"delegation_thinking_output_tokens,omitempty"`
 
-	AudioMillis uint64                    `json:"audio_millis"`
-	ToolsUsed   map[string]int            `json:"tools_used,omitempty"`
-	Transcript  []AISessionTranscriptTurn `json:"transcript,omitempty"`
+	AudioMillis uint64 `json:"audio_millis"`
+	// TextItems is the count of ordinary client text items the session billed.
+	TextItems  uint64                    `json:"text_items,omitempty"`
+	ToolsUsed  map[string]int            `json:"tools_used,omitempty"`
+	Transcript []AISessionTranscriptTurn `json:"transcript,omitempty"`
 	// RollingSummary is the running summary of the conversation, regenerated in
 	// the background every context_window transcript turns.
 	RollingSummary string `json:"rolling_summary,omitempty"`
