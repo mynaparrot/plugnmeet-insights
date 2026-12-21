@@ -17,6 +17,7 @@ import (
 
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
 	"github.com/mynaparrot/plugnmeet-protocol/plugnmeet"
+	"github.com/sirupsen/logrus"
 
 	"github.com/mynaparrot/plugnmeet-insights"
 )
@@ -197,7 +198,7 @@ func addKnowledgePageMetadata(out map[string]any, doc *cachedDocument) {
 // cacheRoomID, which a child session shares with its parent room, while roomID
 // stays the room the URL hook and the allowed prefixes are scoped to. A read is
 // cache-first: only a revalidation compares the content hash.
-func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Client, allowed []string, cache CacheStore, hook ExternalURLHookRunner, cacheRoomID, roomID, rawURL string, ttl time.Duration, transcribe ImageTranscriber, revalidate bool) (*cachedDocument, error) {
+func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Client, allowed []string, cache CacheStore, hook ExternalURLHookRunner, cacheRoomID, roomID, rawURL string, ttl time.Duration, transcribe ImageTranscriber, revalidate bool, logger *logrus.Entry) (*cachedDocument, error) {
 	cached := cachedKnowledgeDocument(ctx, cache, cacheRoomID, rawURL)
 	if cached != nil && !revalidate {
 		return cached, nil
@@ -304,7 +305,7 @@ func fetchKnowledgeDocument(ctx context.Context, guard urlGuard, client *http.Cl
 		clearKnowledgeEntry(ctx, cache, cacheRoomID, rawURL)
 	}
 
-	doc, err := buildKnowledgeDocument(ctx, body, contentType, kind, truncated, transcribe)
+	doc, err := buildKnowledgeDocument(ctx, body, contentType, kind, truncated, transcribe, logger)
 	if err != nil {
 		return nil, err
 	}

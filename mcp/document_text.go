@@ -23,6 +23,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/gabriel-vasile/mimetype"
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -30,6 +31,9 @@ const (
 	maxDocumentPages          = 25
 	maxDocumentTextChars      = 300_000
 	documentCommandTimeout    = 30 * time.Second
+	// documentCommandStderrBytes caps how much converter stderr a failed command
+	// keeps for its diagnostic log line.
+	documentCommandStderrBytes = 1024
 
 	// maxVisionPages caps how many pages of one document the vision model reads.
 	maxVisionPages = 10
@@ -148,7 +152,7 @@ func sniffKnowledgePayload(body []byte) knowledgePayload {
 // buildKnowledgeDocument turns a downloaded body into the document text the
 // model receives. A declared text type is taken as is; everything else is
 // classified by its bytes.
-func buildKnowledgeDocument(ctx context.Context, body []byte, contentType string, kind knowledgeContentKind, readTruncated bool, transcribe ImageTranscriber) (*cachedDocument, error) {
+func buildKnowledgeDocument(ctx context.Context, body []byte, contentType string, kind knowledgeContentKind, readTruncated bool, transcribe ImageTranscriber, logger *logrus.Entry) (*cachedDocument, error) {
 	if kind == knowledgeContentText {
 		text, textTruncated := knowledgeText(string(body), contentType)
 		return &cachedDocument{Text: text, Truncated: readTruncated || textTruncated}, nil
@@ -160,7 +164,7 @@ func buildKnowledgeDocument(ctx context.Context, body []byte, contentType string
 		if readTruncated {
 			return nil, errKnowledgeDocumentTooLarge
 		}
-		extracted, err := extractDocumentText(ctx, body, payload.Mime, transcribe)
+		extracted, err := extractDocumentText(ctx, body, payload.Mime, transcribe, logger)
 		if err != nil {
 			return nil, err
 		}
@@ -205,7 +209,7 @@ func transcribeKnowledgeImage(ctx context.Context, image []byte, mime string, tr
 
 // extractDocumentText writes the payload to a private temp dir and extracts the
 // first pages of its text.
-func extractDocumentText(ctx context.Context, data []byte, mime string, transcribe ImageTranscriber) (*documentText, error) {
+func extractDocumentText(ctx context.Context, data []byte, mime string, transcribe ImageTranscriber, logger *logrus.Entry) (*documentText, error) {
 	dir, err := os.MkdirTemp("", "plugnmeet-knowledge-")
 	if err != nil {
 		return nil, errDocumentExtraction
@@ -222,17 +226,17 @@ func extractDocumentText(ctx context.Context, data []byte, mime string, transcri
 	}
 
 	if mime != "application/pdf" {
-		if pdfPath, err = officeToPDF(ctx, pdfPath, dir, officeExportFilters[mime]); err != nil {
+		if pdfPath, err = officeToPDF(ctx, pdfPath, dir, officeExportFilters[mime], logger); err != nil {
 			return nil, err
 		}
 	}
-	return pdfDocumentText(ctx, pdfPath, transcribe)
+	return pdfDocumentText(ctx, pdfPath, transcribe, logger)
 }
 
 // officeToPDF converts one office document with headless soffice. The private
 // user profile keeps concurrent runs apart and sets the macro security to very
 // high, so a macro inside the document never runs.
-func officeToPDF(ctx context.Context, src, dir, filter string) (string, error) {
+func officeToPDF(ctx context.Context, src, dir, filter string, logger *logrus.Entry) (string, error) {
 	profile := filepath.Join(dir, "profile")
 	if err := os.MkdirAll(filepath.Join(profile, "user"), 0o700); err != nil {
 		return "", errDocumentExtraction
@@ -247,7 +251,7 @@ func officeToPDF(ctx context.Context, src, dir, filter string) (string, error) {
 		return "", errDocumentExtraction
 	}
 
-	_, err := runDocumentCommand(ctx, "soffice",
+	_, err := runDocumentCommand(ctx, logger, "soffice",
 		"--headless", "--invisible", "--nologo", "--nolockcheck",
 		"--nodefault", "--norestore", "--nofirststartwizard",
 		"-env:UserInstallation="+(&url.URL{Scheme: "file", Path: profile}).String(),
@@ -270,23 +274,23 @@ const officeProfileSettings = `<?xml version="1.0" encoding="UTF-8"?>
 
 // pdfDocumentText reads the page count and the text of the first pages. Pages
 // without a usable text layer are transcribed from their render.
-func pdfDocumentText(ctx context.Context, pdfPath string, transcribe ImageTranscriber) (*documentText, error) {
-	total, err := pdfPageCount(ctx, pdfPath)
+func pdfDocumentText(ctx context.Context, pdfPath string, transcribe ImageTranscriber, logger *logrus.Entry) (*documentText, error) {
+	total, err := pdfPageCount(ctx, pdfPath, logger)
 	if err != nil {
 		return nil, err
 	}
 
 	last := min(total, maxDocumentPages)
-	raw, err := runDocumentCommand(ctx, "mutool", "draw", "-q", "-F", "text",
+	raw, err := runDocumentCommand(ctx, logger, "mutool", "draw", "-q", "-F", "text",
 		pdfPath, "1-"+strconv.Itoa(last))
 	if err != nil {
 		return nil, err
 	}
 
 	pages, ocrPages := rescueDocumentPages(ctx, splitDocumentPages(raw, total), transcribe,
-		func(page int) bool { return pdfPageHasImage(ctx, pdfPath, page) },
+		func(page int) bool { return pdfPageHasImage(ctx, pdfPath, page, logger) },
 		func(renderCtx context.Context, page int) ([]byte, error) {
-			return renderPDFPage(renderCtx, pdfPath, page)
+			return renderPDFPage(renderCtx, pdfPath, page, logger)
 		})
 
 	doc := buildDocumentText(pages, total)
@@ -393,8 +397,8 @@ func pageLooksGarbled(text string) bool {
 }
 
 // pdfPageHasImage reports whether one page's resources name an image XObject.
-func pdfPageHasImage(ctx context.Context, pdfPath string, page int) bool {
-	xobjects, err := runDocumentCommand(ctx, "mutool", "show", pdfPath, fmt.Sprintf("pages/%d/Resources/XObject", page))
+func pdfPageHasImage(ctx context.Context, pdfPath string, page int, logger *logrus.Entry) bool {
+	xobjects, err := runDocumentCommand(ctx, logger, "mutool", "show", pdfPath, fmt.Sprintf("pages/%d/Resources/XObject", page))
 	if err != nil || strings.TrimSpace(xobjects) == "null" {
 		return false
 	}
@@ -405,7 +409,7 @@ func pdfPageHasImage(ctx context.Context, pdfPath string, page int) bool {
 	// An indirect XObject is named by its reference only, so the entry itself is
 	// read for its subtype.
 	for _, name := range rePDFXObjectName.FindAllStringSubmatch(xobjects, -1) {
-		entry, err := runDocumentCommand(ctx, "mutool", "show", pdfPath, fmt.Sprintf("pages/%d/Resources/XObject/%s", page, name[1]))
+		entry, err := runDocumentCommand(ctx, logger, "mutool", "show", pdfPath, fmt.Sprintf("pages/%d/Resources/XObject/%s", page, name[1]))
 		if err == nil && rePDFImageSubtype.MatchString(entry) {
 			return true
 		}
@@ -415,9 +419,9 @@ func pdfPageHasImage(ctx context.Context, pdfPath string, page int) bool {
 }
 
 // renderPDFPage draws one page to a PNG the vision model reads.
-func renderPDFPage(ctx context.Context, pdfPath string, page int) ([]byte, error) {
+func renderPDFPage(ctx context.Context, pdfPath string, page int, logger *logrus.Entry) ([]byte, error) {
 	out := filepath.Join(filepath.Dir(pdfPath), "page-"+strconv.Itoa(page)+".png")
-	_, err := runDocumentCommand(ctx, "mutool", "draw", "-q", "-F", "png",
+	_, err := runDocumentCommand(ctx, logger, "mutool", "draw", "-q", "-F", "png",
 		"-r", strconv.Itoa(documentPageResolution), "-o", out, pdfPath, strconv.Itoa(page))
 	if err != nil {
 		return nil, err
@@ -432,8 +436,8 @@ var (
 )
 
 // pdfPageCount reads the page count from the PDF page tree.
-func pdfPageCount(ctx context.Context, pdfPath string) (int, error) {
-	out, err := runDocumentCommand(ctx, "mutool", "show", pdfPath, "trailer/Root/Pages/Count")
+func pdfPageCount(ctx context.Context, pdfPath string, logger *logrus.Entry) (int, error) {
+	out, err := runDocumentCommand(ctx, logger, "mutool", "show", pdfPath, "trailer/Root/Pages/Count")
 	if err != nil {
 		return 0, err
 	}
@@ -532,17 +536,47 @@ func newCommandContext(ctx context.Context, name string, arg ...string) *exec.Cm
 }
 
 // runDocumentCommand runs one converter with a hard timeout and a capped output.
-func runDocumentCommand(ctx context.Context, name string, args ...string) (string, error) {
+func runDocumentCommand(ctx context.Context, logger *logrus.Entry, name string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, documentCommandTimeout)
 	defer cancel()
 
+	started := time.Now()
 	out := &cappedBuffer{limit: maxDocumentTextChars * 4}
+	stderr := &cappedBuffer{limit: documentCommandStderrBytes}
 	cmd := newCommandContext(ctx, name, args...)
 	cmd.Stdout = out
+	cmd.Stderr = stderr
 	if err := cmd.Run(); err != nil {
+		logDocumentCommandFailure(ctx, name, err, stderr, time.Since(started), logger)
 		return "", errDocumentExtraction
 	}
 	return out.String(), nil
+}
+
+// logDocumentCommandFailure records why a converter failed: the executable, how
+// long it ran, the context state, its exit code and a bounded stderr excerpt.
+// The model still receives only errDocumentExtraction.
+func logDocumentCommandFailure(ctx context.Context, name string, err error, stderr *cappedBuffer, elapsed time.Duration, logger *logrus.Entry) {
+	if logger == nil {
+		return
+	}
+	fields := logrus.Fields{
+		"command":               name,
+		"elapsed_ms":            elapsed.Milliseconds(),
+		"ctx_canceled":          errors.Is(ctx.Err(), context.Canceled),
+		"ctx_deadline_exceeded": errors.Is(ctx.Err(), context.DeadlineExceeded),
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		fields["exit_code"] = exitErr.ExitCode()
+	}
+	if text := strings.TrimSpace(stderr.String()); text != "" {
+		if len(stderr.data) >= stderr.limit {
+			text += " (truncated)"
+		}
+		fields["stderr"] = text
+	}
+	logger.WithFields(fields).WithError(err).
+		Warn("document converter command failed")
 }
 
 // cappedBuffer keeps a converter's output inside a byte budget.

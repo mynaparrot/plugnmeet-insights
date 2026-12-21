@@ -16,6 +16,9 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/sirupsen/logrus"
+	logtest "github.com/sirupsen/logrus/hooks/test"
 )
 
 // testPDF builds a minimal multi-page PDF whose pages carry the given text.
@@ -127,10 +130,11 @@ func TestSniffKnowledgePayload(t *testing.T) {
 
 func TestBuildKnowledgeDocumentTrustsBytesOverHeader(t *testing.T) {
 	ctx := context.Background()
+	logger := logrus.NewEntry(logrus.New())
 
 	t.Run("a document served as octet-stream is extracted", func(t *testing.T) {
 		requireTool(t, "mutool")
-		doc, err := buildKnowledgeDocument(ctx, testPDF("Fractions page one explains how halves are written as two numbers."), "application/octet-stream", knowledgeContentSniff, false, nil)
+		doc, err := buildKnowledgeDocument(ctx, testPDF("Fractions page one explains how halves are written as two numbers."), "application/octet-stream", knowledgeContentSniff, false, nil, logger)
 		if err != nil {
 			t.Fatalf("extraction failed: %v", err)
 		}
@@ -144,7 +148,7 @@ func TestBuildKnowledgeDocumentTrustsBytesOverHeader(t *testing.T) {
 
 	t.Run("a document header over text bytes stays text", func(t *testing.T) {
 		body := []byte("Fractions are parts of a whole.")
-		doc, err := buildKnowledgeDocument(ctx, body, "application/pdf", knowledgeContentDocument, false, nil)
+		doc, err := buildKnowledgeDocument(ctx, body, "application/pdf", knowledgeContentDocument, false, nil, logger)
 		if err != nil {
 			t.Fatalf("text payload must be served as text: %v", err)
 		}
@@ -158,7 +162,7 @@ func TestBuildKnowledgeDocumentTrustsBytesOverHeader(t *testing.T) {
 
 	t.Run("an unreadable payload is refused", func(t *testing.T) {
 		body := []byte{0x00, 0x01, 0x02, 0xff}
-		if _, err := buildKnowledgeDocument(ctx, body, "application/octet-stream", knowledgeContentSniff, false, nil); !errors.Is(err, errKnowledgeDocumentUnreadable) {
+		if _, err := buildKnowledgeDocument(ctx, body, "application/octet-stream", knowledgeContentSniff, false, nil, logger); !errors.Is(err, errKnowledgeDocumentUnreadable) {
 			t.Fatalf("err = %v, want errKnowledgeDocumentUnreadable", err)
 		}
 	})
@@ -288,23 +292,26 @@ func TestCappedBufferKeepsBudget(t *testing.T) {
 
 func TestExtractDocumentTextWithoutTools(t *testing.T) {
 	t.Setenv("PATH", "")
+	logger, _ := logtest.NewNullLogger()
+	entry := logrus.NewEntry(logger)
 
-	if _, err := extractDocumentText(context.Background(), testPDF("Fractions"), "application/pdf", nil); !errors.Is(err, errDocumentExtraction) {
+	if _, err := extractDocumentText(context.Background(), testPDF("Fractions"), "application/pdf", nil, entry); !errors.Is(err, errDocumentExtraction) {
 		t.Fatalf("err = %v, want errDocumentExtraction", err)
 	}
-	if _, err := extractDocumentText(context.Background(), testDOCX("Fractions"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", nil); !errors.Is(err, errDocumentExtraction) {
+	if _, err := extractDocumentText(context.Background(), testDOCX("Fractions"), "application/vnd.openxmlformats-officedocument.wordprocessingml.document", nil, entry); !errors.Is(err, errDocumentExtraction) {
 		t.Fatalf("err = %v, want errDocumentExtraction", err)
 	}
 }
 
 func TestExtractPDFTextFixture(t *testing.T) {
 	requireTool(t, "mutool")
+	logger := logrus.NewEntry(logrus.New())
 
 	doc, err := extractDocumentText(context.Background(), testPDF(
 		"Fractions page one explains how halves are written as two numbers.",
 		"Fractions page two shows quarters and eighths of the same whole.",
 		"",
-		"Fractions page four closes with the exercises for the lesson."), "application/pdf", nil)
+		"Fractions page four closes with the exercises for the lesson."), "application/pdf", nil, logger)
 	if err != nil {
 		t.Fatalf("extraction failed: %v", err)
 	}
@@ -329,9 +336,10 @@ func TestExtractPDFTextFixture(t *testing.T) {
 func TestExtractOfficeTextFixture(t *testing.T) {
 	requireTool(t, "soffice")
 	requireTool(t, "mutool")
+	logger := logrus.NewEntry(logrus.New())
 
 	doc, err := extractDocumentText(context.Background(), testDOCX("Fractions worksheet: halves, quarters and eighths of one whole."),
-		"application/vnd.openxmlformats-officedocument.wordprocessingml.document", nil)
+		"application/vnd.openxmlformats-officedocument.wordprocessingml.document", nil, logger)
 	if err != nil {
 		t.Fatalf("extraction failed: %v", err)
 	}
@@ -346,6 +354,7 @@ func TestExtractOfficeTextFixture(t *testing.T) {
 func TestFetchKnowledgeDocumentServesPDF(t *testing.T) {
 	requireTool(t, "mutool")
 	stubResolvedHosts(t, []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil)
+	logger := logrus.NewEntry(logrus.New())
 
 	const pageURL = "https://docs.example.com/kb/fractions.pdf"
 	pdf := testPDF("Fractions page one explains how halves are written as two numbers.",
@@ -359,7 +368,7 @@ func TestFetchKnowledgeDocumentServesPDF(t *testing.T) {
 		}, nil
 	})}
 
-	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{"https://docs.example.com/kb"}, &fakeCache{}, nil, "room-1", "room-1", pageURL, time.Hour, nil, false)
+	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{"https://docs.example.com/kb"}, &fakeCache{}, nil, "room-1", "room-1", pageURL, time.Hour, nil, false, logger)
 	if err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}
@@ -757,6 +766,7 @@ func TestBuildDocumentTextMergesTranscribedPages(t *testing.T) {
 
 func TestBuildKnowledgeDocumentTranscribesDirectImage(t *testing.T) {
 	body := pngBody
+	logger := logrus.NewEntry(logrus.New())
 	var gotMime string
 	transcribe := func(_ context.Context, image []byte, mimeType string) (string, error) {
 		if !bytes.Equal(image, body) {
@@ -766,7 +776,7 @@ func TestBuildKnowledgeDocumentTranscribesDirectImage(t *testing.T) {
 		return "Fractions\n1/2 of a pie", nil
 	}
 
-	doc, err := buildKnowledgeDocument(context.Background(), body, "image/png", knowledgeContentImage, false, transcribe)
+	doc, err := buildKnowledgeDocument(context.Background(), body, "image/png", knowledgeContentImage, false, transcribe, logger)
 	if err != nil {
 		t.Fatalf("image transcription failed: %v", err)
 	}
@@ -785,6 +795,7 @@ func TestBuildKnowledgeDocumentTranscribesDirectImage(t *testing.T) {
 // classifier, so vision always receives the canonical type and body bytes that
 // are not a supported picture are still refused.
 func TestBuildKnowledgeDocumentNormalizesImageAliases(t *testing.T) {
+	logger := logrus.NewEntry(logrus.New())
 	aliases := map[string]struct {
 		body []byte
 		want string
@@ -804,7 +815,7 @@ func TestBuildKnowledgeDocumentNormalizesImageAliases(t *testing.T) {
 			func(_ context.Context, _ []byte, mimeType string) (string, error) {
 				gotMime = mimeType
 				return "Fractions", nil
-			})
+			}, logger)
 		if err != nil {
 			t.Fatalf("%s: %v", alias, err)
 		}
@@ -818,7 +829,7 @@ func TestBuildKnowledgeDocumentNormalizesImageAliases(t *testing.T) {
 
 	// An alias header cannot carry an unsupported picture past the classifier.
 	for _, alias := range []string{"image/jpg", "image/pjpeg", "image/x-png", "image/x-webp"} {
-		if _, err := buildKnowledgeDocument(context.Background(), []byte("GIF89a\x01\x00"), alias, knowledgeContentImage, false, nil); !errors.Is(err, errKnowledgeDocumentUnreadable) {
+		if _, err := buildKnowledgeDocument(context.Background(), []byte("GIF89a\x01\x00"), alias, knowledgeContentImage, false, nil, logger); !errors.Is(err, errKnowledgeDocumentUnreadable) {
 			t.Errorf("%s with gif bytes: err = %v, want errKnowledgeDocumentUnreadable", alias, err)
 		}
 	}
@@ -826,17 +837,19 @@ func TestBuildKnowledgeDocumentNormalizesImageAliases(t *testing.T) {
 
 func TestBuildKnowledgeDocumentRefusesImageWithoutVision(t *testing.T) {
 	body := []byte("RIFF\x00\x00\x00\x00WEBPVP8 ")
-	if _, err := buildKnowledgeDocument(context.Background(), body, "image/webp", knowledgeContentImage, false, nil); !errors.Is(err, errKnowledgeImageNoVision) {
+	logger := logrus.NewEntry(logrus.New())
+	if _, err := buildKnowledgeDocument(context.Background(), body, "image/webp", knowledgeContentImage, false, nil, logger); !errors.Is(err, errKnowledgeImageNoVision) {
 		t.Fatalf("err = %v, want errKnowledgeImageNoVision", err)
 	}
 
 	failing := func(context.Context, []byte, string) (string, error) { return "", errors.New("refused") }
-	if _, err := buildKnowledgeDocument(context.Background(), body, "image/webp", knowledgeContentImage, false, failing); !errors.Is(err, errKnowledgeImageTranscription) {
+	if _, err := buildKnowledgeDocument(context.Background(), body, "image/webp", knowledgeContentImage, false, failing, logger); !errors.Is(err, errKnowledgeImageTranscription) {
 		t.Fatalf("err = %v, want errKnowledgeImageTranscription", err)
 	}
 }
 
 func TestBuildKnowledgeDocumentRefusesTruncatedBinary(t *testing.T) {
+	logger := logrus.NewEntry(logrus.New())
 	transcribe := func(context.Context, []byte, string) (string, error) {
 		t.Error("a truncated payload must never reach the vision transcriber")
 		return "", nil
@@ -844,7 +857,7 @@ func TestBuildKnowledgeDocumentRefusesTruncatedBinary(t *testing.T) {
 
 	// The rejection happens before any converter runs, so this needs no binary.
 	for _, body := range [][]byte{testPDF("Fractions"), pngBody} {
-		if _, err := buildKnowledgeDocument(context.Background(), body, "application/octet-stream", knowledgeContentSniff, true, transcribe); !errors.Is(err, errKnowledgeDocumentTooLarge) {
+		if _, err := buildKnowledgeDocument(context.Background(), body, "application/octet-stream", knowledgeContentSniff, true, transcribe, logger); !errors.Is(err, errKnowledgeDocumentTooLarge) {
 			t.Fatalf("err = %v, want errKnowledgeDocumentTooLarge", err)
 		}
 	}
@@ -879,6 +892,7 @@ func TestKnowledgeImageMimeChecksMagicBytes(t *testing.T) {
 
 func TestExtractPDFTextRescuesScannedPage(t *testing.T) {
 	requireTool(t, "mutool")
+	logger := logrus.NewEntry(logrus.New())
 
 	var rendered []byte
 	transcribe := func(_ context.Context, image []byte, mimeType string) (string, error) {
@@ -889,7 +903,7 @@ func TestExtractPDFTextRescuesScannedPage(t *testing.T) {
 		return "Scanned fractions worksheet", nil
 	}
 
-	doc, err := extractDocumentText(context.Background(), testScannedPDF(healthyPage), "application/pdf", transcribe)
+	doc, err := extractDocumentText(context.Background(), testScannedPDF(healthyPage), "application/pdf", transcribe, logger)
 	if err != nil {
 		t.Fatalf("extraction failed: %v", err)
 	}
@@ -912,8 +926,9 @@ func TestExtractPDFTextRescuesScannedPage(t *testing.T) {
 
 func TestExtractPDFTextKeepsTextWithoutVision(t *testing.T) {
 	requireTool(t, "mutool")
+	logger := logrus.NewEntry(logrus.New())
 
-	doc, err := extractDocumentText(context.Background(), testScannedPDF(healthyPage), "application/pdf", nil)
+	doc, err := extractDocumentText(context.Background(), testScannedPDF(healthyPage), "application/pdf", nil, logger)
 	if err != nil {
 		t.Fatalf("extraction failed: %v", err)
 	}
@@ -925,5 +940,76 @@ func TestExtractPDFTextKeepsTextWithoutVision(t *testing.T) {
 	}
 	if !strings.Contains(doc.Text, healthyPage) {
 		t.Errorf("the text layer must be kept: %q", doc.Text)
+	}
+}
+
+// TestDocumentCommandFailureIsLogged checks that a failed converter warns once
+// with its diagnostics while the caller still gets only errDocumentExtraction.
+func TestDocumentCommandFailureIsLogged(t *testing.T) {
+	logger, hook := logtest.NewNullLogger()
+	logEntry := logrus.NewEntry(logger)
+	t.Setenv("PATH", "")
+
+	if _, err := runDocumentCommand(context.Background(), logEntry, "plugnmeet-no-such-converter"); !errors.Is(err, errDocumentExtraction) {
+		t.Fatalf("err = %v, want errDocumentExtraction", err)
+	}
+
+	entries := hook.AllEntries()
+	if len(entries) != 1 {
+		t.Fatalf("logged %d entries, want one: %+v", len(entries), entries)
+	}
+	entry := entries[0]
+	if entry.Level != logrus.WarnLevel {
+		t.Errorf("level = %s, want a warning", entry.Level)
+	}
+	if entry.Data["command"] != "plugnmeet-no-such-converter" {
+		t.Errorf("command = %v", entry.Data["command"])
+	}
+	if _, ok := entry.Data["elapsed_ms"]; !ok {
+		t.Errorf("elapsed_ms is missing: %v", entry.Data)
+	}
+	if entry.Data["ctx_canceled"] != false || entry.Data["ctx_deadline_exceeded"] != false {
+		t.Errorf("context flags = %v, want both false", entry.Data)
+	}
+	if _, ok := entry.Data["exit_code"]; ok {
+		t.Errorf("a missing executable has no exit code: %v", entry.Data)
+	}
+	if _, ok := entry.Data["stderr"]; ok {
+		t.Errorf("an empty stderr must be left out: %v", entry.Data)
+	}
+	if entry.Data[logrus.ErrorKey] == nil {
+		t.Error("the real error must be attached")
+	}
+}
+
+// TestDocumentCommandLogsExitCodeAndStderr uses the shell already present on
+// the machine, so no mock converter is needed.
+func TestDocumentCommandLogsExitCodeAndStderr(t *testing.T) {
+	requireTool(t, "sh")
+	logger, hook := logtest.NewNullLogger()
+	logEntry := logrus.NewEntry(logger)
+
+	if _, err := runDocumentCommand(context.Background(), logEntry, "sh", "-c", "printf '  no such filter  ' >&2; exit 3"); !errors.Is(err, errDocumentExtraction) {
+		t.Fatalf("err = %v, want errDocumentExtraction", err)
+	}
+
+	entries := hook.AllEntries()
+	if len(entries) != 1 {
+		t.Fatalf("logged %d entries, want one: %+v", len(entries), entries)
+	}
+	if entries[0].Data["exit_code"] != 3 {
+		t.Errorf("exit_code = %v, want 3", entries[0].Data["exit_code"])
+	}
+	if entries[0].Data["stderr"] != "no such filter" {
+		t.Errorf("stderr = %v, want the trimmed stderr", entries[0].Data["stderr"])
+	}
+
+	// A command that succeeds logs nothing.
+	hook.Reset()
+	if _, err := runDocumentCommand(context.Background(), logEntry, "sh", "-c", "echo done"); err != nil {
+		t.Fatalf("the successful command failed: %v", err)
+	}
+	if leftover := hook.AllEntries(); len(leftover) != 0 {
+		t.Errorf("a successful command logged %+v", leftover)
 	}
 }

@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/mynaparrot/plugnmeet-protocol/hooks"
+	"github.com/sirupsen/logrus"
 )
 
 func TestHasAllowedPrefix(t *testing.T) {
@@ -307,6 +308,7 @@ func TestFetchExternalKnowledgeUsesExternalURLHook(t *testing.T) {
 
 func TestFetchKnowledgeDocumentUsesHookTargetURL(t *testing.T) {
 	stubResolvedHosts(t, []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil)
+	logger := logrus.NewEntry(logrus.New())
 
 	const pageURL = "https://docs.example.com/kb/fractions"
 	const proxyURL = "https://proxy.example.com/page"
@@ -335,7 +337,7 @@ func TestFetchKnowledgeDocumentUsesHookTargetURL(t *testing.T) {
 		return &hooks.ExternalUrlHookData{Action: hooks.ExternalUrlHookActionAllowFetch, TargetUrl: proxyURL}, nil
 	}
 
-	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, &fakeCache{}, hook, "room-1", "room-1", pageURL, time.Hour, nil, false)
+	doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, &fakeCache{}, hook, "room-1", "room-1", pageURL, time.Hour, nil, false, logger)
 	if err != nil {
 		t.Fatalf("fetch failed: %v", err)
 	}
@@ -416,6 +418,7 @@ func TestFetchExternalKnowledgeReportsDocumentPages(t *testing.T) {
 
 func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 	const pageURL = "https://docs.example.com/kb/fractions"
+	logger := logrus.NewEntry(logrus.New())
 
 	t.Run("hook error blocks the fetch", func(t *testing.T) {
 		client := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -425,7 +428,7 @@ func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 		hook := func(context.Context, *hooks.ExternalUrlHookData) (*hooks.ExternalUrlHookData, error) {
 			return nil, errors.New("not on the approved list")
 		}
-		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, hook, "room-1", "room-1", pageURL, time.Hour, nil, false); !errors.Is(err, errKnowledgeURLBlocked) {
+		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, hook, "room-1", "room-1", pageURL, time.Hour, nil, false, logger); !errors.Is(err, errKnowledgeURLBlocked) {
 			t.Fatalf("err = %v, want errKnowledgeURLBlocked", err)
 		}
 	})
@@ -440,7 +443,7 @@ func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}
-		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil, false); !errors.Is(err, errKnowledgeFetchFailed) {
+		if _, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil, false, logger); !errors.Is(err, errKnowledgeFetchFailed) {
 			t.Fatalf("err = %v, want errKnowledgeFetchFailed", err)
 		}
 	})
@@ -455,7 +458,7 @@ func TestFetchKnowledgeDocumentHookAndContentTypeGates(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}
-		doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil, false)
+		doc, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil, false, logger)
 		if err != nil {
 			t.Fatalf("text bytes must be served as text: %v", err)
 		}
@@ -472,6 +475,7 @@ func TestFetchKnowledgeDocumentRejectsOversizedDocument(t *testing.T) {
 	// A converter must never run on the truncated bytes.
 	t.Setenv("PATH", "")
 	stubResolvedHosts(t, []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil)
+	logger := logrus.NewEntry(logrus.New())
 
 	body := append(testPDF("Fractions"), bytes.Repeat([]byte("Q"), maxKnowledgeDocumentBytes)...)
 	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
@@ -484,7 +488,7 @@ func TestFetchKnowledgeDocumentRejectsOversizedDocument(t *testing.T) {
 	})}
 
 	const pageURL = "https://docs.example.com/kb/huge.pdf"
-	_, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil, false)
+	_, err := fetchKnowledgeDocument(context.Background(), urlGuard{}, client, []string{pageURL}, nil, nil, "room-1", "room-1", pageURL, time.Hour, nil, false, logger)
 	if !errors.Is(err, errKnowledgeDocumentTooLarge) {
 		t.Fatalf("err = %v, want errKnowledgeDocumentTooLarge", err)
 	}
@@ -801,6 +805,7 @@ func TestFetchExternalKnowledgeImageWithoutVision(t *testing.T) {
 
 func TestKnowledgeRevalidationDropsThePairWhenTheGuardRejectsTheSource(t *testing.T) {
 	ctx := context.Background()
+	logger := logrus.NewEntry(logrus.New())
 	cache := &fakeCache{}
 	insecure := "http://docs.example.com/kb/stable"
 	cacheKnowledgeDocument(ctx, cache, "parent-1", insecure, &cachedDocument{
@@ -811,7 +816,7 @@ func TestKnowledgeRevalidationDropsThePairWhenTheGuardRejectsTheSource(t *testin
 	}, time.Hour)
 	cacheKnowledgeGuide(ctx, cache, "parent-1", insecure, &knowledgeGuide{Summary: "stale guide"}, time.Hour)
 
-	_, err := fetchKnowledgeDocument(ctx, urlGuard{}, &http.Client{}, nil, cache, nil, "parent-1", "parent-1", insecure, time.Hour, nil, true)
+	_, err := fetchKnowledgeDocument(ctx, urlGuard{}, &http.Client{}, nil, cache, nil, "parent-1", "parent-1", insecure, time.Hour, nil, true, logger)
 	if !errors.Is(err, errKnowledgeURLInsecure) {
 		t.Fatalf("err = %v, want errKnowledgeURLInsecure", err)
 	}

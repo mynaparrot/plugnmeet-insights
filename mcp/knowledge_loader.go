@@ -418,7 +418,7 @@ func (l *knowledgeLoader) ingest(ctx context.Context, roomID, rawURL string, rev
 		return nil, ctx.Err()
 	}
 
-	doc, err := fetchKnowledgeDocument(ctx, l.guard, l.client, l.allowed, l.cache, l.hook, l.cacheRoomID(roomID), roomID, rawURL, l.ttl, l.transcribe, revalidate)
+	doc, err := fetchKnowledgeDocument(ctx, l.guard, l.client, l.allowed, l.cache, l.hook, l.cacheRoomID(roomID), roomID, rawURL, l.ttl, l.transcribe, revalidate, l.log)
 	if err != nil {
 		return nil, err
 	}
