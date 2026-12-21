@@ -4443,3 +4443,96 @@ func TestAIAgentRedialDrainsOnceAfterTheRetiredLoopExits(t *testing.T) {
 		t.Errorf("usage = %d ms/%d items, want the retired session's final usage once", got.AudioMillis, got.TextItems)
 	}
 }
+
+// The rolling summary window follows the provider: an explicit positive
+// context_window always wins, else xAI/Grok keeps a wider default.
+func TestAIAgentSummarizeWindowPolicy(t *testing.T) {
+	tests := []struct {
+		name     string
+		service  *insights.ServiceConfig
+		provider insights.ProviderType
+		want     int
+	}{
+		{name: "nil service falls back for xai", provider: insights.ProviderXAI, want: xaiDefaultAISummarizeWindow},
+		{name: "nil service falls back for other providers", provider: insights.ProviderOpenAI, want: defaultAISummarizeWindow},
+		{
+			name:     "missing context_window falls back for xai",
+			service:  &insights.ServiceConfig{Provider: insights.ProviderXAI},
+			provider: insights.ProviderXAI,
+			want:     xaiDefaultAISummarizeWindow,
+		},
+		{
+			name:     "missing context_window falls back for other providers",
+			service:  &insights.ServiceConfig{Provider: insights.ProviderGoogle},
+			provider: insights.ProviderGoogle,
+			want:     defaultAISummarizeWindow,
+		},
+		{
+			name:     "explicit positive context_window wins for xai",
+			service:  &insights.ServiceConfig{Provider: insights.ProviderXAI, Options: map[string]interface{}{"context_window": "24"}},
+			provider: insights.ProviderXAI,
+			want:     24,
+		},
+		{
+			name:     "explicit positive context_window wins for other providers",
+			service:  &insights.ServiceConfig{Provider: insights.ProviderOpenAI, Options: map[string]interface{}{"context_window": "4"}},
+			provider: insights.ProviderOpenAI,
+			want:     4,
+		},
+		{
+			name:     "invalid context_window falls back for xai",
+			service:  &insights.ServiceConfig{Provider: insights.ProviderXAI, Options: map[string]interface{}{"context_window": "many"}},
+			provider: insights.ProviderXAI,
+			want:     xaiDefaultAISummarizeWindow,
+		},
+		{
+			name:     "zero context_window falls back for xai",
+			service:  &insights.ServiceConfig{Provider: insights.ProviderXAI, Options: map[string]interface{}{"context_window": "0"}},
+			provider: insights.ProviderXAI,
+			want:     xaiDefaultAISummarizeWindow,
+		},
+		{
+			name:     "negative context_window falls back for other providers",
+			service:  &insights.ServiceConfig{Provider: insights.ProviderOpenAI, Options: map[string]interface{}{"context_window": "-4"}},
+			provider: insights.ProviderOpenAI,
+			want:     defaultAISummarizeWindow,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := aiAgentSummarizeWindow(tc.service, tc.provider); got != tc.want {
+				t.Errorf("aiAgentSummarizeWindow() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// Direct construction has no service options to read, so it falls back to the
+// provider default unless the caller passed a positive window.
+func TestNewAIAgentSummarizeWindowFallback(t *testing.T) {
+	tests := []struct {
+		name     string
+		provider insights.ProviderType
+		window   int
+		want     int
+	}{
+		{name: "xai unset uses the xai default", provider: insights.ProviderXAI, want: xaiDefaultAISummarizeWindow},
+		{name: "xai non-positive uses the xai default", provider: insights.ProviderXAI, window: -2, want: xaiDefaultAISummarizeWindow},
+		{name: "other providers unset use the shared default", provider: insights.ProviderGoogle, want: defaultAISummarizeWindow},
+		{name: "xai explicit positive wins", provider: insights.ProviderXAI, window: 3, want: 3},
+		{name: "other providers explicit positive win", provider: insights.ProviderOpenAI, window: 5, want: 5},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newUnstartedAgentTestEnv(t, nil, func(args *aiAgentCoreArgs) {
+				args.ProviderType = tc.provider
+				args.SummarizeWindow = tc.window
+			})
+			if got := env.agent.summarizeWindow; got != tc.want {
+				t.Errorf("summarizeWindow = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}

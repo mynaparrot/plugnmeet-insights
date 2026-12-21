@@ -52,9 +52,11 @@ const (
 	maxSegmentNotes = 50
 	// aiAgentTelemetryTimeout bounds the flush that outlives a cancelled session.
 	aiAgentTelemetryTimeout = 3 * time.Second
-	// defaultAISummarizeWindow is how many unsummarized transcript turns trigger he background summary:
+	// defaultAISummarizeWindow is how many unsummarized transcript turns trigger the background summary:
 	// eight turns are four question-answer exchanges.
 	defaultAISummarizeWindow = 8
+	// xaiDefaultAISummarizeWindow is that same count for xAI/Grok.
+	xaiDefaultAISummarizeWindow = 16
 	// aiAgentSummarizeTimeout bounds one background summary, so a slow model can never hold the session.
 	aiAgentSummarizeTimeout = 30 * time.Second
 
@@ -802,7 +804,7 @@ func NewAIAgent(args *AIAgentArgs) (*AIAgent, error) {
 		MaxAudioMinute:    args.Features.GetMaxAudioMinutes(),
 		CustomProvider:    args.CustomProvider,
 		Summarize:         summarize,
-		SummarizeWindow:   args.ServiceConfig.GetIntOption("context_window", defaultAISummarizeWindow),
+		SummarizeWindow:   aiAgentSummarizeWindow(args.ServiceConfig, args.ServiceConfig.Provider),
 		PreviousTelemetry: args.PreviousTelemetry,
 		Avatar:            args.Avatar,
 		EstimateCost:      args.EstimateCost,
@@ -1059,6 +1061,19 @@ func mintAvatarLiveKitAccessToken(apiKey, secret string, tokenValidity time.Dura
 	return at.ToJWT()
 }
 
+// aiAgentSummarizeWindow is how many unsummarized transcript turns trigger the background summary:
+// an explicit positive context_window wins, else the provider default applies.
+func aiAgentSummarizeWindow(service *insights.ServiceConfig, provider insights.ProviderType) int {
+	fallback := defaultAISummarizeWindow
+	if provider == insights.ProviderXAI {
+		fallback = xaiDefaultAISummarizeWindow
+	}
+	if service == nil {
+		return fallback
+	}
+	return service.GetIntOption("context_window", fallback)
+}
+
 // newAIAgent builds the provider- and LiveKit-independent runtime.
 // It may be built before the provider session is open: with args.NewSession set the caller opens the session later and
 // assigns it before calling Start, which is what puts the LiveKit participant and the avatar ahead of the provider.
@@ -1140,7 +1155,7 @@ func newAIAgent(args *aiAgentCoreArgs) (*AIAgent, error) {
 		},
 	}
 	if agent.summarizeWindow <= 0 {
-		agent.summarizeWindow = defaultAISummarizeWindow
+		agent.summarizeWindow = aiAgentSummarizeWindow(nil, args.ProviderType)
 	}
 	// An avatar is billed and budgeted from the moment the session starts, so a
 	// caller that builds the core directly tracks its duration too.
