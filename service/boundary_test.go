@@ -814,6 +814,7 @@ func TestBuildLockedSystemInstructionExplainsInteractiveSurfaces(t *testing.T) {
 		"The shape itself may still use anchored/relative layouts",
 		"Never guess pixel x/y coordinates",
 		"Placing relative to an existing element",
+		"means the page was full and the content was placed on the returned page: tell the participant in one short sentence; to tidy or reorganize content you already drew, use whiteboard_move_elements or whiteboard_manage_board undo_last_agent_action, never draw a second copy",
 		`anchor_element_id="<id>"`,
 		`layout="inside_element"`,
 		"Whiteboard A4 viewport & metadata",
