@@ -619,7 +619,9 @@ func registerWhiteboardTools(reg *Registry, deps ToolDependencies) {
 				"classDiagram, stateDiagram-v2, erDiagram, gantt, quadrantChart, timeline, mindmap). " +
 				"Flowcharts/sequence/class become native shapes; gantt, quadrantChart, timeline and others are " +
 				"inserted as an image. Pass raw Mermaid only (no fences, Unicode math instead of LaTeX) and omit " +
-				"x/y for automatic placement.",
+				"x/y for automatic placement. Keep each diagram readable: about 6 boxes per row and 15 in total, " +
+				"short labels, no nested subgraphs; draw a bigger structure as several smaller diagrams, one call " +
+				"each, and use a table only when the participant did not ask for a diagram.",
 			InputSchema: objectSchema(map[string]any{
 				"mermaid":                    stringProp("Raw Mermaid markup (no fences).", 4000),
 				"x":                          map[string]any{"type": "number"},
